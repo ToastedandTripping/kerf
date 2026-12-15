@@ -471,6 +471,15 @@ This is the single entry point for named-but-unscheduled work.
 Rule: a deferral is recorded here or it does not exist. The detailed sections below are kept
 verbatim and are not to be edited into summaries — this index points at them.
 
+- **Job time estimates run short (Lee, 2026-12-15)**: "the time estimates are inaccurate. They're often
+  underestimating how long these are actually going to take." Seen on the BAG shop-sign engrave boards. The
+  known gap is in the quality list above (no acceleration curves in the estimator); the estimator's /60 on
+  mm/min moves is protected (v0.8.7 note). Fix wants real job timings against estimates first.
+- **Open-source packaging (Lee, 2026-12-15, wants to start the week of 2026-12-21)**: the repo is already public
+  (github.com/ToastedandTripping/kerf, MIT). Lee: "package up and open source the project ... maybe people will
+  contribute their own time and effort and even improve the product themselves". Owed: user-facing README and
+  install docs (the quality list says zero user docs today), a contributing guide, issue templates, release
+  binaries people can download, and a pass for anything personal or SSC-specific in the tree.
 - **Dev and build tool advisories (npm audit, 2026-11-27)**: 8 high, all in dev-only packages (vite dev
   server, undici, postcss, brace-expansion, browserslist, nanoid, source-map-js, zod). `npm audit --omit=dev`
   is 0, so none of it ships. A dev-deps sweep moves the build toolchain, so it is its own job with a full gate.
