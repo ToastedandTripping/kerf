@@ -1,0 +1,490 @@
+{
+ "current": [
+  {
+   "cmd": "generate_image_gcode",
+   "args": {
+    "request": {
+     "imageData": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNoAAAAggCBd81ytgAAAABJRU5ErkJggg==",
+     "x": 180,
+     "y": 10,
+     "width": 30,
+     "height": 20,
+     "rotation": 0,
+     "scaleX": 1,
+     "scaleY": 1,
+     "power": 47.5,
+     "powerMin": 0,
+     "speed": 8000,
+     "passes": 1,
+     "powerMode": "variable",
+     "interval": 0.127,
+     "dither": "floydSteinberg",
+     "overscan": 21.333333,
+     "bidirectional": true,
+     "scanningOffset": 0.05,
+     "brightness": 0,
+     "contrast": 0,
+     "gamma": 1,
+     "invert": false,
+     "removeBackground": false,
+     "bgTolerance": 20,
+     "workspaceHeight": 300,
+     "originTop": false,
+     "sValueMax": 1000,
+     "scanMotion": {
+      "accelerationMmS2": 500,
+      "rapidMmMin": 6000
+     }
+    }
+   }
+  },
+  {
+   "cmd": "generate_gcode",
+   "args": {
+    "objects": [
+     {
+      "id": "id1",
+      "objType": "rectangle",
+      "x": 120,
+      "y": 10,
+      "width": 20,
+      "height": 14,
+      "paths": [],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 0,
+      "layer": {"mode":"fill","power":47.5,"powerMin":0,"speed":8000,"passes":1,"powerMode":"variable","interval":0.127,"airAssist":false,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":15,"angleIncrement":0,"overcut":0,"leadIn":0,"leadOut":0,"overscan":21.333333,"bidirectional":true,"crossHatch":false,"scanningOffset":0.05,"tabSpacing":0,"tabWidth":2,"perforationCut":0,"perforationSkip":0,"fillOrder":"sequential","scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     },
+     {
+      "id": "id2",
+      "objType": "ellipse",
+      "x": 150,
+      "y": 10,
+      "width": 20,
+      "height": 14,
+      "paths": [{"points":[{"x":170,"y":17},{"x":169.951847,"y":17.68612},{"x":169.807853,"y":18.365632},{"x":169.569403,"y":19.031993},{"x":169.238795,"y":19.678784},{"x":168.819213,"y":20.299777},{"x":168.314696,"y":20.888992},{"x":167.730105,"y":21.440753},{"x":167.071068,"y":21.949747},{"x":166.343933,"y":22.411073},{"x":165.555702,"y":22.820287},{"x":164.713967,"y":23.173449},{"x":163.826834,"y":23.467157},{"x":162.902847,"y":23.698582},{"x":161.950903,"y":23.865497},{"x":160.980171,"y":23.966293},{"x":160,"y":24},{"x":159.019829,"y":23.966293},{"x":158.049097,"y":23.865497},{"x":157.097153,"y":23.698582},{"x":156.173166,"y":23.467157},{"x":155.286033,"y":23.173449},{"x":154.444298,"y":22.820287},{"x":153.656067,"y":22.411073},{"x":152.928932,"y":21.949747},{"x":152.269895,"y":21.440753},{"x":151.685304,"y":20.888992},{"x":151.180787,"y":20.299777},{"x":150.761205,"y":19.678784},{"x":150.430597,"y":19.031993},{"x":150.192147,"y":18.365632},{"x":150.048153,"y":17.68612},{"x":150,"y":17},{"x":150.048153,"y":16.31388},{"x":150.192147,"y":15.634368},{"x":150.430597,"y":14.968007},{"x":150.761205,"y":14.321216},{"x":151.180787,"y":13.700223},{"x":151.685304,"y":13.111008},{"x":152.269895,"y":12.559247},{"x":152.928932,"y":12.050253},{"x":153.656067,"y":11.588927},{"x":154.444298,"y":11.179713},{"x":155.286033,"y":10.826551},{"x":156.173166,"y":10.532843},{"x":157.097153,"y":10.301418},{"x":158.049097,"y":10.134503},{"x":159.019829,"y":10.033707},{"x":160,"y":10},{"x":160.980171,"y":10.033707},{"x":161.950903,"y":10.134503},{"x":162.902847,"y":10.301418},{"x":163.826834,"y":10.532843},{"x":164.713967,"y":10.826551},{"x":165.555702,"y":11.179713},{"x":166.343933,"y":11.588927},{"x":167.071068,"y":12.050253},{"x":167.730105,"y":12.559247},{"x":168.314696,"y":13.111008},{"x":168.819213,"y":13.700223},{"x":169.238795,"y":14.321216},{"x":169.569403,"y":14.968007},{"x":169.807853,"y":15.634368},{"x":169.951847,"y":16.31388}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 0,
+      "layer": {"mode":"maskFill","power":47.5,"powerMin":0,"speed":8000,"passes":1,"powerMode":"variable","interval":0.127,"airAssist":false,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":15,"angleIncrement":0,"overcut":0,"leadIn":0,"leadOut":0,"overscan":21.333333,"bidirectional":true,"crossHatch":false,"scanningOffset":0.05,"tabSpacing":0,"tabWidth":2,"perforationCut":0,"perforationSkip":0,"fillOrder":"sequential","scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     }
+    ],
+    "workspaceHeight": 300,
+    "sValueMax": 1000,
+    "startCorner": "bottomLeft",
+    "workspaceWidth": 400,
+    "originTop": false
+   }
+  },
+  {
+   "cmd": "generate_gcode",
+   "args": {
+    "objects": [
+     {
+      "id": "id3",
+      "objType": "path",
+      "x": 10,
+      "y": 50,
+      "width": 30,
+      "height": 30,
+      "paths": [{"points":[{"x":10.075,"y":50.075},{"x":39.925,"y":50.075},{"x":39.925,"y":79.925},{"x":10.075,"y":79.925}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 1,
+      "layer": {"mode":"line","power":30,"powerMin":0,"speed":3000,"passes":2,"powerMode":"variable","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overcut":0.3,"leadIn":0.5,"leadOut":0.5,"overscan":0.5,"bidirectional":true,"crossHatch":false,"scanningOffset":0,"tabSpacing":0,"tabWidth":0.2,"perforationCut":1.5,"perforationSkip":0.75,"fillOrder":"sequential","scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     },
+     {
+      "id": "id4",
+      "objType": "path",
+      "x": 20,
+      "y": 60,
+      "width": 10,
+      "height": 10,
+      "paths": [{"points":[{"x":20.075,"y":69.925},{"x":29.925,"y":69.925},{"x":29.925,"y":60.075},{"x":20.075,"y":60.075}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 1,
+      "layer": {"mode":"line","power":30,"powerMin":0,"speed":3000,"passes":2,"powerMode":"variable","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overcut":0.3,"leadIn":0.5,"leadOut":0.5,"overscan":0.5,"bidirectional":true,"crossHatch":false,"scanningOffset":0,"tabSpacing":0,"tabWidth":0.2,"perforationCut":1.5,"perforationSkip":0.75,"fillOrder":"sequential","scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     },
+     {
+      "id": "id5",
+      "objType": "path",
+      "x": 50,
+      "y": 50,
+      "width": 30,
+      "height": 30,
+      "paths": [{"points":[{"x":50.075,"y":79.925},{"x":79.925,"y":79.925},{"x":79.925,"y":50.075},{"x":50.075,"y":50.075}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 1,
+      "layer": {"mode":"line","power":30,"powerMin":0,"speed":3000,"passes":2,"powerMode":"variable","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overcut":0.3,"leadIn":0.5,"leadOut":0.5,"overscan":0.5,"bidirectional":true,"crossHatch":false,"scanningOffset":0,"tabSpacing":0,"tabWidth":0.2,"perforationCut":1.5,"perforationSkip":0.75,"fillOrder":"sequential","scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     },
+     {
+      "id": "id6",
+      "objType": "path",
+      "x": 60,
+      "y": 60,
+      "width": 10,
+      "height": 10,
+      "paths": [{"points":[{"x":60.075,"y":60.075},{"x":69.925,"y":60.075},{"x":69.925,"y":69.925},{"x":60.075,"y":69.925}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 1,
+      "layer": {"mode":"line","power":30,"powerMin":0,"speed":3000,"passes":2,"powerMode":"variable","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overcut":0.3,"leadIn":0.5,"leadOut":0.5,"overscan":0.5,"bidirectional":true,"crossHatch":false,"scanningOffset":0,"tabSpacing":0,"tabWidth":0.2,"perforationCut":1.5,"perforationSkip":0.75,"fillOrder":"sequential","scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     },
+     {
+      "id": "id7",
+      "objType": "rectangle",
+      "x": 242,
+      "y": 10,
+      "width": 18,
+      "height": 18,
+      "paths": [{"points":[{"x":242.075,"y":10.075},{"x":259.925,"y":10.075},{"x":259.925,"y":27.925},{"x":242.075,"y":27.925}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "groupId": "id8",
+      "layerIndex": 1,
+      "layer": {"mode":"line","power":30,"powerMin":0,"speed":3000,"passes":2,"powerMode":"variable","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overcut":0.3,"leadIn":0.5,"leadOut":0.5,"overscan":0.5,"bidirectional":true,"crossHatch":false,"scanningOffset":0,"tabSpacing":0,"tabWidth":0.2,"perforationCut":1.5,"perforationSkip":0.75,"fillOrder":"sequential","scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     }
+    ],
+    "workspaceHeight": 300,
+    "sValueMax": 1000,
+    "startCorner": "bottomLeft",
+    "workspaceWidth": 400,
+    "originTop": false
+   }
+  },
+  {
+   "cmd": "generate_gcode",
+   "args": {
+    "objects": [
+     {
+      "id": "id9",
+      "objType": "path",
+      "x": 10,
+      "y": 10,
+      "width": 30,
+      "height": 30,
+      "paths": [{"points":[{"x":9.925,"y":9.925},{"x":40.075,"y":9.925},{"x":40.075,"y":40.075},{"x":9.925,"y":40.075}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 2,
+      "layer": {"mode":"line","power":100,"powerMin":0,"speed":1200,"passes":1,"powerMode":"variable","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overcut":0,"leadIn":1,"leadOut":0,"overscan":0.5,"bidirectional":true,"crossHatch":false,"scanningOffset":0,"tabSpacing":40,"tabWidth":2.5,"perforationCut":0,"perforationSkip":0,"fillOrder":"sequential","scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     },
+     {
+      "id": "id10",
+      "objType": "path",
+      "x": 20,
+      "y": 20,
+      "width": 10,
+      "height": 10,
+      "paths": [{"points":[{"x":19.925,"y":30.075},{"x":30.075,"y":30.075},{"x":30.075,"y":19.925},{"x":19.925,"y":19.925}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 2,
+      "layer": {"mode":"line","power":100,"powerMin":0,"speed":1200,"passes":1,"powerMode":"variable","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overcut":0,"leadIn":1,"leadOut":0,"overscan":0.5,"bidirectional":true,"crossHatch":false,"scanningOffset":0,"tabSpacing":40,"tabWidth":2.5,"perforationCut":0,"perforationSkip":0,"fillOrder":"sequential","scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     },
+     {
+      "id": "id11",
+      "objType": "path",
+      "x": 50,
+      "y": 10,
+      "width": 30,
+      "height": 30,
+      "paths": [{"points":[{"x":49.925,"y":40.075},{"x":80.075,"y":40.075},{"x":80.075,"y":9.925},{"x":49.925,"y":9.925}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 2,
+      "layer": {"mode":"line","power":100,"powerMin":0,"speed":1200,"passes":1,"powerMode":"variable","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overcut":0,"leadIn":1,"leadOut":0,"overscan":0.5,"bidirectional":true,"crossHatch":false,"scanningOffset":0,"tabSpacing":40,"tabWidth":2.5,"perforationCut":0,"perforationSkip":0,"fillOrder":"sequential","scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     },
+     {
+      "id": "id12",
+      "objType": "path",
+      "x": 60,
+      "y": 20,
+      "width": 10,
+      "height": 10,
+      "paths": [{"points":[{"x":59.925,"y":19.925},{"x":70.075,"y":19.925},{"x":70.075,"y":30.075},{"x":59.925,"y":30.075}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 2,
+      "layer": {"mode":"line","power":100,"powerMin":0,"speed":1200,"passes":1,"powerMode":"variable","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overcut":0,"leadIn":1,"leadOut":0,"overscan":0.5,"bidirectional":true,"crossHatch":false,"scanningOffset":0,"tabSpacing":40,"tabWidth":2.5,"perforationCut":0,"perforationSkip":0,"fillOrder":"sequential","scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     },
+     {
+      "id": "id13",
+      "objType": "ellipse",
+      "x": 90,
+      "y": 10,
+      "width": 24,
+      "height": 18,
+      "paths": [{"points":[{"x":114.075161,"y":19},{"x":114.016738,"y":19.891922},{"x":113.842072,"y":20.775046},{"x":113.552961,"y":21.640694},{"x":113.152346,"y":22.480426},{"x":112.64426,"y":23.28612},{"x":112.033751,"y":24.05005},{"x":111.326823,"y":24.764936},{"x":110.53037,"y":25.423999},{"x":109.652108,"y":26.021006},{"x":108.700508,"y":26.550323},{"x":107.684719,"y":27.006953},{"x":106.614492,"y":27.386588},{"x":105.500084,"y":27.685644},{"x":104.35217,"y":27.901297},{"x":103.18174,"y":28.03151},{"x":102,"y":28.075051},{"x":100.81826,"y":28.03151},{"x":99.64783,"y":27.901297},{"x":98.499916,"y":27.685644},{"x":97.385508,"y":27.386588},{"x":96.315281,"y":27.006953},{"x":95.299492,"y":26.550323},{"x":94.347892,"y":26.021006},{"x":93.46963,"y":25.423999},{"x":92.673177,"y":24.764936},{"x":91.966249,"y":24.05005},{"x":91.35574,"y":23.28612},{"x":90.847654,"y":22.480426},{"x":90.447039,"y":21.640694},{"x":90.157928,"y":20.775046},{"x":89.983262,"y":19.891922},{"x":89.924839,"y":19},{"x":89.983262,"y":18.108078},{"x":90.157928,"y":17.224954},{"x":90.447039,"y":16.359306},{"x":90.847654,"y":15.519574},{"x":91.35574,"y":14.71388},{"x":91.966249,"y":13.94995},{"x":92.673177,"y":13.235064},{"x":93.46963,"y":12.576001},{"x":94.347892,"y":11.978994},{"x":95.299492,"y":11.449677},{"x":96.315281,"y":10.993047},{"x":97.385508,"y":10.613412},{"x":98.499916,"y":10.314356},{"x":99.64783,"y":10.098703},{"x":100.81826,"y":9.96849},{"x":102,"y":9.924949},{"x":103.18174,"y":9.96849},{"x":104.35217,"y":10.098703},{"x":105.500084,"y":10.314356},{"x":106.614492,"y":10.613412},{"x":107.684719,"y":10.993047},{"x":108.700508,"y":11.449677},{"x":109.652108,"y":11.978994},{"x":110.53037,"y":12.576001},{"x":111.326823,"y":13.235064},{"x":112.033751,"y":13.94995},{"x":112.64426,"y":14.71388},{"x":113.152346,"y":15.519574},{"x":113.552961,"y":16.359306},{"x":113.842072,"y":17.224954},{"x":114.016738,"y":18.108078}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 2,
+      "layer": {"mode":"line","power":100,"powerMin":0,"speed":1200,"passes":1,"powerMode":"variable","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overcut":0,"leadIn":1,"leadOut":0,"overscan":0.5,"bidirectional":true,"crossHatch":false,"scanningOffset":0,"tabSpacing":40,"tabWidth":2.5,"perforationCut":0,"perforationSkip":0,"fillOrder":"sequential","scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     },
+     {
+      "id": "id14",
+      "objType": "rectangle",
+      "x": 220,
+      "y": 10,
+      "width": 18,
+      "height": 18,
+      "paths": [{"points":[{"x":219.925,"y":9.925},{"x":238.075,"y":9.925},{"x":238.075,"y":28.075},{"x":219.925,"y":28.075}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "groupId": "id8",
+      "layerIndex": 2,
+      "layer": {"mode":"line","power":100,"powerMin":0,"speed":1200,"passes":1,"powerMode":"variable","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overcut":0,"leadIn":1,"leadOut":0,"overscan":0.5,"bidirectional":true,"crossHatch":false,"scanningOffset":0,"tabSpacing":40,"tabWidth":2.5,"perforationCut":0,"perforationSkip":0,"fillOrder":"sequential","scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     }
+    ],
+    "workspaceHeight": 300,
+    "sValueMax": 1000,
+    "startCorner": "bottomLeft",
+    "workspaceWidth": 400,
+    "originTop": false
+   }
+  },
+  {
+   "cmd": "generate_gcode",
+   "args": {
+    "objects": [
+     {
+      "id": "id15",
+      "objType": "rectangle",
+      "x": 120,
+      "y": 40,
+      "width": 30,
+      "height": 20,
+      "paths": [{"points":[{"x":120,"y":44},{"x":120.019261,"y":43.607931},{"x":120.076859,"y":43.219639},{"x":120.172239,"y":42.838861},{"x":120.304482,"y":42.469266},{"x":120.472315,"y":42.114413},{"x":120.674122,"y":41.777719},{"x":120.907958,"y":41.462427},{"x":121.171573,"y":41.171573},{"x":121.462427,"y":40.907958},{"x":121.777719,"y":40.674122},{"x":122.114413,"y":40.472315},{"x":122.469266,"y":40.304482},{"x":122.838861,"y":40.172239},{"x":123.219639,"y":40.076859},{"x":123.607931,"y":40.019261},{"x":124,"y":40},{"x":146,"y":40},{"x":146.392069,"y":40.019261},{"x":146.780361,"y":40.076859},{"x":147.161139,"y":40.172239},{"x":147.530734,"y":40.304482},{"x":147.885587,"y":40.472315},{"x":148.222281,"y":40.674122},{"x":148.537573,"y":40.907958},{"x":148.828427,"y":41.171573},{"x":149.092042,"y":41.462427},{"x":149.325878,"y":41.777719},{"x":149.527685,"y":42.114413},{"x":149.695518,"y":42.469266},{"x":149.827761,"y":42.838861},{"x":149.923141,"y":43.219639},{"x":149.980739,"y":43.607931},{"x":150,"y":44},{"x":150,"y":56},{"x":149.980739,"y":56.392069},{"x":149.923141,"y":56.780361},{"x":149.827761,"y":57.161139},{"x":149.695518,"y":57.530734},{"x":149.527685,"y":57.885587},{"x":149.325878,"y":58.222281},{"x":149.092042,"y":58.537573},{"x":148.828427,"y":58.828427},{"x":148.537573,"y":59.092042},{"x":148.222281,"y":59.325878},{"x":147.885587,"y":59.527685},{"x":147.530734,"y":59.695518},{"x":147.161139,"y":59.827761},{"x":146.780361,"y":59.923141},{"x":146.392069,"y":59.980739},{"x":146,"y":60},{"x":124,"y":60},{"x":123.607931,"y":59.980739},{"x":123.219639,"y":59.923141},{"x":122.838861,"y":59.827761},{"x":122.469266,"y":59.695518},{"x":122.114413,"y":59.527685},{"x":121.777719,"y":59.325878},{"x":121.462427,"y":59.092042},{"x":121.171573,"y":58.828427},{"x":120.907958,"y":58.537573},{"x":120.674122,"y":58.222281},{"x":120.472315,"y":57.885587},{"x":120.304482,"y":57.530734},{"x":120.172239,"y":57.161139},{"x":120.076859,"y":56.780361},{"x":120.019261,"y":56.392069},{"x":120,"y":56}],"closed":true}],
+      "cornerRadius": 4,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 3,
+      "layer": {"mode":"maskFill","power":60,"powerMin":12.5,"speed":4000,"passes":2,"powerMode":"variable","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"newsprint","scanAngle":375,"angleIncrement":0,"overcut":0,"leadIn":0,"leadOut":0,"overscan":45,"bidirectional":true,"crossHatch":true,"scanningOffset":0,"tabSpacing":0,"tabWidth":2,"perforationCut":0,"perforationSkip":0,"powerCurve":[[0,90],[128,40],[255,0]],"fillOrder":"flood","newsprintCellSize":8,"newsprintAngle":30,"scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     },
+     {
+      "id": "id15_line_overlay",
+      "objType": "rectangle",
+      "x": 120,
+      "y": 40,
+      "width": 30,
+      "height": 20,
+      "paths": [{"points":[{"x":120,"y":44},{"x":120.019261,"y":43.607931},{"x":120.076859,"y":43.219639},{"x":120.172239,"y":42.838861},{"x":120.304482,"y":42.469266},{"x":120.472315,"y":42.114413},{"x":120.674122,"y":41.777719},{"x":120.907958,"y":41.462427},{"x":121.171573,"y":41.171573},{"x":121.462427,"y":40.907958},{"x":121.777719,"y":40.674122},{"x":122.114413,"y":40.472315},{"x":122.469266,"y":40.304482},{"x":122.838861,"y":40.172239},{"x":123.219639,"y":40.076859},{"x":123.607931,"y":40.019261},{"x":124,"y":40},{"x":146,"y":40},{"x":146.392069,"y":40.019261},{"x":146.780361,"y":40.076859},{"x":147.161139,"y":40.172239},{"x":147.530734,"y":40.304482},{"x":147.885587,"y":40.472315},{"x":148.222281,"y":40.674122},{"x":148.537573,"y":40.907958},{"x":148.828427,"y":41.171573},{"x":149.092042,"y":41.462427},{"x":149.325878,"y":41.777719},{"x":149.527685,"y":42.114413},{"x":149.695518,"y":42.469266},{"x":149.827761,"y":42.838861},{"x":149.923141,"y":43.219639},{"x":149.980739,"y":43.607931},{"x":150,"y":44},{"x":150,"y":56},{"x":149.980739,"y":56.392069},{"x":149.923141,"y":56.780361},{"x":149.827761,"y":57.161139},{"x":149.695518,"y":57.530734},{"x":149.527685,"y":57.885587},{"x":149.325878,"y":58.222281},{"x":149.092042,"y":58.537573},{"x":148.828427,"y":58.828427},{"x":148.537573,"y":59.092042},{"x":148.222281,"y":59.325878},{"x":147.885587,"y":59.527685},{"x":147.530734,"y":59.695518},{"x":147.161139,"y":59.827761},{"x":146.780361,"y":59.923141},{"x":146.392069,"y":59.980739},{"x":146,"y":60},{"x":124,"y":60},{"x":123.607931,"y":59.980739},{"x":123.219639,"y":59.923141},{"x":122.838861,"y":59.827761},{"x":122.469266,"y":59.695518},{"x":122.114413,"y":59.527685},{"x":121.777719,"y":59.325878},{"x":121.462427,"y":59.092042},{"x":121.171573,"y":58.828427},{"x":120.907958,"y":58.537573},{"x":120.674122,"y":58.222281},{"x":120.472315,"y":57.885587},{"x":120.304482,"y":57.530734},{"x":120.172239,"y":57.161139},{"x":120.076859,"y":56.780361},{"x":120.019261,"y":56.392069},{"x":120,"y":56}],"closed":true}],
+      "cornerRadius": 4,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 3,
+      "layer": {"mode":"line","power":40,"powerMin":60,"speed":9000,"passes":2,"powerMode":"constant","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"newsprint","scanAngle":375,"angleIncrement":0,"overcut":0,"leadIn":0,"leadOut":0,"overscan":45,"bidirectional":true,"crossHatch":true,"scanningOffset":0,"tabSpacing":0,"tabWidth":2,"perforationCut":0,"perforationSkip":0,"powerCurve":[[0,90],[128,40],[255,0]],"fillOrder":"flood","newsprintCellSize":8,"newsprintAngle":30}
+     },
+     {
+      "id": "id16",
+      "objType": "path",
+      "x": 160,
+      "y": 40,
+      "width": 20,
+      "height": 20,
+      "paths": [{"points":[{"x":160,"y":40},{"x":180,"y":40},{"x":180,"y":60},{"x":160,"y":60}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 3,
+      "layer": {"mode":"maskFill","power":60,"powerMin":12.5,"speed":4000,"passes":2,"powerMode":"variable","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"newsprint","scanAngle":375,"angleIncrement":0,"overcut":0,"leadIn":0,"leadOut":0,"overscan":45,"bidirectional":true,"crossHatch":true,"scanningOffset":0,"tabSpacing":0,"tabWidth":2,"perforationCut":0,"perforationSkip":0,"powerCurve":[[0,90],[128,40],[255,0]],"fillOrder":"flood","newsprintCellSize":8,"newsprintAngle":30,"scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     },
+     {
+      "id": "id16_line_overlay",
+      "objType": "path",
+      "x": 160,
+      "y": 40,
+      "width": 20,
+      "height": 20,
+      "paths": [{"points":[{"x":160,"y":40},{"x":180,"y":40},{"x":180,"y":60},{"x":160,"y":60}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 3,
+      "layer": {"mode":"line","power":40,"powerMin":60,"speed":9000,"passes":2,"powerMode":"constant","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"newsprint","scanAngle":375,"angleIncrement":0,"overcut":0,"leadIn":0,"leadOut":0,"overscan":45,"bidirectional":true,"crossHatch":true,"scanningOffset":0,"tabSpacing":0,"tabWidth":2,"perforationCut":0,"perforationSkip":0,"powerCurve":[[0,90],[128,40],[255,0]],"fillOrder":"flood","newsprintCellSize":8,"newsprintAngle":30}
+     }
+    ],
+    "workspaceHeight": 300,
+    "sValueMax": 1000,
+    "startCorner": "bottomLeft",
+    "workspaceWidth": 400,
+    "originTop": false
+   }
+  },
+  {
+   "cmd": "generate_gcode",
+   "args": {
+    "objects": [
+     {
+      "id": "id17",
+      "objType": "path",
+      "x": 190,
+      "y": 40,
+      "width": 20,
+      "height": 20,
+      "paths": [{"points":[{"x":190,"y":40},{"x":210,"y":40},{"x":210,"y":60},{"x":190,"y":60}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 4,
+      "layer": {"mode":"offsetFill","power":35,"powerMin":40,"speed":1234.5,"passes":3,"powerMode":"constant","interval":0.2,"airAssist":true,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":10,"overcut":0,"leadIn":0,"leadOut":0,"overscan":0.507997,"bidirectional":true,"crossHatch":false,"scanningOffset":0,"tabSpacing":0,"tabWidth":2,"perforationCut":0,"perforationSkip":0,"fillOrder":"sequential","scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     }
+    ],
+    "workspaceHeight": 300,
+    "sValueMax": 1000,
+    "startCorner": "bottomLeft",
+    "workspaceWidth": 400,
+    "originTop": false
+   }
+  }
+ ],
+ "legacy": [
+  {
+   "cmd": "generate_gcode",
+   "args": {
+    "objects": [
+     {
+      "id": "id1",
+      "objType": "rectangle",
+      "x": 10,
+      "y": 10,
+      "width": 20,
+      "height": 14,
+      "paths": [],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 0,
+      "layer": {"mode":"fill","power":50,"powerMin":0,"speed":6000,"passes":1,"powerMode":"constant","interval":0.1,"airAssist":false,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overscan":12,"bidirectional":true,"fillOrder":"sequential","scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     }
+    ],
+    "workspaceHeight": 300,
+    "sValueMax": 1000,
+    "startCorner": "bottomLeft",
+    "workspaceWidth": 400,
+    "originTop": false
+   }
+  },
+  {
+   "cmd": "generate_gcode",
+   "args": {
+    "objects": [
+     {
+      "id": "id2",
+      "objType": "path",
+      "x": 40,
+      "y": 10,
+      "width": 20,
+      "height": 20,
+      "paths": [{"points":[{"x":40,"y":10},{"x":60,"y":10},{"x":60,"y":30},{"x":40,"y":30}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 1,
+      "layer": {"mode":"maskFill","power":25,"powerMin":0,"speed":4800,"passes":1,"powerMode":"constant","interval":0.15,"airAssist":false,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overscan":7.68,"bidirectional":true,"fillOrder":"sequential","scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     },
+     {
+      "id": "id2_line_overlay",
+      "objType": "path",
+      "x": 40,
+      "y": 10,
+      "width": 20,
+      "height": 20,
+      "paths": [{"points":[{"x":40,"y":10},{"x":60,"y":10},{"x":60,"y":30},{"x":40,"y":30}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 1,
+      "layer": {"mode":"line","power":70,"powerMin":0,"speed":900,"passes":2,"powerMode":"constant","interval":0.15,"airAssist":false,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overscan":2.5,"bidirectional":true,"fillOrder":"sequential"}
+     }
+    ],
+    "workspaceHeight": 300,
+    "sValueMax": 1000,
+    "startCorner": "bottomLeft",
+    "workspaceWidth": 400,
+    "originTop": false
+   }
+  },
+  {
+   "cmd": "generate_gcode",
+   "args": {
+    "objects": [
+     {
+      "id": "id3",
+      "objType": "path",
+      "x": 70,
+      "y": 10,
+      "width": 20,
+      "height": 20,
+      "paths": [{"points":[{"x":90,"y":10},{"x":70,"y":10},{"x":90,"y":30}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 2,
+      "layer": {"mode":"line","power":100,"powerMin":0,"speed":1234.5,"passes":1,"powerMode":"constant","interval":0.1,"airAssist":false,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overscan":2.5,"bidirectional":true,"fillOrder":"sequential","scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     }
+    ],
+    "workspaceHeight": 300,
+    "sValueMax": 1000,
+    "startCorner": "bottomLeft",
+    "workspaceWidth": 400,
+    "originTop": false
+   }
+  },
+  {
+   "cmd": "generate_gcode",
+   "args": {
+    "objects": [
+     {
+      "id": "id4",
+      "objType": "path",
+      "x": 100,
+      "y": 10,
+      "width": 20,
+      "height": 20,
+      "paths": [{"points":[{"x":100,"y":10},{"x":120,"y":10},{"x":120,"y":30},{"x":100,"y":30}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 3,
+      "layer": {"mode":"maskFill","power":40,"powerMin":0,"speed":3600,"passes":1,"powerMode":"constant","interval":0.1,"airAssist":false,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overscan":4.32,"bidirectional":true,"fillOrder":"sequential","scanMotion":{"accelerationMmS2":500,"rapidMmMin":6000}}
+     },
+     {
+      "id": "id4_line_overlay",
+      "objType": "path",
+      "x": 100,
+      "y": 10,
+      "width": 20,
+      "height": 20,
+      "paths": [{"points":[{"x":100,"y":10},{"x":120,"y":10},{"x":120,"y":30},{"x":100,"y":30}],"closed":true}],
+      "cornerRadius": null,
+      "rotation": 0,
+      "priority": 0,
+      "layerIndex": 3,
+      "layer": {"mode":"line","power":100,"powerMin":0,"speed":1200,"passes":1,"powerMode":"constant","interval":0.1,"airAssist":false,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overscan":2.5,"bidirectional":true,"fillOrder":"sequential"}
+     }
+    ],
+    "workspaceHeight": 300,
+    "sValueMax": 1000,
+    "startCorner": "bottomLeft",
+    "workspaceWidth": 400,
+    "originTop": false
+   }
+  }
+ ]
+}

@@ -95,6 +95,35 @@ async function checkUnsavedChanges(): Promise<boolean> {
   return true;
 }
 
+/** No speed Kerf ships is near this. In mm/min. */
+const SPEED_CHECK_LIMIT = 36000;
+
+/** An older build could save speeds multiplied by 60. Say which ones look like
+ *  that and change nothing: the person may since have tuned power to suit. */
+function warnImplausibleSpeeds(project: KerfProject): void {
+  const fast: string[] = [];
+  const check = (name: string, speed: number) => {
+    if (speed > SPEED_CHECK_LIMIT) fast.push(`${name} is set to ${speed} mm/min`);
+  };
+  for (const layer of project.layers) {
+    check(layer.name, layer.speed);
+    if (layer.lineOverlay) check(`${layer.name} line pass`, layer.lineOverlay.speed);
+  }
+  for (const preset of project.materials ?? []) check(`preset ${preset.name}`, preset.speed);
+  if (fast.length === 0) return;
+
+  const store = useStore.getState();
+  store.setStatusMessage("Check the speeds before you burn");
+  store.addConsoleLine(
+    `Check the speeds before you burn. ${fast.join("; ")}. ` +
+      `An older Kerf could multiply speeds by 60 when you chose File > New. ` +
+      `If you raised power or passes to make up for it, put them back when you correct the speed.`,
+    "warning"
+  );
+  // The console is hidden by default and the status message is gone in seconds.
+  store.revealConsole();
+}
+
 /**
  * THE single project-load entry point (W1b). Applies all geometry migrations,
  * stamps the format version, and hands off to store.loadProject. EVERY loader
@@ -212,6 +241,13 @@ export function loadProjectWithMigrations(
     return false;
   }
 
+  // A damaged preset list must not break the load or anything that reads it later.
+  if (project.materials !== undefined) {
+    project.materials = Array.isArray(project.materials)
+      ? project.materials.filter(Boolean)
+      : undefined;
+  }
+
   if (v === undefined || v < 1) {
     // geometry: ONLY legacy v0 files
     migrateFlipTransforms(project.objects);
@@ -242,6 +278,8 @@ export function loadProjectWithMigrations(
   // unstamped so the file re-migrates on next load (never seal over partial state).
   project.formatVersion = KERF_FORMAT_VERSION;
   useStore.getState().loadProject(project);
+  // Judged after migration, so an old mm/s file is compared in mm/min.
+  if (fromDisk) warnImplausibleSpeeds(project);
   return true;
 }
 
@@ -250,22 +288,40 @@ export const fileOperations = {
     const canProceed = await checkUnsavedChanges();
     if (!canProceed) return;
 
-    // Fresh empty literal: the migrations are no-ops, but newProject routes
-    // through the wrapper anyway — the no-exceptions rule is the point.
+    // Fresh empty literal stamped with the current format, so the migrations
+    // are no-ops; newProject routes through the wrapper anyway — the
+    // no-exceptions rule is the point. Without the stamp the speed migration
+    // multiplies every default layer and preset speed by 60, in place.
     // fromDisk: false — a NEW project is new work and takes the current
     // (variable-power) defaults. The legacy constant-power materialisation is
     // for documents that were already cut, and must not touch this path.
+    //
+    // New carries over the current bed size, start corner and origin. Leaving
+    // them out would let the load defaults for old files (bottom-left) flip
+    // where the next job burns. All four are saved per project, so after
+    // opening a file they are that file's, which may not match this machine.
+    //
+    // The person's own presets go with them: until saved presets have a store of
+    // their own, the open project is the only thing holding them. Built-ins come
+    // fresh from Kerf, so a file with multiplied speeds cannot pass them on.
+    const { workspaceWidth, workspaceHeight, startCorner, originTop, materials } =
+      useStore.getState();
+    const builtInIds = new Set(DEFAULT_MATERIALS.map((m) => m.id));
+    const ownPresets = materials.filter((m) => !builtInIds.has(m.id));
     loadProjectWithMigrations(
       {
         version: "0.1.0",
+        formatVersion: KERF_FORMAT_VERSION,
         name: "Untitled",
         objects: [],
         layers: DEFAULT_LAYERS,
         camera: { x: 0, y: 0, zoom: 1 },
-        workspaceWidth: 500,
-        workspaceHeight: 300,
+        workspaceWidth,
+        workspaceHeight,
+        startCorner,
+        originTop,
         notes: "",
-        materials: DEFAULT_MATERIALS,
+        materials: [...DEFAULT_MATERIALS, ...ownPresets],
       },
       { fromDisk: false }
     );

@@ -81,13 +81,13 @@ describe("LayerPanel — fillLine mode", () => {
 
     // Find the power input inside the Line Pass section (after "Line Pass" text)
     // There are multiple power inputs; the line overlay one reads from lineOverlay.power = 90
-    const numberInputs = Array.from(
-      container.querySelectorAll("input[type='number']")
-    ) as HTMLInputElement[];
-    const powerInput = numberInputs.find((inp) => inp.value === "90");
-    expect(powerInput).toBeDefined();
+    const powerInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Engrave line pass power"]'
+    );
+    expect(powerInput?.value).toBe("90");
 
     fireEvent.change(powerInput!, { target: { value: "75" } });
+    fireEvent.keyDown(powerInput!, { key: "Enter" });
     expect(useStore.getState().layers[0].lineOverlay?.power).toBe(75);
   });
 

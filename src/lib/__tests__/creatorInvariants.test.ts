@@ -4,7 +4,7 @@
  *
  * Swept creators (through PRODUCTION code paths):
  *  - SVG import  (_testImportSvgWithLayers — full parse→walk→store pipeline)
- *  - DXF import  (importDxfDirect)
+ *  - DXF import  (importDxfRows)
  *  - PDF import  (extractVectorPaths with a synthetic operator list)
  *  - image trace (buildTracedPathObjects — the dialog's commit construction)
  *  - pen tool    (pointer handlers + double-click commit)
@@ -88,7 +88,7 @@ import opentype from "opentype.js";
 import { useStore } from "../../app/store";
 import type { DesignObject, PathPoint } from "../../app/types";
 import { assertPointsInvariant } from "../geometry/__tests__/pointsInvariant";
-import { importDxfDirect } from "../fileOps/dxfImport";
+import { importDxfRows } from "../fileOps/dxfImport";
 import { extractVectorPaths } from "../fileOps/pdfImport";
 import { _testImportSvgWithLayers } from "../../components/panels/SvgImportDialog";
 import { buildTracedPathObjects } from "../../components/panels/ImageTraceDialog";
@@ -201,7 +201,8 @@ describe("SVG import", () => {
 
 describe("DXF import", () => {
   it("typical polyline + arc satisfy the invariant", () => {
-    importDxfDirect(`0
+    importDxfRows(
+      `0
 SECTION
 2
 ENTITIES
@@ -236,13 +237,16 @@ ARC
 0
 ENDSEC
 0
-EOF`);
+EOF`,
+      null
+    );
     expect(useStore.getState().objects.length).toBe(2);
     sweepStore();
   });
 
   it("DEGENERATE: collinear horizontal polyline gets a true zero-height bbox", () => {
-    importDxfDirect(`0
+    importDxfRows(
+      `0
 SECTION
 2
 ENTITIES
@@ -265,7 +269,9 @@ LWPOLYLINE
 0
 ENDSEC
 0
-EOF`);
+EOF`,
+      null
+    );
     const obj = useStore.getState().objects[0];
     expect(obj.type).toBe("path");
     expect(obj.transform.height).toBe(0);

@@ -6,7 +6,7 @@
  *   - layers: stable array ref (Zustand returns the same reference until
  *     the layers array changes, not a new array literal each render)
  *   - activeLayerIndex: scalar
- *   - updateLayer: stable function ref
+ *   - edits go through editLayer, so each one can be undone
  *   Derivation of `active` happens OUTSIDE the selectors, after all three
  *   reads, mirroring the LayerPanel.tsx:30-33 pattern exactly.
  *   Speed uses a bare number field (no log-scale slider) — the full
@@ -15,14 +15,16 @@
 
 import { useStore } from "../../app/store";
 import { clampSpeed, effectiveMaxSpeed, rasterMaxSpeed } from "../../lib/speedScale";
+import { NumberField } from "../ui/NumberField";
+import { editLayer, handleHistoryKey, useSliderToken } from "../../app/store/layerEdits";
 
 export function ActiveLayerStrip() {
   // SEPARATE scalar/stable-ref selectors — no object literal returned (Error-185 safe)
   const layers = useStore((s) => s.layers);
   const activeLayerIndex = useStore((s) => s.activeLayerIndex);
-  const updateLayer = useStore((s) => s.updateLayer);
   const grblMaxX = useStore((s) => s.grblMaxFeedRateX);
   const grblMaxY = useStore((s) => s.grblMaxFeedRateY);
+  const slide = useSliderToken();
 
   // Derive active layer OUTSIDE the selector
   const active = layers.find((l) => l.index === activeLayerIndex);
@@ -33,18 +35,20 @@ export function ActiveLayerStrip() {
       ? rasterMaxSpeed(grblMaxX, grblMaxY)
       : effectiveMaxSpeed(grblMaxX, grblMaxY);
 
-  function handlePowerChange(e: React.ChangeEvent<HTMLInputElement>) {
-    const val = Math.max(0, Math.min(100, Number(e.target.value)));
+  const percent = (n: number) => Math.max(0, Math.min(100, n));
+
+  function setPower(val: number, token?: object) {
     // Clear activePreset when user manually changes cut settings (mirrors LayerPanel.tsx:123-129)
-    updateLayer(active!.index, { power: val, activePreset: undefined });
+    editLayer(active!.index, { power: val, activePreset: undefined }, token);
   }
 
   function handleSpeedChange(v: number) {
-    updateLayer(active!.index, { speed: v, activePreset: undefined });
+    editLayer(active!.index, { speed: v, activePreset: undefined });
   }
 
   return (
     <div
+      onKeyDown={handleHistoryKey}
       style={{
         flexShrink: 0,
         borderBottom: "1px solid var(--border)",
@@ -95,25 +99,21 @@ export function ActiveLayerStrip() {
           max="100"
           step="1"
           value={active.power}
-          onChange={handlePowerChange}
+          {...slide.ends}
+          onChange={(e) => setPower(percent(Number(e.target.value)), slide.token())}
           style={{ flex: 1, accentColor: "var(--accent)" }}
         />
-        <input
-          type="number"
-          min="0"
-          max="100"
+        {/* Keyed by layer, so a half-typed number cannot land on another one */}
+        <NumberField
+          key={active.index}
+          label="Active layer power"
+          min={0}
+          max={100}
           value={active.power}
-          onChange={handlePowerChange}
-          style={{
-            width: "40px",
-            background: "var(--bg-input)",
-            border: "1px solid var(--border)",
-            borderRadius: "var(--radius-sm)",
-            color: "var(--text-primary)",
-            padding: "2px 4px",
-            fontSize: "11px",
-            textAlign: "right",
-          }}
+          limit={percent}
+          onCommit={setPower}
+          width={40}
+          side="left"
         />
         <span style={{ fontSize: "10px", color: "var(--text-muted)", flexShrink: 0 }}>%</span>
       </div>
@@ -125,22 +125,18 @@ export function ActiveLayerStrip() {
         >
           Speed
         </span>
-        <input
-          type="number"
-          min="1"
+        <NumberField
+          key={active.index}
+          label="Active layer speed"
+          min={1}
           max={max}
           value={active.speed}
-          onChange={(e) => handleSpeedChange(clampSpeed(Number(e.target.value), max))}
-          style={{
-            flex: 1,
-            background: "var(--bg-input)",
-            border: "1px solid var(--border)",
-            borderRadius: "var(--radius-sm)",
-            color: "var(--text-primary)",
-            padding: "2px 4px",
-            fontSize: "11px",
-            textAlign: "right",
-          }}
+          whole="Speed"
+          refuse={(n) => n < 1}
+          limit={(n) => clampSpeed(n, max)}
+          onCommit={handleSpeedChange}
+          // The box takes the row, so its line sits in the box's own empty left.
+          lineAt={{ left: 2, maxWidth: "calc(100% - 56px)" }}
         />
         <span style={{ fontSize: "10px", color: "var(--text-muted)", flexShrink: 0 }}>mm/min</span>
       </div>

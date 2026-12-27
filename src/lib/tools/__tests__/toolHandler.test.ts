@@ -16,6 +16,7 @@ import {
   _testPointToSegmentDist,
   _testHitTest,
   handleViewportPointerDown,
+  handleViewportClick,
 } from "../toolHandler";
 
 function makeRect(
@@ -263,6 +264,8 @@ describe("S3 — Position Laser frame (moved from parent S5)", () => {
   ] as const)("originTop=%s: canvas (120, 100) jogs to the machine frame", async (top, line) => {
     useStore.setState({ originTop: top });
     handleViewportPointerDown(120, 100, event);
+    expect(sends()).toEqual([]);
+    handleViewportClick(120, 100);
     await vi.waitFor(() => expect(sends()).toEqual([line]));
   });
 });

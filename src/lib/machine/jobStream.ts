@@ -19,9 +19,10 @@
  *   ("unknown" deliberately retains jobRunning so STOP stays live)
  */
 
-import { invoke, Channel } from "@tauri-apps/api/core";
+import { Channel } from "@tauri-apps/api/core";
 import { useStore } from "../../app/store";
-import { machineConnection, PERMIT_REFUSED_PREFIX } from "./connection";
+import { invokeMachine } from "./activityLedger";
+import { linkToken, machineConnection, PERMIT_REFUSED_PREFIX } from "./connection";
 import type { JobSession } from "./jobSession";
 import {
   bufferedJobLines,
@@ -172,6 +173,7 @@ interface JobEvent {
 async function streamJobBuffered(gcode: string, opts: StreamJobOptions): Promise<StreamJobResult> {
   const store = useStore.getState();
   const session = opts.session;
+  const link = linkToken(); // the connection this job runs on
   const sentLines = bufferedJobLines(gcode);
 
   const channel = new Channel<JobEvent>();
@@ -225,7 +227,7 @@ async function streamJobBuffered(gcode: string, opts: StreamJobOptions): Promise
   let refused = false;
 
   try {
-    const outcome = await invoke<string>("serial_stream_job", {
+    const outcome = await invokeMachine<string>("serial_stream_job", {
       gcode,
       jobEpoch: session.jobId,
       laserModeVerified: useStore.getState().grblLaserMode,
@@ -327,7 +329,7 @@ async function streamJobBuffered(gcode: string, opts: StreamJobOptions): Promise
 
   if (portDisconnected) {
     try {
-      await machineConnection.disconnect();
+      await machineConnection.disconnect(link);
     } catch {
       /* port already gone */
     }
@@ -354,6 +356,7 @@ export async function streamJob(gcode: string, opts: StreamJobOptions): Promise<
   const lines = gcode.split("\n").filter((l) => l.trim() && !l.startsWith(";"));
 
   const session = opts.session;
+  const link = linkToken(); // the connection this job runs on
   let endState: StreamJobResult["endState"] = "complete";
   let portDisconnected = false;
   let refused = false;
@@ -470,7 +473,7 @@ export async function streamJob(gcode: string, opts: StreamJobOptions): Promise<
   // shared stop above so the reset has already been attempted before teardown.
   if (portDisconnected) {
     try {
-      await machineConnection.disconnect();
+      await machineConnection.disconnect(link);
     } catch {
       /* port already gone */
     }

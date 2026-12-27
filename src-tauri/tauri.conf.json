@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicklascschmidt/tauri-v2-schema/refs/heads/main/tauri.conf.json",
   "productName": "Kerf",
-  "version": "0.8.32",
+  "version": "0.8.33",
   "identifier": "com.kerf.laser",
   "build": {
     "frontendDist": "../dist",
@@ -19,7 +19,8 @@
         "minHeight": 600,
         "decorations": true,
         "resizable": true,
-        "dragDropEnabled": false
+        "dragDropEnabled": false,
+        "acceptFirstMouse": true
       }
     ],
     "security": {

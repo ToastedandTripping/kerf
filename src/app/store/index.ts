@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { DesignObject } from "../types";
+import type { DesignObject, Layer } from "../types";
 import { DEFAULT_LAYERS, KERF_FORMAT_VERSION, LINE_OVERLAY_DEFAULTS } from "../types";
 import { clampPowerMin } from "../types";
 
@@ -54,10 +54,10 @@ function remapLayerIndexDeep(
 }
 
 // refresh-cut-vs-screen F7: apply a layer-index PERMUTATION to live state.
-// Reorder undo/redo use this rather than a layers+objects snapshot: layer edits
-// are not undoable and some imports are not either, so a snapshot would revert
-// them; a permutation commutes with both, and LIFO order means every earlier
-// objects snapshot meets the numbering it was taken under.
+// Reorder undo/redo use this rather than a layers+objects snapshot: some imports
+// are not undoable, so a snapshot would revert them; a permutation commutes with
+// them, and LIFO order means every earlier objects snapshot and layer edit step
+// meets the numbering it was taken under.
 function applyLayerIndexMap(state: AppState, map: ReadonlyMap<number, number>): Partial<AppState> {
   const layers = state.layers
     .map((l) => ({ ...l, index: map.get(l.index) ?? l.index }))
@@ -388,6 +388,21 @@ export const useStore = create<AppState>((set, get) => ({
       isDirty: true,
       gcodeStale: state.gcodeResult !== null ? true : state.gcodeStale,
     })),
+  // Undo and redo of a layer edit. A key the layer did not have is removed in
+  // the same write, and the pair is clamped as at every other door, including
+  // an outline pass handed back whole as an old file may have left it.
+  restoreLayer: (index, values, absent) =>
+    set((state) => ({
+      layers: state.layers.map((l) => {
+        if (l.index !== index) return l;
+        const next: Layer = { ...l, ...values };
+        if (values.lineOverlay) next.lineOverlay = clampLayerPower(values.lineOverlay);
+        for (const key of absent) delete (next as Partial<Layer>)[key];
+        return clampLayerPower(next);
+      }),
+      isDirty: true,
+      gcodeStale: state.gcodeResult !== null ? true : state.gcodeStale,
+    })),
 
   // Camera
   camera: { x: 0, y: 0, zoom: 1 },
@@ -676,6 +691,8 @@ export const useStore = create<AppState>((set, get) => ({
   setAccessoryFlags: (v) => set({ accessoryFlags: v }),
   statusStale: true, // B2b: starts stale (no valid status yet)
   setStatusStale: (v) => set({ statusStale: v }),
+  stopOutcome: null,
+  setStopOutcome: (view) => set({ stopOutcome: view }),
 
   // Workstream E: workspace verification
   workspaceVerified: false,
@@ -911,6 +928,8 @@ export const useStore = create<AppState>((set, get) => ({
   // UI
   showConsole: false,
   setShowConsole: (v) => set({ showConsole: v }),
+  consoleReveal: 0,
+  revealConsole: () => set((s) => ({ showConsole: true, consoleReveal: s.consoleReveal + 1 })),
   statusMessage: null,
   setStatusMessage: (msg) => {
     set({ statusMessage: msg });

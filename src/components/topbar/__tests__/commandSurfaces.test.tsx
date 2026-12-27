@@ -88,6 +88,17 @@ describe("F4 sheet and palette open state lives in openDialogs", () => {
     expect(shown()).toBeNull();
   });
 
+  it.each([
+    ["Selection", "Cancel the drag", "Esc while dragging"],
+    ["Transform", "Move without guides", "Ctrl/⌘ while dragging"],
+  ])("the sheet lists, under %s, %s", (group, action, keys) => {
+    useStore.setState({ openDialogs: new Set(["shortcuts"]) });
+    render(<ShortcutOverlay />);
+    const row = screen.getByText(action).parentElement!;
+    expect(row.textContent).toBe(action + keys);
+    expect(row.parentElement!.querySelector("h3")!.textContent).toBe(group);
+  });
+
   it("Ctrl+K opens the palette in openDialogs, Escape closes it, and reopening resets the search", () => {
     render(<CommandPalette />);
     const tracked = () => useStore.getState().openDialogs.has("commandPalette");

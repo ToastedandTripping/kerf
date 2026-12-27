@@ -215,6 +215,7 @@ export interface Layer {
   lineOverlay?: LineOverlay;
   // Material preset tracking
   activePreset?: string; // name of applied preset, undefined = custom settings
+  activePresetId?: string; // which one, counted only while activePreset is its name
 }
 
 export interface MaterialPreset {

@@ -4,6 +4,10 @@ import { useStore } from "../../app/store";
 
 const SHORTCUT_GROUPS = [
   {
+    title: "Machine",
+    shortcuts: [{ keys: "Ctrl+. / ⌘. / Shift+Esc", action: "STOP (sends a controller reset)" }],
+  },
+  {
     title: "File",
     shortcuts: [
       { keys: "Ctrl+N", action: "New project" },
@@ -47,6 +51,7 @@ const SHORTCUT_GROUPS = [
       { keys: "Ctrl+Shift+I", action: "Invert selection" },
       { keys: "Tab / Shift+Tab", action: "Cycle objects" },
       { keys: "Esc", action: "Deselect" },
+      { keys: "Esc while dragging", action: "Cancel the drag" },
     ],
   },
   {
@@ -63,6 +68,7 @@ const SHORTCUT_GROUPS = [
       { keys: "Ctrl+Shift+V", action: "Flip vertical" },
       { keys: "PgUp / PgDn", action: "Z-order up/down" },
       { keys: "Ctrl+PgUp/Dn", action: "Z-order front/back" },
+      { keys: "Ctrl/⌘ while dragging", action: "Move without guides" },
     ],
   },
   {

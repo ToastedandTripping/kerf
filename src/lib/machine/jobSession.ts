@@ -20,7 +20,9 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { useStore } from "../../app/store";
+import { invokeMachine } from "./activityLedger";
 import { machineConnection } from "./connection";
+import { stopJobBegan } from "./stopOutcome";
 
 /** Outcome of a completed job session. */
 export type SessionOutcome = "complete" | "cancelled" | "aborted" | "alarm" | "error" | "unknown";
@@ -55,7 +57,7 @@ export async function beginJobSession(label: string): Promise<JobSession | null>
   // Acquire backend job ID.
   let jobId: number;
   try {
-    jobId = await invoke<number>("serial_job_begin");
+    jobId = await invokeMachine<number>("serial_job_begin");
   } catch (e) {
     const store = useStore.getState();
     store.addConsoleLine(`Cannot start ${label}: ${String(e)}`, "error");
@@ -64,7 +66,14 @@ export async function beginJobSession(label: string): Promise<JobSession | null>
 
   const session = new JobSession(jobId, label);
   activeSession = session;
+  // Native admitted the job, so an earlier stop's settled line is history.
+  stopJobBegan();
   return session;
+}
+
+/** True while a job session exists or a stopped one is still tearing down. */
+export function jobSessionBusy(): boolean {
+  return activeSession !== null || stoppingPromise !== null;
 }
 
 /**

@@ -14,6 +14,7 @@ import {
 import { computeAABB } from "../geometry";
 import { findNearestSnapPoint, snapThresholdMm, ellipseDiameter } from "../measure";
 import { PX_PER_MM, ROTATE_HANDLE_OFFSET_PX, screenPxToMm } from "../constants";
+import { isStopChord } from "../stopKey";
 
 // Handle types for resize/rotate
 export type HandleType = "nw" | "n" | "ne" | "w" | "e" | "sw" | "s" | "se" | "rotate" | null;
@@ -33,6 +34,15 @@ interface DragState {
   // Handle resize/rotate
   activeHandle: HandleType;
   handleOriginal: { x: number; y: number; width: number; height: number } | null;
+  /** What this press started. Null for text, pen, measure and Position presses,
+   *  and for a node-tool press that took hold of no node. */
+  kind: "move" | "resize" | "rotate" | "marquee" | "shape" | "node" | null;
+  /** The pressed objects as they were, for guides and for Escape. */
+  pressed: Map<string, DesignObject>;
+  /** Set once the pointer has travelled far enough to move anything. */
+  pastThreshold: boolean;
+  selectionBefore: string[];
+  projectEpoch: number;
 }
 
 const drag: DragState = {
@@ -45,7 +55,20 @@ const drag: DragState = {
   marqueeDirection: "ltr",
   activeHandle: null,
   handleOriginal: null,
+  kind: null,
+  pressed: new Map(),
+  pastThreshold: false,
+  selectionBefore: [],
+  projectEpoch: 0,
 };
+
+/** Screen px a press must travel before it moves, resizes, rotates or edits a node. */
+const DRAG_THRESHOLD_PX = 4;
+/** A guide pulls from this many screen px, and never from further than the mm cap. */
+const GUIDE_REACH_PX = 6;
+const GUIDE_REACH_MAX_MM = 2;
+
+const cancelListeners = new Set<() => void>();
 
 // --- PEN TOOL STATE ---
 const PEN_CLOSE_RADIUS = 8; // screen pixels
@@ -158,15 +181,121 @@ export function isPointerDragging(): boolean {
   return drag.isDragging;
 }
 
+/** A move, resize, rotate, marquee, shape drawing or node drag is in progress. */
+export function isGestureLive(): boolean {
+  return (
+    drag.isDragging && drag.kind !== null && drag.projectEpoch === useStore.getState().projectEpoch
+  );
+}
+
+/** Tells the canvas to drop what it drew for a gesture that Escape ended. */
+export function onGestureCancel(listener: () => void): () => void {
+  cancelListeners.add(listener);
+  return () => {
+    cancelListeners.delete(listener);
+  };
+}
+
+function resetDrag() {
+  drag.isDragging = false;
+  drag.dragTarget = null;
+  drag.isMarquee = false;
+  drag.activeHandle = null;
+  drag.handleOriginal = null;
+  drag.originalTransforms.clear();
+  drag.kind = null;
+  drag.pressed.clear();
+  drag.pastThreshold = false;
+  nodeDrag.isDragging = false;
+  nodeDrag.nodeIndex = -1;
+  nodeDrag.target = null;
+  nodeDrag.originalPoints = [];
+}
+
+/** False until the pointer has really travelled from the press, true from then on. */
+function pastDragThreshold(worldX: number, worldY: number): boolean {
+  if (!drag.pastThreshold) {
+    const { zoom } = useStore.getState().camera;
+    const travelled = Math.hypot(worldX - drag.startX, worldY - drag.startY);
+    drag.pastThreshold = travelled > screenPxToMm(DRAG_THRESHOLD_PX, zoom);
+  }
+  return drag.pastThreshold;
+}
+
+/** A node drag is one undo step: the path as pressed against the path as left.
+ *  It records only that path, so none of it can reach another file. */
+function commitNodeDrag() {
+  const store = useStore.getState();
+  for (const [id, before] of drag.pressed) {
+    const after = store.objectsById.get(id);
+    if (!after || after === before) continue;
+    const put = (o: DesignObject) => () =>
+      useStore.getState().updateObject(id, { points: o.points, transform: o.transform });
+    store.pushCommand({ type: "node-edit", undo: put(before), redo: put(after) });
+  }
+}
+
+/** Remember the objects a press took hold of (P6: O(1) lookup). */
+function capturePressed(ids: string[]) {
+  const { objectsById } = useStore.getState();
+  for (const id of ids) {
+    const obj = objectsById.get(id);
+    if (!obj) continue;
+    drag.pressed.set(id, obj);
+    drag.originalTransforms.set(id, {
+      x: obj.transform.x,
+      y: obj.transform.y,
+      width: obj.transform.width,
+      height: obj.transform.height,
+      rotation: obj.transform.rotation,
+    });
+  }
+}
+
+/** A project opened mid-drag: what the gesture holds belongs to the old one,
+ *  and a reopened file has the same ids. Drop it without writing anything. */
+function dropIfProjectChanged(): boolean {
+  const store = useStore.getState();
+  if (drag.kind === null || drag.projectEpoch === store.projectEpoch) return false;
+  store.setGuides([]);
+  if (drag.kind === "shape") store.setDrawingObject(null);
+  resetDrag();
+  return true;
+}
+
+/** Escape: end the gesture as if it never happened. The undo stack is not touched. */
+function cancelGesture() {
+  const store = useStore.getState();
+  if (drag.kind === "shape") {
+    store.setDrawingObject(null);
+  } else if (drag.kind === "marquee") {
+    store.setSelectedIds(drag.selectionBefore);
+  } else if (drag.pastThreshold) {
+    store.updateObjects(
+      [...drag.pressed].map(([id, was]) => ({
+        id,
+        partial: {
+          transform: was.transform,
+          ...(was.points && { points: was.points }),
+          ...(was.children && { children: was.children }),
+        },
+      }))
+    );
+  }
+  store.setGuides([]);
+  resetDrag();
+  for (const listener of cancelListeners) listener();
+}
+
 export function handleViewportPointerDown(worldX: number, worldY: number, e: React.PointerEvent) {
   const store = useStore.getState();
   const tool = store.activeTool;
 
+  resetDrag();
   drag.startX = worldX;
   drag.startY = worldY;
   drag.isDragging = true;
-  drag.isMarquee = false;
-  drag.activeHandle = null;
+  drag.projectEpoch = store.projectEpoch;
 
   switch (tool) {
     case "select":
@@ -187,7 +316,7 @@ export function handleViewportPointerDown(worldX: number, worldY: number, e: Rea
       handleNodeDown(worldX, worldY, e);
       break;
     case "positionLaser":
-      handlePositionLaserDown(worldX, worldY);
+      positionPress = { x: worldX, y: worldY };
       break;
     case "measure":
       handleMeasureDown(worldX, worldY);
@@ -200,7 +329,23 @@ export function handleViewportPointerDown(worldX: number, worldY: number, e: Rea
   }
 }
 
-export function handleViewportPointerMove(worldX: number, worldY: number, _e: React.PointerEvent) {
+export function handleViewportPointerMove(worldX: number, worldY: number, e: React.PointerEvent) {
+  if (dropIfProjectChanged()) return;
+
+  // A drag belongs to what the press started, whatever the tool is by now
+  // (Shift+Escape passes through to the shortcuts and switches to Select).
+  if (drag.isDragging && drag.kind !== null) {
+    if (drag.kind === "shape") {
+      const shape = useStore.getState().drawingObject;
+      if (shape && pastDragThreshold(worldX, worldY)) handleShapeMove(worldX, worldY, shape.type);
+    } else if (drag.kind === "node") {
+      if (pastDragThreshold(worldX, worldY)) handleNodeMove(worldX, worldY);
+    } else {
+      handleSelectMove(worldX, worldY, e);
+    }
+    return;
+  }
+
   const store = useStore.getState();
   const tool = store.activeTool;
 
@@ -210,75 +355,34 @@ export function handleViewportPointerMove(worldX: number, worldY: number, _e: Re
     return;
   }
 
-  // Node tool tracks drag independently
-  if (tool === "node") {
-    if (nodeDrag.isDragging) {
-      handleNodeMove(worldX, worldY);
-    }
-    return;
-  }
-
   // Measure tool tracks hover even without drag
   if (tool === "measure") {
     handleMeasureMove(worldX, worldY);
-    return;
-  }
-
-  // Pan tool: handled in Viewport's handlePointerMove via isPanning.
-  if (tool === "pan") return;
-
-  if (!drag.isDragging) return;
-
-  switch (tool) {
-    case "select":
-      handleSelectMove(worldX, worldY, _e);
-      break;
-    case "rectangle":
-    case "ellipse":
-    case "line":
-      handleShapeMove(worldX, worldY, tool);
-      break;
   }
 }
 
 export function handleViewportPointerUp(worldX: number, worldY: number, _e: React.PointerEvent) {
   if (!drag.isDragging) return;
+  if (dropIfProjectChanged()) return;
 
+  // Text, measure and Position presses have nothing to do here, and the pan
+  // tool is handled entirely in Viewport.
+  const tool = useStore.getState().activeTool;
+  if (drag.kind === "shape") handleShapeUp();
+  else if (drag.kind === "node") commitNodeDrag();
+  else if (drag.kind !== null) handleSelectUp(worldX, worldY);
+  else if (tool === "pen") handlePenUp();
+
+  resetDrag();
+}
+
+/** Right-click with the Select tool takes hold of the shape under the pointer,
+ *  unless it is already part of the selection. */
+export function selectForContextMenu(worldX: number, worldY: number) {
   const store = useStore.getState();
-  const tool = store.activeTool;
-
-  switch (tool) {
-    case "select":
-      handleSelectUp(worldX, worldY);
-      break;
-    case "rectangle":
-    case "ellipse":
-    case "line":
-      handleShapeUp();
-      break;
-    case "pen":
-      handlePenUp();
-      break;
-    case "node":
-      handleNodeUp();
-      break;
-    case "measure":
-      // No up-action; down-handler already committed the measurement.
-      break;
-    case "pan":
-      // Pan up: handled entirely in Viewport's handlePointerUp (P5 mechanism).
-      break;
-    case "positionLaser":
-    case "text":
-      break;
-  }
-
-  drag.isDragging = false;
-  drag.dragTarget = null;
-  drag.isMarquee = false;
-  drag.activeHandle = null;
-  drag.handleOriginal = null;
-  drag.originalTransforms.clear();
+  if (store.activeTool !== "select") return;
+  const hitId = hitTest(worldX, worldY);
+  if (hitId && !store.selectedSet.has(hitId)) store.setSelectedIds([hitId]);
 }
 
 // --- SELECT TOOL ---
@@ -506,27 +610,17 @@ function pointToSegmentDist(
 
 function handleSelectDown(worldX: number, worldY: number, e: React.PointerEvent) {
   const store = useStore.getState();
+  drag.selectionBefore = store.selectedIds;
 
   // Check handle hit first (only if something is selected)
   if (store.selectedIds.length > 0) {
     const handle = hitTestHandle(worldX, worldY, store.camera.zoom);
     if (handle) {
       drag.activeHandle = handle;
+      drag.kind = handle === "rotate" ? "rotate" : "resize";
       const bbox = getSelectionBBox()!;
       drag.handleOriginal = { x: bbox.x, y: bbox.y, width: bbox.w, height: bbox.h };
-      // Store original transforms for all selected objects (P6: O(1) lookup)
-      for (const id of store.selectedIds) {
-        const obj = store.objectsById.get(id);
-        if (obj) {
-          drag.originalTransforms.set(id, {
-            x: obj.transform.x,
-            y: obj.transform.y,
-            width: obj.transform.width,
-            height: obj.transform.height,
-            rotation: obj.transform.rotation,
-          });
-        }
-      }
+      capturePressed(store.selectedIds);
       return;
     }
   }
@@ -549,20 +643,8 @@ function handleSelectDown(worldX: number, worldY: number, e: React.PointerEvent)
       store.setSelectedIds([hitId]);
     }
     drag.dragTarget = hitId;
-    // Store original positions for all selected objects (P6: O(1) lookup)
-    const selectedIds = useStore.getState().selectedIds;
-    for (const id of selectedIds) {
-      const obj = store.objectsById.get(id);
-      if (obj) {
-        drag.originalTransforms.set(id, {
-          x: obj.transform.x,
-          y: obj.transform.y,
-          width: obj.transform.width,
-          height: obj.transform.height,
-          rotation: obj.transform.rotation,
-        });
-      }
-    }
+    drag.kind = "move";
+    capturePressed(useStore.getState().selectedIds);
   } else {
     // Click on empty space - start marquee selection
     if (!e.shiftKey) {
@@ -570,16 +652,58 @@ function handleSelectDown(worldX: number, worldY: number, e: React.PointerEvent)
     }
     drag.isMarquee = true;
     drag.marqueeDirection = "ltr";
+    drag.kind = "marquee";
   }
 }
 
-function handleSelectMove(worldX: number, worldY: number, e: React.PointerEvent) {
-  // Handle resize/rotate
-  if (drag.activeHandle && drag.handleOriginal) {
-    handleResizeMove(worldX, worldY, e);
-    return;
-  }
+/** The box around some objects as they are drawn, rotation included. */
+function boundsOf(objects: DesignObject[]): { x: number; y: number; w: number; h: number } {
+  // Reduced, never spread: a selection can run to thousands of parts.
+  const boxes = objects.map(computeAABB);
+  const x = boxes.reduce((min, b) => Math.min(min, b.x), Infinity);
+  const y = boxes.reduce((min, b) => Math.min(min, b.y), Infinity);
+  return {
+    x,
+    y,
+    w: boxes.reduce((max, b) => Math.max(max, b.x + b.w), -Infinity) - x,
+    h: boxes.reduce((max, b) => Math.max(max, b.y + b.h), -Infinity) - y,
+  };
+}
 
+/** The smallest pull, within reach, that lines an edge or centre of the moving
+ *  box up with one of another part's, along one axis. */
+function nearestGuide(
+  start: number,
+  size: number,
+  others: Array<{ start: number; size: number }>,
+  reach: number
+): { shift: number; pos: number } | null {
+  const [min, mid, max] = [start, start + size / 2, start + size];
+  let best: { shift: number; pos: number } | null = null;
+  for (const other of others) {
+    const oMin = other.start;
+    const oMid = other.start + other.size / 2;
+    const oMax = other.start + other.size;
+    const pairs: Array<[number, number]> = [
+      [min, oMin],
+      [min, oMax],
+      [min, oMid],
+      [max, oMin],
+      [max, oMax],
+      [max, oMid],
+      [mid, oMid],
+    ];
+    for (const [from, to] of pairs) {
+      const shift = to - from;
+      if (Math.abs(shift) < reach && (!best || Math.abs(shift) < Math.abs(best.shift))) {
+        best = { shift, pos: to };
+      }
+    }
+  }
+  return best;
+}
+
+function handleSelectMove(worldX: number, worldY: number, e: React.PointerEvent) {
   // Handle marquee selection
   if (drag.isMarquee) {
     drag.marqueeDirection = worldX >= drag.startX ? "ltr" : "rtl";
@@ -588,92 +712,61 @@ function handleSelectMove(worldX: number, worldY: number, e: React.PointerEvent)
     return;
   }
 
-  // Handle object dragging
-  if (!drag.dragTarget) return;
-
+  // Move, resize and rotate wait for real travel, then follow all of it.
+  if (!pastDragThreshold(worldX, worldY)) return;
   const store = useStore.getState();
+
+  // Handle resize/rotate
+  if (drag.activeHandle && drag.handleOriginal) {
+    handleResizeMove(worldX, worldY, e);
+    return;
+  }
+
+  // Handle object dragging
+  if (!drag.dragTarget || drag.pressed.size === 0) return;
+
   const dx = worldX - drag.startX;
   const dy = worldY - drag.startY;
+  const box = boundsOf([...drag.pressed.values()]);
 
-  // Compute smart guides: find alignment with non-selected objects
-  const SNAP_THRESHOLD = 2; // mm
+  // Smart guides: the nearest alignment with a part that is not being dragged.
+  // None while the grid is on, which would move the part off the line shown.
   const guides: Array<{ type: "h" | "v"; pos: number }> = [];
-  const otherObjects = store.objects.filter(
-    (o) => !store.selectedSet.has(o.id) && o.visible && !o.locked
-  );
-
-  // Compute selected objects' bounding box (at new position)
-  let selMinX = Infinity,
-    selMinY = Infinity,
-    selMaxX = -Infinity,
-    selMaxY = -Infinity;
-  for (const id of store.selectedIds) {
-    const orig = drag.originalTransforms.get(id);
-    if (!orig) continue;
-    selMinX = Math.min(selMinX, orig.x + dx);
-    selMinY = Math.min(selMinY, orig.y + dy);
-    selMaxX = Math.max(selMaxX, orig.x + dx + orig.width);
-    selMaxY = Math.max(selMaxY, orig.y + dy + orig.height);
-  }
-  const selCenterX = (selMinX + selMaxX) / 2;
-  const selCenterY = (selMinY + selMaxY) / 2;
-
   let snapDx = 0,
     snapDy = 0;
-  let snappedH = false,
-    snappedV = false;
-
-  for (const other of otherObjects) {
-    const ot = other.transform;
-    const oLeft = ot.x,
-      oRight = ot.x + ot.width,
-      oCenterX = ot.x + ot.width / 2;
-    const oTop = ot.y,
-      oBottom = ot.y + ot.height,
-      oCenterY = ot.y + ot.height / 2;
-
-    // Vertical guides (snap X positions)
-    if (!snappedV) {
-      const xEdges = [
-        { sel: selMinX, ref: oLeft },
-        { sel: selMinX, ref: oRight },
-        { sel: selMinX, ref: oCenterX },
-        { sel: selMaxX, ref: oLeft },
-        { sel: selMaxX, ref: oRight },
-        { sel: selMaxX, ref: oCenterX },
-        { sel: selCenterX, ref: oCenterX },
-      ];
-      for (const { sel, ref } of xEdges) {
-        if (Math.abs(sel - ref) < SNAP_THRESHOLD) {
-          snapDx = ref - sel;
-          guides.push({ type: "v", pos: ref });
-          snappedV = true;
-          break;
-        }
-      }
+  if (!store.snapToGrid && !e.ctrlKey && !e.metaKey) {
+    const reach = Math.min(screenPxToMm(GUIDE_REACH_PX, store.camera.zoom), GUIDE_REACH_MAX_MM);
+    const others = store.objects
+      .filter((o) => !drag.pressed.has(o.id) && o.visible && !o.locked)
+      .map(computeAABB);
+    const v = nearestGuide(
+      box.x + dx,
+      box.w,
+      others.map((o) => ({ start: o.x, size: o.w })),
+      reach
+    );
+    const h = nearestGuide(
+      box.y + dy,
+      box.h,
+      others.map((o) => ({ start: o.y, size: o.h })),
+      reach
+    );
+    if (v) {
+      snapDx = v.shift;
+      guides.push({ type: "v", pos: v.pos });
     }
-
-    // Horizontal guides (snap Y positions)
-    if (!snappedH) {
-      const yEdges = [
-        { sel: selMinY, ref: oTop },
-        { sel: selMinY, ref: oBottom },
-        { sel: selMinY, ref: oCenterY },
-        { sel: selMaxY, ref: oTop },
-        { sel: selMaxY, ref: oBottom },
-        { sel: selMaxY, ref: oCenterY },
-        { sel: selCenterY, ref: oCenterY },
-      ];
-      for (const { sel, ref } of yEdges) {
-        if (Math.abs(sel - ref) < SNAP_THRESHOLD) {
-          snapDy = ref - sel;
-          guides.push({ type: "h", pos: ref });
-          snappedH = true;
-          break;
-        }
-      }
+    if (h) {
+      snapDy = h.shift;
+      guides.push({ type: "h", pos: h.pos });
     }
   }
+
+  // Grid snap moves the whole selection by one offset, so gaps are kept. One
+  // object snaps by its unrotated corner, several by the box drawn around them.
+  const single = drag.pressed.size === 1 ? [...drag.pressed.values()][0].transform : null;
+  const anchorX = single ? single.x : box.x;
+  const anchorY = single ? single.y : box.y;
+  const toGrid = (n: number) => Math.round(n / store.gridSize) * store.gridSize;
 
   // P2: Diff guides before writing to avoid unnecessary Zustand set() calls
   const currentGuides = store.guides;
@@ -689,9 +782,7 @@ function handleSelectMove(worldX: number, worldY: number, e: React.PointerEvent)
   // positions inside the group. Individual child paths never receive independent
   // snap, so traced-image groups move without letter-scatter.
   const updates: Array<{ id: string; partial: Partial<DesignObject> }> = [];
-  for (const id of store.selectedIds) {
-    const original = drag.originalTransforms.get(id);
-    if (!original) continue;
+  for (const [id, original] of drag.originalTransforms) {
     const obj = store.objectsById.get(id); // P6: O(1) lookup
     if (!obj) continue;
 
@@ -699,8 +790,8 @@ function handleSelectMove(worldX: number, worldY: number, e: React.PointerEvent)
     let newY = original.y + dy + snapDy;
 
     if (store.snapToGrid) {
-      newX = Math.round(newX / store.gridSize) * store.gridSize;
-      newY = Math.round(newY / store.gridSize) * store.gridSize;
+      newX = toGrid(anchorX + dx) + (original.x - anchorX);
+      newY = toGrid(anchorY + dy) + (original.y - anchorY);
     }
 
     // W1b: route through movePartial so path/line points move WITH the transform
@@ -715,6 +806,8 @@ function handleResizeMove(worldX: number, worldY: number, e: React.PointerEvent)
   const handle = drag.activeHandle!;
   const orig = drag.handleOriginal!;
   const shiftKey = e.shiftKey;
+  // What the press took hold of, whatever the selection is by now.
+  const ids = [...drag.originalTransforms.keys()];
 
   if (handle === "rotate") {
     // Rotation: cumulative angle from drag start to current cursor, about
@@ -733,7 +826,7 @@ function handleResizeMove(worldX: number, worldY: number, e: React.PointerEvent)
 
     const rotUpdates: Array<{ id: string; partial: Partial<DesignObject> }> = [];
 
-    if (store.selectedIds.length > 1) {
+    if (ids.length > 1) {
       // R4: multi-select orbit — compute cumulative angle from original snapshot
       // (critic must-fix #3): the rotate branch resets drag.startX/Y each tick
       // for incremental single-object rotation. For multi-select orbit we can't
@@ -747,7 +840,7 @@ function handleResizeMove(worldX: number, worldY: number, e: React.PointerEvent)
       const selCx = orig.x + orig.width / 2;
       const selCy = orig.y + orig.height / 2;
 
-      for (const id of store.selectedIds) {
+      for (const id of ids) {
         const objOrig = drag.originalTransforms.get(id);
         if (!objOrig) continue;
         const obj = store.objectsById.get(id);
@@ -790,7 +883,7 @@ function handleResizeMove(worldX: number, worldY: number, e: React.PointerEvent)
       }
     } else {
       // Single-object rotation: incremental (unchanged path)
-      for (const id of store.selectedIds) {
+      for (const id of ids) {
         const obj = store.objectsById.get(id);
         if (!obj) continue;
         rotUpdates.push({
@@ -815,11 +908,11 @@ function handleResizeMove(worldX: number, worldY: number, e: React.PointerEvent)
   // --- Resize ---
 
   // R1d: Local-axis resize for a single rotated object.
-  // Gate: only fires when selectedIds.length === 1 AND rotation !== 0.
+  // Gate: only fires when one object was pressed AND rotation !== 0.
   // At rot=0 or multi-select: fall through to the unchanged screen-axis code below.
   // Axis-aligned safety is BY THE GATE — the new code never runs at rot=0.
-  if (store.selectedIds.length === 1) {
-    const id = store.selectedIds[0];
+  if (ids.length === 1) {
+    const id = ids[0];
     const objOrig = drag.originalTransforms.get(id);
     const obj = store.objectsById.get(id);
     if (objOrig && obj) {
@@ -1020,7 +1113,7 @@ function handleResizeMove(worldX: number, worldY: number, e: React.PointerEvent)
 
   // Scale each selected object proportionally (P1: batched, P6: O(1) lookup)
   const scaleUpdates: Array<{ id: string; partial: Partial<DesignObject> }> = [];
-  for (const id of store.selectedIds) {
+  for (const id of ids) {
     const objOrig = drag.originalTransforms.get(id);
     if (!objOrig) continue;
     const obj = store.objectsById.get(id);
@@ -1096,7 +1189,7 @@ function handleSelectUp(_worldX: number, _worldY: number) {
       { x: number; y: number; width: number; height: number; rotation: number }
     >();
 
-    for (const id of store.selectedIds) {
+    for (const id of originalPositions.keys()) {
       const obj = store.objectsById.get(id);
       if (obj) {
         finalPositions.set(id, {
@@ -1171,7 +1264,7 @@ function handleSelectUp(_worldX: number, _worldY: number) {
       originalPositions.set(id, { x: orig.x, y: orig.y });
     }
 
-    for (const id of store.selectedIds) {
+    for (const id of originalPositions.keys()) {
       const obj = store.objectsById.get(id);
       if (obj) {
         finalPositions.set(id, { x: obj.transform.x, y: obj.transform.y });
@@ -1243,6 +1336,7 @@ function handleShapeDown(worldX: number, worldY: number, tool: string) {
   }
 
   store.setDrawingObject(baseObj);
+  drag.kind = "shape";
 }
 
 function handleShapeMove(worldX: number, worldY: number, tool: string) {
@@ -1303,7 +1397,13 @@ function handleShapeUp() {
   if (!obj) return;
 
   const t = obj.transform;
-  if (t.width < 1 && t.height < 1 && obj.type !== "line") {
+  // A click is not a shape, and nor is a flat rectangle or ellipse, which would
+  // still be cut as a line. A line only has to have some length.
+  const tooSmall =
+    obj.type === "line"
+      ? t.width === 0 && t.height === 0
+      : Math.min(t.width, t.height) < POINTS_EPSILON || (t.width < 1 && t.height < 1);
+  if (tooSmall) {
     store.setDrawingObject(null);
     return;
   }
@@ -1561,7 +1661,8 @@ function handleNodeDown(worldX: number, worldY: number, _e: React.PointerEvent) 
           pathId: store.nodeEditState.pathId,
           selectedNodeIndex: hit.index,
         });
-        store.beginPropertyEdit();
+        drag.kind = "node";
+        capturePressed([obj.id]);
       }
       return;
     }
@@ -1661,16 +1762,6 @@ function handleNodeMove(worldX: number, worldY: number) {
   // W1b: transform ≡ pointsBBox while nodes move; R2 F7: untouched nodes keep
   // their world position on a rotated path (rotation itself is never written).
   store.updateObject(pathId, pointsPartialKeepingPlacement(obj, newPoints, nodeDrag.centreBefore));
-}
-
-function handleNodeUp() {
-  if (nodeDrag.isDragging) {
-    useStore.getState().commitPropertyEdit();
-    nodeDrag.isDragging = false;
-    nodeDrag.nodeIndex = -1;
-    nodeDrag.target = null;
-    nodeDrag.originalPoints = [];
-  }
 }
 
 /** R2 F7: the rotation centre of an object (its transform bbox centre). */
@@ -1833,7 +1924,28 @@ function handleTextDown(worldX: number, worldY: number) {
   store.setTextEditingId(obj.id);
 }
 
-function handlePositionLaserDown(worldX: number, worldY: number) {
+// The Position tool moves the head on the completed click, never on the press: some WebKit versions
+// can let through the press of a click that only brings Kerf forward (lib/firstClick).
+const POSITION_SLOP_PX = 4;
+let positionPress: { x: number; y: number } | null = null;
+
+/** Every press on the canvas, a pan's included, forgets the one before. */
+export function disarmPositionLaser() {
+  positionPress = null;
+}
+
+export function handleViewportClick(worldX: number, worldY: number) {
+  const from = positionPress;
+  positionPress = null;
+  const { activeTool, camera } = useStore.getState();
+  if (from === null || activeTool !== "positionLaser") return;
+  // A drag off the spot cancels.
+  const moved = Math.hypot(worldX - from.x, worldY - from.y);
+  if (moved > screenPxToMm(POSITION_SLOP_PX, camera.zoom)) return;
+  movePositionLaser(from.x, from.y);
+}
+
+function movePositionLaser(worldX: number, worldY: number) {
   const store = useStore.getState();
   if (!store.machineConnected || store.machineState !== "idle") return;
   // Canvas Y to machine Y, by the same rule the generator uses (origin-top: -y)
@@ -1900,10 +2012,11 @@ export function handleToolChange(newTool: ToolType, previousTool: ToolType) {
     cancelPen();
   }
   if (previousTool === "node") {
-    nodeDrag.isDragging = false;
-    nodeDrag.nodeIndex = -1;
-    nodeDrag.target = null;
-    nodeDrag.originalPoints = [];
+    // A node still held gets its undo step before node editing is left.
+    if (drag.kind === "node" && !dropIfProjectChanged()) {
+      commitNodeDrag();
+      resetDrag();
+    }
     useStore.getState().setNodeEditState({ pathId: null, selectedNodeIndex: null });
   }
   // Clear measure state whenever leaving the measure tool OR entering it fresh.
@@ -1925,6 +2038,15 @@ export function handleToolChange(newTool: ToolType, previousTool: ToolType) {
 // --- VIEWPORT KEY HANDLER ---
 
 export function handleViewportKeyDown(e: KeyboardEvent): boolean {
+  // Until the button is released, a shortcut would change the design under the
+  // drag. Escape undoes the drag; every other key is consumed.
+  if (isGestureLive()) {
+    if (isStopChord(e)) return false;
+    e.preventDefault();
+    if (e.key === "Escape") cancelGesture();
+    return true;
+  }
+
   const store = useStore.getState();
   const tool = store.activeTool;
 

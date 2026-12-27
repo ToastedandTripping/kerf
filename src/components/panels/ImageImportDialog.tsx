@@ -3,6 +3,7 @@ import { useStore, generateId } from "../../app/store";
 import type { DesignObject } from "../../app/types";
 import { useEscapeClose } from "../../lib/hooks/useEscapeClose";
 import { useFocusTrap } from "../../lib/hooks/useFocusTrap";
+import { useImportGate } from "../../lib/fileDrop";
 
 const TRACE_TIP_KEY = "kerf_image_trace_tip_dismissed";
 
@@ -41,9 +42,11 @@ export function ImageImportDialog({
     () => localStorage.getItem(TRACE_TIP_KEY) === "1"
   );
 
+  // False while the machine is busy: the window then never paints over STOP.
+  const shown = useImportGate(open, fileName, onClose);
   const dialogRef = useRef<HTMLDivElement>(null);
-  useEscapeClose(open, onClose);
-  useFocusTrap(dialogRef, open);
+  useEscapeClose(shown, onClose);
+  useFocusTrap(dialogRef, shown);
 
   const selectedLayerMode = layers[selectedLayer]?.mode ?? "line";
   const showTraceTip = !tipDismissed && selectedLayerMode === "fill";
@@ -57,7 +60,7 @@ export function ImageImportDialog({
   const effectiveWidthMm = widthMmOverride ?? (imageWidth / effectiveDpi) * 25.4;
   const effectiveHeightMm = heightMmOverride ?? (imageHeight / effectiveDpi) * 25.4;
 
-  if (!open || !imageData) return null;
+  if (!shown || !imageData) return null;
 
   function handleImport() {
     const store = useStore.getState();

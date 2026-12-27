@@ -6,6 +6,28 @@ import { LINE_OVERLAY_DEFAULTS, clampPowerMin } from "../../app/types";
 import { PowerCurveEditor, PowerCurveThumbnail } from "./PowerCurveEditor";
 import type { CurvePoint } from "./PowerCurveEditor";
 import { SpeedInput } from "./SpeedInput";
+import { NumberField } from "../ui/NumberField";
+import { activePresetOf, presetLabel, presetPatch } from "../../lib/presets";
+import {
+  editLayer,
+  editOverlay,
+  handleHistoryKey,
+  useSliderToken,
+} from "../../app/store/layerEdits";
+
+// The limits each box applies when a number is stored.
+const percent = (n: number) => Math.max(0, Math.min(100, n));
+const atLeastZero = (n: number) => Math.max(0, n);
+
+// The Tabs and Perf rows hold two boxes each. Their lines start past both and
+// grow upward, where no row has a box that far right.
+const pastRow = (px: number): React.CSSProperties => ({
+  left: `calc(100% + ${px}px)`,
+  top: "auto",
+  bottom: 0,
+  transform: "none",
+  maxWidth: "84px",
+});
 
 // W4 — minimum power can never exceed commanded power.
 //
@@ -26,7 +48,7 @@ function withPowerClamp(
 }
 
 function powerMinHint(power: number): string {
-  return `Minimum power is capped at Power (${power}%) — min power can never exceed commanded power.`;
+  return `Minimum power is capped at Power (${power}%). Min power can never exceed commanded power.`;
 }
 
 const inputStyle: React.CSSProperties = {
@@ -53,13 +75,13 @@ export function LayerPanel() {
   const layers = useStore((s) => s.layers);
   const activeLayerIndex = useStore((s) => s.activeLayerIndex);
   const setActiveLayerIndex = useStore((s) => s.setActiveLayerIndex);
-  const updateLayer = useStore((s) => s.updateLayer);
   const reorderLayers = useStore((s) => s.reorderLayers);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
   const dragSourceRef = useRef<number | null>(null);
 
   return (
     <div
+      onKeyDown={handleHistoryKey}
       style={{
         borderBottom: "1px solid var(--border)",
         display: "flex",
@@ -126,7 +148,7 @@ export function LayerPanel() {
               position={pos + 1}
               active={layer.index === activeLayerIndex}
               onClick={() => setActiveLayerIndex(layer.index)}
-              onUpdate={(partial) => updateLayer(layer.index, partial)}
+              onUpdate={(partial, token) => editLayer(layer.index, partial, token)}
             />
           </div>
         ))}
@@ -146,11 +168,11 @@ function LayerRow({
   position: number;
   active: boolean;
   onClick: () => void;
-  onUpdate: (partial: Partial<Layer>) => void;
+  onUpdate: (partial: Partial<Layer>, token?: object) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [curveEditorOpen, setCurveEditorOpen] = useState(false);
-  const updateLineOverlay = useStore((s) => s.updateLineOverlay);
+  const slide = useSliderToken();
   const layerObjects = useStore(
     useShallow((s) => s.objects.filter((o) => o.layerIndex === layer.index))
   );
@@ -159,11 +181,11 @@ function LayerRow({
   const addToSelection = useStore((s) => s.addToSelection);
 
   // Clear activePreset when user manually changes cut settings
-  const onManualUpdate = (partial: Partial<Layer>) => {
+  const onManualUpdate = (partial: Partial<Layer>, token?: object) => {
     if (!("activePreset" in partial)) {
-      onUpdate({ ...partial, activePreset: undefined });
+      onUpdate({ ...partial, activePreset: undefined }, token);
     } else {
-      onUpdate(partial);
+      onUpdate(partial, token);
     }
   };
 
@@ -383,7 +405,7 @@ function LayerRow({
       {expanded && (
         <div
           style={{
-            padding: "6px 8px 8px 24px",
+            padding: "6px 8px 12px 24px",
             background: active ? "var(--bg-active)" : "rgba(0,0,0,0.15)",
             display: "flex",
             flexDirection: "column",
@@ -484,25 +506,24 @@ function LayerRow({
                   min="0"
                   max="100"
                   value={layer.power}
+                  {...slide.ends}
                   onChange={(e) =>
-                    onManualUpdate(withPowerClamp(Number(e.target.value), layer.powerMin))
+                    onManualUpdate(
+                      withPowerClamp(Number(e.target.value), layer.powerMin),
+                      slide.token()
+                    )
                   }
                   style={{ flex: 1, accentColor: "var(--accent-warm)" }}
                 />
-                <input
-                  type="number"
-                  min="0"
-                  max="100"
+                <NumberField
+                  label={`${layer.name} power`}
+                  min={0}
+                  max={100}
                   value={layer.power}
-                  onChange={(e) =>
-                    onManualUpdate(
-                      withPowerClamp(
-                        Math.max(0, Math.min(100, Number(e.target.value))),
-                        layer.powerMin
-                      )
-                    )
-                  }
-                  style={{ ...inputStyle, width: "42px", textAlign: "right" }}
+                  limit={percent}
+                  onCommit={(n) => onManualUpdate(withPowerClamp(n, layer.powerMin))}
+                  width={42}
+                  side="left"
                 />
                 <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>%</span>
               </div>
@@ -519,20 +540,24 @@ function LayerRow({
                   min="0"
                   max={layer.power}
                   value={Math.min(layer.powerMin, layer.power)}
+                  {...slide.ends}
                   onChange={(e) =>
-                    onManualUpdate({ powerMin: clampPowerMin(layer.power, Number(e.target.value)) })
+                    onManualUpdate(
+                      { powerMin: clampPowerMin(layer.power, Number(e.target.value)) },
+                      slide.token()
+                    )
                   }
                   style={{ flex: 1, accentColor: "var(--accent-warm)" }}
                 />
-                <input
-                  type="number"
-                  min="0"
+                <NumberField
+                  label={`${layer.name} minimum power`}
+                  min={0}
                   max={layer.power}
                   value={Math.min(layer.powerMin, layer.power)}
-                  onChange={(e) =>
-                    onManualUpdate({ powerMin: clampPowerMin(layer.power, Number(e.target.value)) })
-                  }
-                  style={{ ...inputStyle, width: "42px", textAlign: "right" }}
+                  limit={(n) => clampPowerMin(layer.power, n)}
+                  onCommit={(n) => onManualUpdate({ powerMin: n })}
+                  width={42}
+                  side="left"
                 />
                 <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>%</span>
               </div>
@@ -541,21 +566,24 @@ function LayerRow({
             {/* Speed */}
             <SettingRow label="Speed">
               <SpeedInput
+                label={`${layer.name} speed`}
                 value={layer.speed}
-                onChange={(v) => onManualUpdate({ speed: v })}
+                onChange={(v, token) => onManualUpdate({ speed: v }, token)}
                 raster={layer.mode === "fill" || layer.mode === "fillLine"}
               />
             </SettingRow>
 
             {/* Passes */}
             <SettingRow label="Passes">
-              <input
-                type="number"
-                min="1"
-                max="100"
+              <NumberField
+                label={`${layer.name} passes`}
+                min={1}
                 value={layer.passes}
-                onChange={(e) => onManualUpdate({ passes: Math.max(1, Number(e.target.value)) })}
-                style={{ ...inputStyle, width: "50px", textAlign: "right" }}
+                whole="Passes"
+                refuse={(n) => n < 1}
+                limit={(n) => Math.max(1, n)}
+                onCommit={(n) => onManualUpdate({ passes: n })}
+                width={50}
               />
             </SettingRow>
 
@@ -580,16 +608,15 @@ function LayerRow({
               <>
                 <SettingRow label="Interval">
                   <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
-                    <input
-                      type="number"
-                      min="0.01"
-                      max="5"
-                      step="0.01"
+                    <NumberField
+                      label={`${layer.name} interval`}
+                      min={0.01}
+                      step={0.01}
                       value={layer.interval}
-                      onChange={(e) =>
-                        onManualUpdate({ interval: Math.max(0.01, Number(e.target.value)) })
-                      }
-                      style={{ ...inputStyle, width: "60px", textAlign: "right" }}
+                      refuse={(n) => n <= 0}
+                      limit={(n) => Math.max(0.01, n)}
+                      onCommit={(n) => onManualUpdate({ interval: n })}
+                      width={60}
                     />
                     <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>mm</span>
                   </div>
@@ -631,25 +658,25 @@ function LayerRow({
                               min="2"
                               max="20"
                               value={layer.newsprintCellSize ?? 6}
+                              {...slide.ends}
                               onChange={(e) =>
-                                onManualUpdate({ newsprintCellSize: Number(e.target.value) })
+                                onManualUpdate(
+                                  { newsprintCellSize: Number(e.target.value) },
+                                  slide.token()
+                                )
                               }
                               style={{ flex: 1, accentColor: "var(--accent)" }}
                             />
-                            <input
-                              type="number"
-                              min="2"
-                              max="20"
+                            <NumberField
+                              label={`${layer.name} cell size`}
+                              whole="Cell size"
+                              min={2}
+                              max={20}
                               value={layer.newsprintCellSize ?? 6}
-                              onChange={(e) =>
-                                onManualUpdate({
-                                  newsprintCellSize: Math.max(
-                                    2,
-                                    Math.min(20, Number(e.target.value))
-                                  ),
-                                })
-                              }
-                              style={{ ...inputStyle, width: "42px", textAlign: "right" }}
+                              limit={(n) => Math.max(2, Math.min(20, n))}
+                              onCommit={(n) => onManualUpdate({ newsprintCellSize: n })}
+                              width={42}
+                              side="left"
                             />
                             <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>px</span>
                           </div>
@@ -669,23 +696,25 @@ function LayerRow({
                               max="90"
                               step="5"
                               value={layer.newsprintAngle ?? 45}
+                              {...slide.ends}
                               onChange={(e) =>
-                                onManualUpdate({ newsprintAngle: Number(e.target.value) })
+                                onManualUpdate(
+                                  { newsprintAngle: Number(e.target.value) },
+                                  slide.token()
+                                )
                               }
                               style={{ flex: 1, accentColor: "var(--accent)" }}
                             />
-                            <input
-                              type="number"
-                              min="0"
-                              max="90"
-                              step="5"
+                            <NumberField
+                              label={`${layer.name} halftone angle`}
+                              min={0}
+                              max={90}
+                              step={5}
                               value={layer.newsprintAngle ?? 45}
-                              onChange={(e) =>
-                                onManualUpdate({
-                                  newsprintAngle: Math.max(0, Math.min(90, Number(e.target.value))),
-                                })
-                              }
-                              style={{ ...inputStyle, width: "42px", textAlign: "right" }}
+                              limit={(n) => Math.max(0, Math.min(90, n))}
+                              onCommit={(n) => onManualUpdate({ newsprintAngle: n })}
+                              width={42}
+                              side="left"
                             />
                             <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>
                               {"°"}
@@ -731,16 +760,14 @@ function LayerRow({
                     </SettingRow>
 
                     <SettingRow label="Scan Angle">
-                      <input
-                        type="number"
-                        min="0"
-                        max="360"
-                        step="1"
+                      <NumberField
+                        label={`${layer.name} scan angle`}
                         value={layer.scanAngle ?? 0}
-                        onChange={(e) =>
-                          onManualUpdate({ scanAngle: Number(e.target.value) % 360 })
-                        }
-                        style={{ ...inputStyle, width: "60px" }}
+                        limit={(n) => n % 360}
+                        changed="Stored as"
+                        onCommit={(n) => onManualUpdate({ scanAngle: n })}
+                        width={60}
+                        style={{ textAlign: "left" }}
                       />
                       <span
                         style={{ fontSize: "9px", color: "var(--text-muted)", marginLeft: "4px" }}
@@ -750,16 +777,12 @@ function LayerRow({
                     </SettingRow>
                     {layer.passes > 1 && (
                       <SettingRow label="Angle/Pass">
-                        <input
-                          type="number"
-                          min="0"
-                          max="180"
-                          step="1"
+                        <NumberField
+                          label={`${layer.name} angle per pass`}
                           value={layer.angleIncrement ?? 0}
-                          onChange={(e) =>
-                            onManualUpdate({ angleIncrement: Number(e.target.value) })
-                          }
-                          style={{ ...inputStyle, width: "60px" }}
+                          onCommit={(n) => onManualUpdate({ angleIncrement: n })}
+                          width={60}
+                          style={{ textAlign: "left" }}
                         />
                         <span
                           style={{ fontSize: "9px", color: "var(--text-muted)", marginLeft: "4px" }}
@@ -813,6 +836,9 @@ function LayerRow({
                 </>
               )}
             </div>
+            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+              Kerf doesn&apos;t use Air Assist or Lock yet.
+            </div>
 
             {/* Advanced settings */}
             <AdvancedSettings layer={layer} onUpdate={onManualUpdate} />
@@ -820,9 +846,10 @@ function LayerRow({
             {/* fillLine: line overlay settings */}
             {layer.mode === "fillLine" && (
               <LineOverlaySettings
+                name={layer.name}
                 overlay={layer.lineOverlay}
                 layerColor={layer.color}
-                onUpdate={(changes) => updateLineOverlay(layer.index, changes)}
+                onUpdate={(changes, token) => editOverlay(layer.index, changes, token)}
               />
             )}
           </>
@@ -846,15 +873,18 @@ function LayerRow({
 /** Line overlay settings for fillLine mode. Shows power/speed/passes for the
  *  perimeter cut pass. interval is intentionally absent (line mode ignores it). */
 function LineOverlaySettings({
+  name,
   overlay,
   layerColor,
   onUpdate,
 }: {
+  name: string;
   overlay: LineOverlay | undefined;
   layerColor: string;
-  onUpdate: (changes: Partial<LineOverlay>) => void;
+  onUpdate: (changes: Partial<LineOverlay>, token?: object) => void;
 }) {
   const ov = overlay ?? LINE_OVERLAY_DEFAULTS;
+  const slide = useSliderToken();
   return (
     <div
       style={{
@@ -890,20 +920,21 @@ function LineOverlaySettings({
             min="0"
             max="100"
             value={ov.power}
-            onChange={(e) => onUpdate(withPowerClamp(Number(e.target.value), ov.powerMin))}
+            {...slide.ends}
+            onChange={(e) =>
+              onUpdate(withPowerClamp(Number(e.target.value), ov.powerMin), slide.token())
+            }
             style={{ flex: 1, accentColor: "var(--accent-warm)" }}
           />
-          <input
-            type="number"
-            min="0"
-            max="100"
+          <NumberField
+            label={`${name} line pass power`}
+            min={0}
+            max={100}
             value={ov.power}
-            onChange={(e) =>
-              onUpdate(
-                withPowerClamp(Math.max(0, Math.min(100, Number(e.target.value))), ov.powerMin)
-              )
-            }
-            style={{ ...inputStyle, width: "42px", textAlign: "right" }}
+            limit={percent}
+            onCommit={(n) => onUpdate(withPowerClamp(n, ov.powerMin))}
+            width={42}
+            side="left"
           />
           <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>%</span>
         </div>
@@ -920,20 +951,21 @@ function LineOverlaySettings({
             min="0"
             max={ov.power}
             value={Math.min(ov.powerMin, ov.power)}
+            {...slide.ends}
             onChange={(e) =>
-              onUpdate({ powerMin: clampPowerMin(ov.power, Number(e.target.value)) })
+              onUpdate({ powerMin: clampPowerMin(ov.power, Number(e.target.value)) }, slide.token())
             }
             style={{ flex: 1, accentColor: "var(--accent-warm)" }}
           />
-          <input
-            type="number"
-            min="0"
+          <NumberField
+            label={`${name} line pass minimum power`}
+            min={0}
             max={ov.power}
             value={Math.min(ov.powerMin, ov.power)}
-            onChange={(e) =>
-              onUpdate({ powerMin: clampPowerMin(ov.power, Number(e.target.value)) })
-            }
-            style={{ ...inputStyle, width: "42px", textAlign: "right" }}
+            limit={(n) => clampPowerMin(ov.power, n)}
+            onCommit={(n) => onUpdate({ powerMin: n })}
+            width={42}
+            side="left"
           />
           <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>%</span>
         </div>
@@ -941,18 +973,24 @@ function LineOverlaySettings({
 
       {/* Speed */}
       <SettingRow label="Speed">
-        <SpeedInput value={ov.speed} onChange={(v) => onUpdate({ speed: v })} />
+        <SpeedInput
+          label={`${name} line pass speed`}
+          value={ov.speed}
+          onChange={(v, token) => onUpdate({ speed: v }, token)}
+        />
       </SettingRow>
 
       {/* Passes */}
       <SettingRow label="Passes">
-        <input
-          type="number"
-          min="1"
-          max="100"
+        <NumberField
+          label={`${name} line pass passes`}
+          min={1}
           value={ov.passes}
-          onChange={(e) => onUpdate({ passes: Math.max(1, Number(e.target.value)) })}
-          style={{ ...inputStyle, width: "50px", textAlign: "right" }}
+          whole="Passes"
+          refuse={(n) => n < 1}
+          limit={(n) => Math.max(1, n)}
+          onCommit={(n) => onUpdate({ passes: n })}
+          width={50}
         />
       </SettingRow>
     </div>
@@ -989,125 +1027,116 @@ function AdvancedSettings({
             <>
               <SettingRow label="Kerf">
                 <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
-                  <input
-                    type="number"
-                    min="-2"
-                    max="2"
-                    step="0.01"
+                  <NumberField
+                    label={`${layer.name} kerf`}
+                    min={-2}
+                    max={2}
+                    step={0.01}
                     value={layer.kerfOffset}
-                    onChange={(e) =>
-                      onUpdate({ kerfOffset: Math.max(-2, Math.min(2, Number(e.target.value))) })
-                    }
-                    style={{ ...inputStyle, width: "50px", textAlign: "right" }}
+                    limit={(n) => Math.max(-2, Math.min(2, n))}
+                    onCommit={(n) => onUpdate({ kerfOffset: n })}
+                    width={50}
                   />
                   <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>mm</span>
                 </div>
               </SettingRow>
               <SettingRow label="Overcut">
                 <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
-                  <input
-                    type="number"
-                    min="0"
-                    max="10"
-                    step="0.1"
+                  <NumberField
+                    label={`${layer.name} overcut`}
+                    min={0}
+                    step={0.1}
                     value={layer.overcut}
-                    onChange={(e) => onUpdate({ overcut: Math.max(0, Number(e.target.value)) })}
-                    style={{ ...inputStyle, width: "50px", textAlign: "right" }}
+                    limit={atLeastZero}
+                    onCommit={(n) => onUpdate({ overcut: n })}
+                    width={50}
                   />
                   <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>mm</span>
                 </div>
               </SettingRow>
               <SettingRow label="Lead-In">
                 <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
-                  <input
-                    type="number"
-                    min="0"
-                    max="20"
-                    step="0.5"
+                  <NumberField
+                    label={`${layer.name} lead-in`}
+                    min={0}
+                    step={0.5}
                     value={layer.leadIn}
-                    onChange={(e) => onUpdate({ leadIn: Math.max(0, Number(e.target.value)) })}
-                    style={{ ...inputStyle, width: "50px", textAlign: "right" }}
+                    limit={atLeastZero}
+                    onCommit={(n) => onUpdate({ leadIn: n })}
+                    width={50}
                   />
                   <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>mm</span>
                 </div>
               </SettingRow>
               <SettingRow label="Lead-Out">
                 <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
-                  <input
-                    type="number"
-                    min="0"
-                    max="20"
-                    step="0.5"
+                  <NumberField
+                    label={`${layer.name} lead-out`}
+                    min={0}
+                    step={0.5}
                     value={layer.leadOut}
-                    onChange={(e) => onUpdate({ leadOut: Math.max(0, Number(e.target.value)) })}
-                    style={{ ...inputStyle, width: "50px", textAlign: "right" }}
+                    limit={atLeastZero}
+                    onCommit={(n) => onUpdate({ leadOut: n })}
+                    width={50}
                   />
                   <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>mm</span>
                 </div>
               </SettingRow>
               <SettingRow label="Tabs">
                 <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
-                  <input
-                    type="number"
-                    min="0"
-                    max="100"
-                    step="5"
+                  <NumberField
+                    label={`${layer.name} tab gap`}
+                    min={0}
+                    step={5}
                     value={layer.tabSpacing}
-                    onChange={(e) => onUpdate({ tabSpacing: Math.max(0, Number(e.target.value)) })}
-                    style={{ ...inputStyle, width: "40px", textAlign: "right" }}
+                    limit={atLeastZero}
+                    onCommit={(n) => onUpdate({ tabSpacing: n })}
+                    width={40}
+                    lineAt={pastRow(76)}
                   />
                   <span style={{ fontSize: "9px", color: "var(--text-muted)" }}>gap</span>
-                  <input
-                    type="number"
-                    min="0.5"
-                    max="10"
-                    step="0.5"
+                  <NumberField
+                    label={`${layer.name} tab width`}
+                    min={0.5}
+                    step={0.5}
                     value={layer.tabWidth}
-                    onChange={(e) => onUpdate({ tabWidth: Math.max(0.5, Number(e.target.value)) })}
-                    style={{ ...inputStyle, width: "35px", textAlign: "right" }}
+                    limit={(n) => Math.max(0.5, n)}
+                    onCommit={(n) => onUpdate({ tabWidth: n })}
+                    width={35}
+                    lineAt={pastRow(16)}
                   />
                   <span style={{ fontSize: "9px", color: "var(--text-muted)" }}>w</span>
                 </div>
               </SettingRow>
               <SettingRow label="Perf">
                 <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
-                  <input
-                    type="number"
-                    min="0"
-                    max="50"
-                    step="0.5"
+                  <NumberField
+                    label={`${layer.name} perforation cut length`}
+                    min={0}
+                    step={0.5}
                     value={layer.perforationCut}
-                    onChange={(e) =>
-                      onUpdate({ perforationCut: Math.max(0, Number(e.target.value)) })
-                    }
-                    style={{
-                      ...inputStyle,
-                      width: "40px",
-                      textAlign: "right",
-                      opacity: layer.tabSpacing > 0 ? 0.4 : 1,
-                    }}
+                    limit={atLeastZero}
+                    onCommit={(n) => onUpdate({ perforationCut: n })}
+                    width={40}
+                    style={{ opacity: layer.tabSpacing > 0 ? 0.4 : 1 }}
                     title={
                       layer.tabSpacing > 0
                         ? "Perforation disabled when tabs are active"
                         : "Cut length"
                     }
+                    lineAt={pastRow(84)}
                   />
                   <span style={{ fontSize: "9px", color: "var(--text-muted)" }}>cut</span>
-                  <input
-                    type="number"
-                    min="0"
-                    max="50"
-                    step="0.5"
+                  <NumberField
+                    label={`${layer.name} perforation skip length`}
+                    min={0}
+                    step={0.5}
                     value={layer.perforationSkip}
-                    onChange={(e) =>
-                      onUpdate({ perforationSkip: Math.max(0, Number(e.target.value)) })
-                    }
-                    style={{
-                      ...inputStyle,
-                      width: "35px",
-                      textAlign: "right",
-                      opacity: layer.tabSpacing > 0 ? 0.4 : 1,
-                    }}
+                    limit={atLeastZero}
+                    onCommit={(n) => onUpdate({ perforationSkip: n })}
+                    width={35}
+                    lineAt={pastRow(28)}
+                    style={{ opacity: layer.tabSpacing > 0 ? 0.4 : 1 }}
                     title={
                       layer.tabSpacing > 0
                         ? "Perforation disabled when tabs are active"
@@ -1124,16 +1153,15 @@ function AdvancedSettings({
               {/* B2: cap raised to 30mm; M4 is the primary fix, overscan is M3 fallback */}
               <SettingRow label="Overscan">
                 <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
-                  <input
-                    type="number"
-                    min="0"
-                    max="30"
-                    step="0.5"
+                  <NumberField
+                    label={`${layer.name} overscan`}
+                    min={0}
+                    max={30}
+                    step={0.5}
                     value={layer.overscan}
-                    onChange={(e) =>
-                      onUpdate({ overscan: Math.max(0, Math.min(30, Number(e.target.value))) })
-                    }
-                    style={{ ...inputStyle, width: "50px", textAlign: "right" }}
+                    limit={(n) => Math.max(0, Math.min(30, n))}
+                    onCommit={(n) => onUpdate({ overscan: n })}
+                    width={50}
                   />
                   <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>mm</span>
                 </div>
@@ -1141,14 +1169,12 @@ function AdvancedSettings({
               {/* B3: Scan Offset (zipper fix) — enter half the measured reverse-row gap */}
               <SettingRow label="Scan Offset">
                 <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
-                  <input
-                    type="number"
-                    min="-5"
-                    max="5"
-                    step="0.01"
+                  <NumberField
+                    label={`${layer.name} scan offset`}
+                    step={0.01}
                     value={layer.scanningOffset}
-                    onChange={(e) => onUpdate({ scanningOffset: Number(e.target.value) })}
-                    style={{ ...inputStyle, width: "50px", textAlign: "right" }}
+                    onCommit={(n) => onUpdate({ scanningOffset: n })}
+                    width={50}
                     title="Bidirectional zipper fix: enter half the measured gap between forward and reverse rows"
                   />
                   <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>mm</span>
@@ -1180,36 +1206,23 @@ function PresetQuickApply({
     return acc;
   }, {});
 
-  function applyPreset(preset: MaterialPreset) {
-    onUpdate({
-      mode: preset.mode,
-      power: preset.power,
-      powerMin: preset.powerMin,
-      speed: preset.speed,
-      passes: preset.passes,
-      airAssist: preset.airAssist,
-      interval: preset.interval,
-      activePreset: preset.name,
-    });
-  }
-
   return (
     <SettingRow label="Preset">
       <select
-        value={layer.activePreset ?? ""}
+        aria-label={`${layer.name} preset`}
+        value={activePresetOf(layer, materials)?.id ?? ""}
         onChange={(e) => {
-          const preset = materials.find((m) => m.name === e.target.value);
-          if (preset) applyPreset(preset);
-          else onUpdate({ activePreset: undefined });
+          const preset = materials.find((m) => m.id === e.target.value);
+          onUpdate(preset ? presetPatch(preset) : { activePreset: undefined });
         }}
         style={selectStyle}
       >
-        <option value="">{layer.activePreset ? "Custom" : "Select preset..."}</option>
+        <option value="">Custom</option>
         {Object.entries(grouped).map(([group, presets]) => (
           <optgroup key={group} label={group}>
             {presets.map((p) => (
-              <option key={p.id} value={p.name}>
-                {p.name}
+              <option key={p.id} value={p.id}>
+                {presetLabel(p, materials)}
               </option>
             ))}
           </optgroup>

@@ -240,6 +240,13 @@ input[type="radio"]:focus-visible {
   outline: none;
 }
 
+/* STOP shows the press itself: a mouse press takes no focus, so there is no ring.
+   The job bar's STOP and the crash screen's. No transition. */
+[data-stop-variant]:active:not(:disabled),
+[data-crash-stop]:active:not(:disabled) {
+  box-shadow: inset 0 0 0 3px #fff;
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -260,4 +267,17 @@ input[type="radio"]:focus-visible {
 
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.25);
+}
+
+/* The import window. Its rows and buttons have to show in a 700 by 450 window,
+   so it takes the width it can get and the picture gives up height first. */
+.k-import-window {
+  width: min(640px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+}
+
+.k-import-preview {
+  height: clamp(72px, 20vh, 160px);
+  background: var(--bg-preview);
+  border: 1px solid var(--preview-border);
 }

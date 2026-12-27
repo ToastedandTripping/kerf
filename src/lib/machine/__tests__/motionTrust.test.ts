@@ -426,6 +426,8 @@ describe("T-C7: TS makes the display more conservative at once", () => {
     handlers.serial_get_status = () => status(100, { homed: false });
     await machineConnection.pollStatus();
     expect(jogBlockReason(useStore.getState(), "by")).toBe(JOG_REASON_HOME);
+    // The teardown's Disconnect presses its own stop; let that one answer.
+    handlers.serial_stop = () => ({ outcome: "confirmed", messages: [] });
   });
 
   it("softReset disables the arrows at once", async () => {

@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useStore } from "../../app/store";
-import type { ImageAdjustments } from "../../app/types";
+import type { DesignObject, ImageAdjustments, Layer } from "../../app/types";
 import { openDitherPreview } from "../../app/App";
 import { movePartial, scalePartial } from "../../lib/geometry";
 import { MM_PER_INCH } from "../../lib/constants";
 import { BUNDLED_FONTS } from "../../app/store/geometryActions";
+import { SHARED_BURN_NOTE, burnsAsOneArea } from "../viewport/layerDisplayColor";
 const UNITS_KEY = "kerf-display-units";
 
 // N1: @font-face declarations derived from BUNDLED_FONTS (single source of truth).
@@ -23,6 +24,37 @@ function injectFontFaces() {
 }
 injectFontFaces();
 
+/** The burn note is looked at again this long after the shapes last changed. */
+const BURN_NOTE_SETTLE_MS = 150;
+
+/**
+ * Whether the selection holds outlines that burn together untinted. Checking
+ * walks the whole group, so it is done at once only when the selection or the
+ * layers change. While the shapes themselves are changing (a drag writes them
+ * on every move) it waits until they have been still.
+ */
+function useSharedBurnNote(
+  objects: DesignObject[],
+  selectedIds: string[],
+  layers: Layer[]
+): boolean {
+  const [shown, setShown] = useState(false);
+  const checkedFor = useRef<{ selectedIds: string[]; layers: Layer[] } | null>(null);
+  useEffect(() => {
+    const check = () =>
+      setShown(objects.some((o) => selectedIds.includes(o.id) && burnsAsOneArea(o, layers)));
+    const last = checkedFor.current;
+    checkedFor.current = { selectedIds, layers };
+    if (!last || last.selectedIds !== selectedIds || last.layers !== layers) {
+      check();
+      return;
+    }
+    const timer = setTimeout(check, BURN_NOTE_SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, [objects, selectedIds, layers]);
+  return shown;
+}
+
 export function PropertiesPanel() {
   const selectedIds = useStore((s) => s.selectedIds);
   const objects = useStore((s) => s.objects);
@@ -31,6 +63,7 @@ export function PropertiesPanel() {
   const moveObjectsToLayer = useStore((s) => s.moveObjectsToLayer);
   const beginEdit = useStore((s) => s.beginPropertyEdit);
   const commitEdit = useStore((s) => s.commitPropertyEdit);
+  const sharedBurnNote = useSharedBurnNote(objects, selectedIds, layers);
 
   const [displayUnit, setDisplayUnit] = useState<"mm" | "in">(() => {
     try {
@@ -160,6 +193,21 @@ export function PropertiesPanel() {
           </div>
         );
       })()}
+
+      {/* The canvas cannot tint outlines that burn together as one even-odd
+          area (a letter with a hole), so say here that they do burn. */}
+      {sharedBurnNote && (
+        <div
+          data-testid="shared-burn-note"
+          style={{
+            padding: "0 12px 8px",
+            fontSize: "var(--text-xs)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          {SHARED_BURN_NOTE}
+        </div>
+      )}
 
       {!multi && (
         <div style={{ padding: "0 12px 12px" }}>

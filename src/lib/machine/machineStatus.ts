@@ -287,6 +287,14 @@ export function resetStatusConsumer(): void {
 }
 
 /**
+ * The native epoch of the last accepted snapshot; 0 means none has been
+ * accepted since the last reset. The stop outcome's floor reads it.
+ */
+export function acceptedSnapshotEpoch(): number {
+  return lastEpoch;
+}
+
+/**
  * Get the current epoch/seq watermark (for testing).
  */
 export function _testGetWatermark(): { epoch: number; seq: number } {

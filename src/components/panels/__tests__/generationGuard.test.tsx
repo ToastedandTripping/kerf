@@ -847,6 +847,17 @@ describe("G10: the input and write boundaries", () => {
       `${idx}: set({ gcodeResult: result, gcodeStale: stale });`,
     ]);
   });
+
+  // A layer write from anywhere else would be left out of the undo history, and
+  // an undo would then build settings nobody chose.
+  it("G10d: only layerEdits.ts calls the raw layer writers", () => {
+    const writers = "(updateLayer|updateLineOverlay|restoreLayer)";
+    const call = new RegExp(`\\.${writers}\\b|\\b${writers}\\s*\\(`);
+    const callers = productionFiles(join(ROOT, "src")).filter((f) =>
+      call.test(readFileSync(f, "utf8"))
+    );
+    expect(callers).toEqual([join(ROOT, "src/app/store/layerEdits.ts")]);
+  });
 });
 
 // ---------------------------------------------------------------- fix pass

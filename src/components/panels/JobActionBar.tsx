@@ -3,7 +3,14 @@
  *
  * Extracted from MachinePanel.tsx as a unit. Handlers are VERBATIM moves —
  * no logic changes. Laser-safety contract is identical to MachinePanel's
- * original implementation.
+ * original implementation. STOP's handler is the shared `operatorStop`.
+ *
+ * STOP and its outcome line are raised to STOP_LAYER_Z so no overlay covers
+ * them. No ancestor of either may create a stacking context (stopLayer.test.ts).
+ *
+ * No button in the row changes place or size with the machine's state, so none
+ * can arrive under a pointer that was on another. The bar itself is one height
+ * in every state (JOB_BAR), so nothing in the panel above it moves either.
  *
  * Error-185 audit — every useStore call reads a scalar, whole-object, or
  * stable function reference. NO object/array literals are returned from any
@@ -14,21 +21,129 @@
 
 import { useState, useEffect, useRef } from "react";
 import { useStore } from "../../app/store";
-import { machineConnection } from "../../lib/machine/connection";
+import { operatorStop } from "../../lib/machine/operatorStop";
 import { canStartJob, frameTargets } from "../../lib/machine/canStartJob";
 import { streamJob, pauseJob, resumeJob } from "../../lib/machine/jobStream";
-import { beginJobSession, stopActiveSession } from "../../lib/machine/jobSession";
+import { takeStartHold } from "../ui/startHold";
+import { beginJobSession } from "../../lib/machine/jobSession";
 import { formatTime } from "../../lib/constants";
 import { excludedLayers } from "../../lib/layerContents";
 import {
   DOOR_LINE,
+  JOB_BAR,
+  STOP_BEFORE_JOB_LINE,
+  STOP_LAYER_Z,
   STOP_TITLE,
   exclusionCaption,
+  motionButtonLook,
   progressFill,
   progressText,
   refusalLine,
+  stopIsFromBeforeJob,
+  stopOutcomeParts,
+  stopOutcomeText,
+  stopOutcomeTone,
   stopPresentation,
+  type StopTone,
 } from "./jobBarPresentation";
+import { usePressGuard } from "./usePressGuard";
+
+const px = (n: number) => `${n}px`;
+
+/** The slot's height. The stop's answer fills it; with no answer it holds job progress or the
+ *  skipped-layers note, and whatever comes or goes there moves nothing. */
+const STOP_SLOT_HEIGHT = px(JOB_BAR.slot);
+
+/** Each answer has its own lightness and its own mark, so none is told from another by hue
+ *  alone. The fill is opaque (a dialog may be behind it). Every tone sets the same style keys,
+ *  and the box and its words sit in the same place in all three. */
+const STOP_TONE_LOOK: Record<
+  StopTone,
+  { base: string; tint: string; text: string; borderColor: string; edge: string }
+> = {
+  pending: {
+    base: "var(--bg-panel)",
+    tint: "var(--warning-bg)",
+    text: "var(--text-primary)",
+    borderColor: "var(--warning-border)",
+    edge: "none",
+  },
+  // The one light surface in the sidebar: at that moment the machine's own button matters most.
+  uncertain: {
+    base: "var(--text-primary)",
+    tint: "transparent",
+    text: "var(--bg-app)",
+    borderColor: "var(--text-primary) var(--text-primary) var(--text-primary) var(--danger-strong)",
+    edge: "inset 3px 0 0 var(--danger-strong)",
+  },
+  confirmed: {
+    base: "var(--bg-input)",
+    tint: "transparent",
+    text: "var(--text-primary)",
+    borderColor: "var(--border-control)",
+    edge: "none",
+  },
+};
+
+/** The answer's mark, 18px square in every tone: three dots while pending, a solid warning
+ *  triangle when unconfirmed, a hollow ring when confirmed. Never a tick: a tick says safe. */
+function StopMark({ tone }: { tone: StopTone }) {
+  return (
+    <span
+      aria-hidden="true"
+      data-stop-mark={tone}
+      style={{
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        flexShrink: 0,
+        width: "18px",
+        height: "18px",
+      }}
+    >
+      {tone === "pending" &&
+        [0, 1, 2].map((i) => (
+          <span
+            key={i}
+            style={{
+              width: "4px",
+              height: "4px",
+              borderRadius: "50%",
+              background: "var(--warning)",
+            }}
+          />
+        ))}
+      {tone === "uncertain" && (
+        <svg width="18" height="18" viewBox="0 0 18 18">
+          <path d="M9 1.5 17.5 16.5H0.5Z" style={{ fill: "var(--danger-strong)" }} />
+          <rect x="8" y="6.5" width="2" height="5.5" style={{ fill: "var(--text-primary)" }} />
+          <circle cx="9" cy="14" r="1.1" style={{ fill: "var(--text-primary)" }} />
+        </svg>
+      )}
+      {tone === "confirmed" && (
+        <span
+          style={{
+            width: "18px",
+            height: "18px",
+            borderRadius: "50%",
+            border: "2px solid var(--text-secondary)",
+          }}
+        />
+      )}
+    </span>
+  );
+}
+
+/** START, FRAME and PAUSE: fixed widths, so a wider font cannot take room from STOP. */
+const SMALL_BUTTON = {
+  height: "32px",
+  padding: 0,
+  whiteSpace: "nowrap",
+  borderRadius: "var(--radius-sm)",
+  borderWidth: "1px",
+  borderStyle: "solid",
+  fontSize: "11px",
+} as const;
 
 export function JobActionBar() {
   // --- Scalar / stable-ref selectors only (Error-185 safe) ---
@@ -50,6 +165,8 @@ export function JobActionBar() {
   const statusStale = useStore((s) => s.statusStale);
   const layers = useStore((s) => s.layers); // whole-array ref (stable unless replaced)
   const objects = useStore((s) => s.objects); // whole-array ref (stable unless replaced)
+  const motionPending = useStore((s) => s.motionPending);
+  const stopOutcome = useStore((s) => s.stopOutcome); // whole-object ref (replaced on change)
 
   // Elapsed-time timer (moved verbatim from MachinePanel)
   const jobStartTimeRef = useRef<number>(0);
@@ -70,7 +187,16 @@ export function JobActionBar() {
 
   // --- Handlers (verbatim from MachinePanel — logic unchanged) ---
 
-  async function handleStartJob() {
+  /** `accepted` is the press guard's answer for this click (usePressGuard). */
+  async function handleStartJob(e: React.MouseEvent, accepted: boolean) {
+    // A number box that threw away an entry on this press holds START back once. Read before
+    // the guard's answer, so that a second click the guard drops still says why.
+    const held = takeStartHold(e.detail);
+    if (held) {
+      setStatusMessage(held);
+      return;
+    }
+    if (!accepted) return;
     // F15: pure pre-flight gate — bounds come from gcodeResult.moves (the true
     // machine-frame extents), not rotation-blind object AABBs.
     const gate = canStartJob(useStore.getState());
@@ -112,16 +238,6 @@ export function JobActionBar() {
       // never executed, beam stays on).
       await pauseJob();
     }
-  }
-
-  async function handleStop() {
-    // B3: cancel the active session (wakes drain waits) but do NOT await
-    // it before the emergency stop — awaiting session.settled creates a
-    // circular dependency in buffered mode (Razor C1). The pre-B3 order
-    // (setJobRunning false, then emergencyStop) is safety-critical.
-    stopActiveSession(); // fire-and-forget: session settles after e-stop
-    setJobRunning(false);
-    await machineConnection.emergencyStop();
   }
 
   async function handleFrame() {
@@ -181,178 +297,413 @@ export function JobActionBar() {
   // C7: one admission, one first step — FRAME shows the gate's own reason.
   const frameHint = startGate.reason;
 
+  // A mouse press counts only if it began while the button could act (usePressGuard).
+  const startPress = usePressGuard(startGate.ok);
+  const framePress = usePressGuard(!frameDisabled);
+  const resumePress = usePressGuard(machineConnected && jobRunning && machineState === "hold");
+  // The button read PAUSE when the press now on it began, by mouse or by Space.
+  const pressedAsPause = useRef(false);
+
+  // The stop on show when the running job began, noted as the job starts (state set while
+  // rendering, so there is no frame in between). Null with no job, or none on show then.
+  const [jobSeen, setJobSeen] = useState(jobRunning);
+  const [episodeAtJobStart, setEpisodeAtJobStart] = useState<number | null>(null);
+  if (jobSeen !== jobRunning) {
+    setJobSeen(jobRunning);
+    setEpisodeAtJobStart(jobRunning ? (stopOutcome?.episode ?? null) : null);
+  }
+
   // --- Presentation only (A7): derived from the state above, owns nothing ---
-  const stop = stopPresentation({ machineConnected, jobRunning, machineState, statusStale });
+  const stopTone = stopOutcome === null ? null : stopOutcomeTone(stopOutcome);
+  const stopUncertain = stopTone !== null && stopTone !== "confirmed";
+  const stop = stopPresentation({
+    machineConnected,
+    jobRunning,
+    machineState,
+    statusStale,
+    motionPending,
+    stopUncertain,
+  });
+  const stopParts = stopOutcomeParts(stopOutcome);
+  const stopLook = stopTone === null ? null : STOP_TONE_LOOK[stopTone];
+  const startLook = motionButtonLook("start", stopUncertain);
+  const frameLook = motionButtonLook("frame", stopUncertain);
   const refusal = refusalLine(startGate, jobRunning);
   const exclusion = jobRunning ? null : exclusionCaption(excludedLayers(layers, objects));
   const progress = progressText(elapsedSecs, jobProgress);
-  // While STOP is solid, START and FRAME size to their own labels (never
-  // clipped) and STOP takes what the row has left, floor 104px. They stay
-  // rendered and disabled by their own expressions.
-  const startFrameFlex = stop.variant === "solid" ? "0 0 auto" : "1";
-  const startFramePadding = stop.variant === "solid" ? "6px 2px" : "6px";
+  // The slot has one tenant at a time: the stop's answer, else progress, else the note. An
+  // answer from before the running job gives the slot back to that job.
+  const stopBeforeJob = stopIsFromBeforeJob(stopOutcome, jobRunning, episodeAtJobStart);
+  const answerShown = stopTone !== null && !stopBeforeJob;
+  const slotShows = answerShown
+    ? "answer"
+    : jobRunning
+      ? "progress"
+      : exclusion !== null
+        ? "note"
+        : "none";
+  // Unconfirmed, it stays in reach on the reason line, which is empty while a job runs.
+  const stopBeforeJobLine = stopBeforeJob && stopUncertain ? STOP_BEFORE_JOB_LINE : null;
 
   return (
-    <div style={{ flexShrink: 0, borderTop: "1px solid var(--border)" }}>
-      {/* Job progress bar — shown when job is running */}
-      {jobRunning && (
-        <div style={{ padding: "6px 8px 2px" }}>
+    <div
+      data-testid="job-bar"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        flexShrink: 0,
+        boxSizing: "content-box",
+        height: px(JOB_BAR.height),
+        borderTop: "1px solid var(--border)",
+      }}
+    >
+      {/* The slot. Positioned for the progress and the note laid over it, with no stacking
+          order of its own, so the answer inside stays above every window. */}
+      <div
+        data-testid="job-slot"
+        style={{
+          position: "relative",
+          flexShrink: 0,
+          height: STOP_SLOT_HEIGHT,
+          marginTop: px(JOB_BAR.slotGap),
+          marginLeft: "8px",
+          marginRight: "8px",
+        }}
+      >
+        {/* What Kerf can say about the last STOP. Always mounted at one height, so
+            the live region announces what appears in it and nothing moves. The
+            empty slot takes no click. Progress is its sibling, never its child:
+            inside, every tick would be spoken. */}
+        <div
+          role="status"
+          aria-live="assertive"
+          aria-atomic="true"
+          data-testid="stop-outcome"
+          // A click on the line never moves focus out of an open dialog.
+          onMouseDown={(e) => e.preventDefault()}
+          style={{
+            position: "relative",
+            zIndex: STOP_LAYER_Z,
+            height: STOP_SLOT_HEIGHT,
+            pointerEvents: "none",
+          }}
+        >
+          {answerShown && stopTone !== null && stopLook !== null && stopParts !== null && (
+            <div
+              data-stop-tone={stopTone}
+              title={stopOutcomeText(stopOutcome)}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "8px",
+                height: STOP_SLOT_HEIGHT,
+                pointerEvents: "auto",
+                padding: "6px 10px",
+                borderRadius: "var(--radius-sm)",
+                borderStyle: "solid",
+                borderWidth: "1px",
+                borderColor: stopLook.borderColor,
+                backgroundColor: stopLook.base,
+                backgroundImage: `linear-gradient(${stopLook.tint}, ${stopLook.tint})`,
+                boxShadow: stopLook.edge,
+                color: stopLook.text,
+              }}
+            >
+              <StopMark tone={stopTone} />
+              {/* Longer words than fit scroll here, inside the box. */}
+              <div
+                data-stop-text
+                style={{ flex: "1 1 0%", minWidth: 0, maxHeight: "64px", overflowY: "auto" }}
+              >
+                <div
+                  data-stop-headline
+                  style={{ fontSize: "var(--text-xl)", fontWeight: 700, lineHeight: "22px" }}
+                >
+                  {stopParts.headline}
+                </div>{" "}
+                <div
+                  data-stop-detail
+                  style={{ fontSize: "var(--text-sm)", fontWeight: 600, lineHeight: "16px" }}
+                >
+                  {stopParts.detail}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Job progress, at the bottom of the slot */}
+        {slotShows === "progress" && (
           <div
+            data-testid="job-progress"
             style={{
-              display: "flex",
-              justifyContent: "space-between",
-              fontSize: "var(--text-md)",
-              fontWeight: 600,
-              color: "var(--text-primary)",
-              fontVariantNumeric: "tabular-nums",
-              marginBottom: "4px",
-            }}
-          >
-            <span data-testid="job-progress-time">
-              <span style={{ fontFamily: "var(--font-mono)" }}>{progress.elapsed}</span>
-              {progress.remaining !== null && (
-                <>
-                  {" · about "}
-                  <span style={{ fontFamily: "var(--font-mono)" }}>{progress.remaining}</span>
-                  {" left"}
-                </>
-              )}
-            </span>
-            <span data-testid="job-progress-percent">{progress.percent}</span>
-          </div>
-          <div
-            style={{
-              background: "var(--bg-input)",
-              borderRadius: "var(--radius-sm)",
-              height: "6px",
+              position: "absolute",
+              left: 0,
+              right: 0,
+              bottom: 0,
+              maxHeight: STOP_SLOT_HEIGHT,
               overflow: "hidden",
             }}
           >
             <div
-              data-testid="job-progress-fill"
-              style={{
-                height: "100%",
-                width: `${jobProgress * 100}%`,
-                background: progressFill(machineState, statusStale),
-                transition: "width 0.3s",
-              }}
-            />
-          </div>
-          {machineState === "door" && (
-            <div
-              role="status"
-              style={{ fontSize: "var(--text-xs)", color: "var(--warning)", marginTop: "4px" }}
-            >
-              {DOOR_LINE}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Why START and FRAME cannot act, where the eye already is */}
-      {(exclusion !== null || refusal !== null) && (
-        <div
-          style={{
-            padding: "6px 8px 0",
-            fontSize: "var(--text-xs)",
-            color: "var(--text-secondary)",
-          }}
-        >
-          {exclusion !== null && <div data-testid="job-exclusion">{exclusion}</div>}
-          {refusal !== null && (
-            <div
-              role="status"
-              data-testid="job-refusal"
               style={{
                 display: "flex",
-                alignItems: "flex-start",
-                lineHeight: "16px",
-                gap: "6px",
-                marginTop: exclusion ? "2px" : 0,
+                justifyContent: "space-between",
+                fontSize: "var(--text-md)",
+                fontWeight: 600,
+                lineHeight: "18px",
+                whiteSpace: "nowrap",
+                color: "var(--text-primary)",
+                fontVariantNumeric: "tabular-nums",
+                marginBottom: "4px",
               }}
             >
-              <span
-                aria-hidden="true"
+              <span data-testid="job-progress-time">
+                <span style={{ fontFamily: "var(--font-mono)" }}>{progress.elapsed}</span>
+                {progress.remaining !== null && (
+                  <>
+                    {" · about "}
+                    <span style={{ fontFamily: "var(--font-mono)" }}>{progress.remaining}</span>
+                    {" left"}
+                  </>
+                )}
+              </span>
+              <span data-testid="job-progress-percent">{progress.percent}</span>
+            </div>
+            <div
+              style={{
+                background: "var(--bg-input)",
+                borderRadius: "var(--radius-sm)",
+                height: "6px",
+                overflow: "hidden",
+              }}
+            >
+              <div
+                data-testid="job-progress-fill"
                 style={{
-                  width: "6px",
-                  height: "6px",
-                  borderRadius: "50%",
-                  background: "var(--warning)",
-                  flexShrink: 0,
-                  marginTop: "5px",
+                  height: "100%",
+                  width: `${jobProgress * 100}%`,
+                  background: progressFill(machineState, statusStale),
+                  transition: "width 0.3s",
                 }}
               />
-              {refusal}
             </div>
-          )}
-        </div>
-      )}
+            {machineState === "door" && (
+              <div
+                role="status"
+                style={{
+                  fontSize: "var(--text-xs)",
+                  lineHeight: "15px",
+                  color: "var(--warning)",
+                  marginTop: "4px",
+                }}
+              >
+                {DOOR_LINE}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Layers left out of the G-code, at the bottom of the slot. A long list scrolls
+            inside its cap, so it cannot push STOP out of a short window. */}
+        {slotShows === "note" && (
+          <div
+            data-testid="job-exclusion"
+            title={exclusion ?? undefined}
+            style={{
+              position: "absolute",
+              left: 0,
+              right: 0,
+              bottom: 0,
+              maxHeight: px(JOB_BAR.note),
+              overflowY: "auto",
+              fontSize: "var(--text-xs)",
+              lineHeight: "16px",
+              color: "var(--text-secondary)",
+            }}
+          >
+            {exclusion}
+          </div>
+        )}
+      </div>
+
+      {/* Why START and FRAME cannot act, where the eye already is. Always two lines tall,
+          the words sitting on the buttons; a longer reason scrolls inside. */}
+      <div
+        data-testid="job-reason"
+        style={{
+          display: "flex",
+          alignItems: "flex-end",
+          flexShrink: 0,
+          height: px(JOB_BAR.reason),
+          marginTop: px(JOB_BAR.reasonGap),
+          marginLeft: "8px",
+          marginRight: "8px",
+          fontSize: "var(--text-xs)",
+          color: "var(--text-secondary)",
+        }}
+      >
+        {refusal !== null && (
+          <div
+            role="status"
+            data-testid="job-refusal"
+            title={refusal}
+            style={{
+              display: "flex",
+              alignItems: "flex-start",
+              flex: "1 1 0%",
+              minWidth: 0,
+              maxHeight: px(JOB_BAR.reason),
+              overflowY: "auto",
+              lineHeight: "16px",
+              gap: "6px",
+            }}
+          >
+            <span
+              aria-hidden="true"
+              style={{
+                width: "6px",
+                height: "6px",
+                borderRadius: "50%",
+                background: "var(--warning)",
+                flexShrink: 0,
+                marginTop: "5px",
+              }}
+            />
+            {refusal}
+          </div>
+        )}
+        {refusal === null && stopBeforeJobLine !== null && (
+          // Not a live region: this stop was announced when it was answered.
+          <div
+            data-testid="job-stop-before"
+            title={stopOutcomeText(stopOutcome)}
+            style={{
+              display: "flex",
+              alignItems: "flex-start",
+              flex: "1 1 0%",
+              minWidth: 0,
+              maxHeight: px(JOB_BAR.reason),
+              overflowY: "auto",
+              lineHeight: "16px",
+              gap: "6px",
+              color: "var(--text-primary)",
+            }}
+          >
+            <span
+              aria-hidden="true"
+              style={{
+                width: "6px",
+                height: "6px",
+                borderRadius: "50%",
+                background: "var(--danger)",
+                flexShrink: 0,
+                marginTop: "5px",
+              }}
+            />
+            {stopBeforeJobLine}
+          </div>
+        )}
+      </div>
 
       {/* START / FRAME / PAUSE / STOP button row */}
-      <div style={{ display: "flex", alignItems: "center", gap: "4px", padding: "6px 8px" }}>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          flexShrink: 0,
+          gap: "4px",
+          height: px(JOB_BAR.row),
+          padding: "6px 8px",
+        }}
+      >
         <button
-          onClick={handleStartJob}
+          onClick={(e) => void handleStartJob(e, startPress.accepts(e))}
+          onMouseDown={startPress.onMouseDown}
+          data-start-job
           disabled={!startGate.ok}
           title={startGate.reason}
           style={{
-            flex: startFrameFlex,
-            height: "32px",
-            padding: startFramePadding,
-            borderRadius: "var(--radius-sm)",
-            border: "1px solid rgba(74,226,138,0.5)",
-            fontSize: "11px",
+            ...SMALL_BUTTON,
+            flex: "0 0 47px",
             fontWeight: 700,
             cursor: startGate.ok ? "pointer" : "not-allowed",
-            background: "rgba(74,226,138,0.2)",
-            color: "var(--success)",
+            ...startLook,
             opacity: startGate.ok ? 1 : 0.4,
           }}
         >
           START
         </button>
         <button
-          onClick={handleFrame}
+          onClick={(e) => {
+            if (framePress.accepts(e)) void handleFrame();
+          }}
+          onMouseDown={framePress.onMouseDown}
           disabled={frameDisabled}
           title={frameHint}
           style={{
-            flex: startFrameFlex,
-            height: "32px",
-            padding: startFramePadding,
-            borderRadius: "var(--radius-sm)",
-            border: "1px solid var(--accent)",
-            fontSize: "11px",
+            ...SMALL_BUTTON,
+            flex: "0 0 49px",
             fontWeight: 700,
             cursor: frameDisabled ? "not-allowed" : "pointer",
-            background: "rgba(74,144,226,0.15)",
-            color: "var(--accent-text)",
+            ...frameLook,
             opacity: frameDisabled ? 0.4 : 1,
           }}
         >
           FRAME
         </button>
         <button
-          onClick={handlePauseResume}
+          onClick={(e) => {
+            // PAUSE stops the job and takes every click; only RESUME is guarded. A press that
+            // began on PAUSE stays a PAUSE if the word has changed before it is released.
+            const beganAsPause = pressedAsPause.current;
+            pressedAsPause.current = false;
+            if (beganAsPause) void pauseJob();
+            else if (machineState !== "hold" || resumePress.accepts(e)) void handlePauseResume();
+          }}
+          onMouseDown={() => {
+            pressedAsPause.current = machineState !== "hold";
+            resumePress.onMouseDown();
+          }}
+          onKeyDown={(e) => {
+            // Space clicks on release, so its press is noted too. Another fresh key forgets it.
+            if (!e.repeat) pressedAsPause.current = e.key === " " && machineState !== "hold";
+          }}
+          onBlur={() => {
+            pressedAsPause.current = false;
+          }}
           disabled={!machineConnected || !jobRunning}
+          // PAUSE stops the job, so like STOP it acts on the click that brings Kerf forward
+          // (lib/firstClick). RESUME restarts the cut, so it does not.
+          data-stop-control={machineState !== "hold" ? true : undefined}
           style={{
-            padding: "6px 10px",
-            borderRadius: "var(--radius-sm)",
-            border: "none",
-            fontSize: "11px",
+            ...SMALL_BUTTON,
+            // One width for both words.
+            flex: "0 0 56px",
             fontWeight: 600,
             cursor: machineConnected && jobRunning ? "pointer" : "not-allowed",
-            background: "rgba(196,165,123,0.2)",
-            color: "var(--accent-warm)",
+            // Neutral: tan is kept for the KERF name and Engrave in Preview.
+            background: "transparent",
+            borderColor: "var(--border-control)",
+            color: "var(--text-primary)",
             opacity: !machineConnected || !jobRunning ? 0.4 : 1,
           }}
         >
           {machineState === "hold" ? "RESUME" : "PAUSE"}
         </button>
         <button
-          onClick={handleStop}
+          onClick={operatorStop}
+          // Acts on the click that brings Kerf forward (lib/firstClick).
+          data-stop-control
+          // A click here never moves focus out of an open dialog.
+          onMouseDown={(e) => e.preventDefault()}
           disabled={!machineConnected}
           title={STOP_TITLE}
+          aria-keyshortcuts="Control+. Meta+. Shift+Escape"
           data-stop-variant={stop.variant}
           style={{
+            position: "relative",
+            zIndex: STOP_LAYER_Z,
             padding: "0 10px",
             borderRadius: "var(--radius-sm)",
             ...stop.style,

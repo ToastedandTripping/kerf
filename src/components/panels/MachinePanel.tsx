@@ -4,6 +4,8 @@ import {
   machineConnection,
   getBedSource,
   subscribeBedSource,
+  getLinkNotice,
+  subscribeLinkNotice,
   type ConnectionError,
 } from "../../lib/machine/connection";
 import { JOG_REASON_MOTION, jogBlockReason } from "../../lib/machine/jogBounds";
@@ -116,6 +118,9 @@ export function MachinePanel() {
     message: string;
     suggestions: string[];
   } | null>(null);
+  // A slow or stuck connect or disconnect speaks in the same place.
+  const linkNotice = useSyncExternalStore(subscribeLinkNotice, getLinkNotice);
+  const shownError = linkNotice ?? connectionError;
   const [sparseImageWarning, setSparseImageWarning] = useState(false);
   const [confirmBedOpen, setConfirmBedOpen] = useState(false);
   const [bedWInput, setBedWInput] = useState("");
@@ -670,7 +675,7 @@ export function MachinePanel() {
           </div>
 
           {/* Connection error with suggestions */}
-          {connectionError && (
+          {shownError && (
             <div
               style={{
                 background: "rgba(220,50,50,0.08)",
@@ -683,10 +688,10 @@ export function MachinePanel() {
               <div
                 style={{ fontWeight: 600, color: "var(--danger, #dc3232)", marginBottom: "4px" }}
               >
-                {connectionError.message}
+                {shownError.message}
               </div>
               <ul style={{ margin: "0", paddingLeft: "16px", color: "var(--text-secondary)" }}>
-                {connectionError.suggestions.map((s, i) => (
+                {shownError.suggestions.map((s, i) => (
                   <li key={i} style={{ marginBottom: "2px" }}>
                     {s}
                   </li>

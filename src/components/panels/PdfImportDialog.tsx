@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useFocusTrap } from "../../lib/hooks/useFocusTrap";
+import { useImportGate } from "../../lib/fileDrop";
 import pdfjsWorkerUrl from "pdfjs-dist/build/pdf.worker.mjs?url";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import type { DesignObject } from "../../app/types";
@@ -49,10 +50,12 @@ export function PdfImportDialog({
   const [error, setError] = useState<string | null>(null);
   const pdfDocRef = useRef<PDFDocumentProxy | null>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
+  // False while the machine is busy: the window then never paints over STOP.
+  const shown = useImportGate(open, fileName, onClose);
 
   // Load PDF when data changes
   useEffect(() => {
-    if (!open || !pdfData) return;
+    if (!shown || !pdfData) return;
 
     let cancelled = false;
 
@@ -123,11 +126,11 @@ export function PdfImportDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, pdfData]);
+  }, [shown, pdfData]);
 
   // Render preview when selection/DPI changes
   useEffect(() => {
-    if (!open || !pdfDocRef.current || !selectedPage) return;
+    if (!shown || !pdfDocRef.current || !selectedPage) return;
 
     let cancelled = false;
 
@@ -160,7 +163,7 @@ export function PdfImportDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, selectedPage, dpi]);
+  }, [shown, selectedPage, dpi]);
 
   const handleImport = useCallback(async () => {
     if (!pdfDocRef.current || !selectedPage) return;
@@ -224,19 +227,19 @@ export function PdfImportDialog({
 
   // Handle Escape key
   useEffect(() => {
-    if (!open) return;
+    if (!shown) return;
     const handler = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [open, onClose]);
+  }, [shown, onClose]);
 
   // Every aria-modal root contains focus (F7 made Tab inert behind modals).
   const trapRef = useRef<HTMLDivElement>(null);
-  useFocusTrap(trapRef, open);
+  useFocusTrap(trapRef, shown);
 
-  if (!open) return null;
+  if (!shown) return null;
 
   // Calculate pixel dimensions for the DPI readout
   // PageInfo stores dimensions in PDF points (1 pt = 1/72 inch) at scale 1.0

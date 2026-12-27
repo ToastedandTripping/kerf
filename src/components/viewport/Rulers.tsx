@@ -5,8 +5,12 @@ import { PX_PER_MM } from "../../lib/constants";
 const RULER_SIZE = 24; // px thickness of ruler bar
 const BG = "#1e1e1e";
 const TICK_COLOR = "rgba(255,255,255,0.35)";
-const LABEL_COLOR = "rgba(255,255,255,0.5)";
+const LABEL_COLOR = "rgba(255,255,255,0.6)";
 const MAJOR_TICK_COLOR = "rgba(255,255,255,0.5)";
+const LABEL_FONT = "10px -apple-system, BlinkMacSystemFont, sans-serif";
+const LABEL_CHAR_PX = 6; // no digit or minus sign at 10px is wider
+// Both rulers span the whole canvas, so a camera offset means the same on them
+// as on the bed. The corner square covers the first RULER_SIZE px of each.
 
 export function Rulers() {
   const hCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -50,8 +54,8 @@ export function Rulers() {
       // Start from first tick before visible area
       const startMm = Math.floor(worldLeft / interval) * interval;
 
-      ctx.font = "9px -apple-system, BlinkMacSystemFont, sans-serif";
-      ctx.textAlign = "center";
+      ctx.font = LABEL_FONT;
+      ctx.textAlign = "left";
       ctx.textBaseline = "top";
 
       for (let mm = startMm; mm <= worldRight; mm += interval / subdivisions) {
@@ -66,14 +70,14 @@ export function Rulers() {
           ctx.lineWidth = 1;
           ctx.beginPath();
           ctx.moveTo(screenX, RULER_SIZE);
-          ctx.lineTo(screenX, 4);
+          ctx.lineTo(screenX, RULER_SIZE - 10);
           ctx.stroke();
 
           // Label
           ctx.fillStyle = LABEL_COLOR;
           const label =
             mm >= 1000 || mm <= -1000 ? `${(mm / 10).toFixed(0)}cm` : `${mm.toFixed(0)}`;
-          ctx.fillText(label, screenX, 2);
+          ctx.fillText(label, screenX + 3, 2);
         } else if (isMid) {
           ctx.strokeStyle = TICK_COLOR;
           ctx.lineWidth = 0.5;
@@ -128,8 +132,8 @@ export function Rulers() {
 
       const startMm = Math.floor(worldTop / interval) * interval;
 
-      ctx.font = "9px -apple-system, BlinkMacSystemFont, sans-serif";
-      ctx.textAlign = "center";
+      ctx.font = LABEL_FONT;
+      ctx.textAlign = "left";
       ctx.textBaseline = "middle";
 
       for (let mm = startMm; mm <= worldBottom; mm += interval / subdivisions) {
@@ -144,16 +148,19 @@ export function Rulers() {
           ctx.lineWidth = 1;
           ctx.beginPath();
           ctx.moveTo(RULER_SIZE, screenY);
-          ctx.lineTo(4, screenY);
+          ctx.lineTo(RULER_SIZE - 10, screenY);
           ctx.stroke();
 
-          // Label (rotated)
-          ctx.save();
-          ctx.translate(10, screenY);
-          ctx.rotate(-Math.PI / 2);
-          ctx.fillStyle = LABEL_COLOR;
+          // Label (rotated), reading upward from just above its tick. One that
+          // would reach under the corner square is left out: "100" cut off
+          // there reads as "10".
           const label =
             mm >= 1000 || mm <= -1000 ? `${(mm / 10).toFixed(0)}cm` : `${mm.toFixed(0)}`;
+          if (screenY - 3 - label.length * LABEL_CHAR_PX < RULER_SIZE) continue;
+          ctx.save();
+          ctx.translate(10, screenY - 3);
+          ctx.rotate(-Math.PI / 2);
+          ctx.fillStyle = LABEL_COLOR;
           ctx.fillText(label, 0, 0);
           ctx.restore();
         } else if (isMid) {
@@ -227,7 +234,7 @@ export function Rulers() {
           justifyContent: "center",
         }}
       >
-        <span style={{ fontSize: "7px", color: "rgba(255,255,255,0.3)", fontWeight: 600 }}>mm</span>
+        <span style={{ fontSize: "10px", color: LABEL_COLOR, fontWeight: 600 }}>mm</span>
       </div>
 
       {/* Horizontal ruler */}
@@ -235,7 +242,7 @@ export function Rulers() {
         style={{
           position: "absolute",
           top: 0,
-          left: RULER_SIZE,
+          left: 0,
           right: 0,
           height: RULER_SIZE,
           zIndex: 11,
@@ -249,7 +256,7 @@ export function Rulers() {
       <div
         style={{
           position: "absolute",
-          top: RULER_SIZE,
+          top: 0,
           left: 0,
           bottom: 0,
           width: RULER_SIZE,

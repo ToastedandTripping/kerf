@@ -18,6 +18,21 @@ import {
   jogBlockReason,
   targetInEnvelope,
 } from "./jogBounds";
+import {
+  activityGeneration,
+  invokeMachine,
+  noteStatusReport,
+  outputMayBeOn,
+  stopRelease,
+  stopReserve,
+} from "./activityLedger";
+import {
+  beginStopAttempt,
+  settleStopAttempt,
+  stopConnectionEnded,
+  stopConnectionStarted,
+} from "./stopOutcome";
+import { normalizeGrblLine } from "./grblLine";
 
 interface PortInfo {
   name: string;
@@ -124,6 +139,12 @@ function surfaceUnsolicited(line: string): void {
  * refused. */
 export const PERMIT_REFUSED_PREFIX = "refused:";
 
+/** The activity ledger refused: a file dialog is open, nothing was posted. */
+const BLOCKED_BY_DIALOG = `${PERMIT_REFUSED_PREFIX} blocking-dialog:`;
+const CONNECT_BLOCKED_TEXT = "Not connecting while a file dialog is open. Close it, then connect.";
+const AUTO_CONNECT_SKIPPED_TEXT =
+  "Auto-connect skipped: a file dialog was open. Press Connect when it is closed.";
+
 const LAST_PORT_KEY = "kerf-last-port";
 const LAST_BAUD_KEY = "kerf-last-baud";
 let statusPollInterval: ReturnType<typeof setInterval> | null = null;
@@ -136,26 +157,163 @@ let consecutivePollFailures = 0;
  *  callers get the same promise instead of racing a second connection. */
 let connectingPromise: Promise<string> | null = null;
 
+/** How many connects have been started, and how many disconnects. Each side
+ *  reads the other's count after a wait, to see that it has been overtaken. */
+let connectSeq = 0;
+let disconnectSeq = 0;
+
+/** `serial_connect` and `serial_disconnect` calls not yet answered. Native does
+ *  not order them, so a new connect is posted only once these are: an old
+ *  disconnect can then never close the port a newer connect opened. */
+const unsettledLinks = new Set<Promise<unknown>>();
+
+function trackLink<T>(call: Promise<T>): Promise<T> {
+  unsettledLinks.add(call);
+  const done = () => {
+    unsettledLinks.delete(call);
+  };
+  void call.then(done, done);
+  return call;
+}
+
+/** Which connect a caller is living on; see `disconnect`. */
+export function linkToken(): number {
+  return connectSeq;
+}
+
+/** The longest a connect waits for the calls ahead of it, and how long a
+ *  connect or the operator's Disconnect runs before Kerf says it is stuck. */
+export const LINK_LIMIT_MS = 10_000;
+const LINK_WAITING_TEXT = "Waiting for the last connection to close.";
+const LINK_STUCK_TEXT =
+  "The laser didn't let go of the last connection. Unplug its USB cable, plug it back in, then press Connect.";
+
+/** What the panel shows in its connection-error place while a link call is
+ *  slow. */
+let linkNotice: ConnectionError | null = null;
+const linkNoticeListeners = new Set<() => void>();
+
+/** useSyncExternalStore subscribe for the link notice. */
+export function subscribeLinkNotice(cb: () => void): () => void {
+  linkNoticeListeners.add(cb);
+  return () => {
+    linkNoticeListeners.delete(cb);
+  };
+}
+
+/** useSyncExternalStore snapshot. */
+export function getLinkNotice(): ConnectionError | null {
+  return linkNotice;
+}
+
+function setLinkNotice(next: ConnectionError | null): void {
+  linkNotice = next;
+  for (const cb of linkNoticeListeners) cb();
+}
+
+/** Words in the console and in the panel. Returns what takes them down again,
+ *  which leaves a newer notice alone. */
+function showLinkNotice(message: string): () => void {
+  const mine: ConnectionError = { message, suggestions: [] };
+  useStore.getState().addConsoleLine(message, "warning");
+  setLinkNotice(mine);
+  return () => {
+    if (linkNotice === mine) setLinkNotice(null);
+  };
+}
+
+/** Await `call`, and say so if it is still going at the limit. It is not
+ *  cancelled: a late answer is handled as any other. */
+async function saySlow<T>(call: Promise<T>): Promise<T> {
+  let hide: (() => void) | undefined;
+  const timer = setTimeout(() => {
+    hide = showLinkNotice(LINK_STUCK_TEXT);
+  }, LINK_LIMIT_MS);
+  try {
+    return await call;
+  } finally {
+    clearTimeout(timer);
+    hide?.();
+  }
+}
+
+/** Wait, up to the limit, for the calls a new connect must not overtake. False
+ *  when they have not answered; nothing is posted or cancelled either way. */
+async function linksAnswered(): Promise<boolean> {
+  const hide = showLinkNotice(LINK_WAITING_TEXT);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), LINK_LIMIT_MS);
+  });
+  try {
+    const answers = Promise.allSettled([...unsettledLinks]).then(() => true);
+    return await Promise.race([answers, limit]);
+  } finally {
+    clearTimeout(timer);
+    hide();
+  }
+}
+
+/** Everything a connection leaves behind on this side: none of it survives. */
+function forgetLink(): void {
+  const store = useStore.getState();
+  if (statusPollInterval) {
+    clearInterval(statusPollInterval);
+    statusPollInterval = null;
+  }
+  if (unsubscribeJobRunning) {
+    unsubscribeJobRunning();
+    unsubscribeJobRunning = null;
+  }
+  jobPollingSuspended = false;
+  // S1 N3: a previous controller's laser-mode TRUE never survives.
+  store.setGrblLaserMode(false);
+  // S3: nor does its bed, its status freshness, or a jog in flight.
+  store.setWorkspaceVerified(false);
+  markStatusUnknown();
+  connectedPort = null;
+  forgetConnectionBed();
+  markBed(null);
+  // B2+B3: nothing from this connection is current any more; a settings
+  // readback begun under it can never count.
+  const endedConn = connId;
+  connId = 0;
+  stopConnectionEnded(endedConn);
+  settingsGeneration++;
+}
+
+/** The store's last word on a connection that is gone. */
+function markDisconnected(): void {
+  const store = useStore.getState();
+  store.setMachineConnected(false);
+  // Tail clear: a job-running flag must never outlive the connection,
+  // whatever set it while the teardown was in progress.
+  store.setJobRunning(false);
+  store.setMachineState("disconnected");
+  resetStatusConsumer();
+}
+
+/** Post the connect. If a Disconnect was pressed while the port was opening,
+ *  close what it opened before anything else may connect. */
+async function openPort(portName: string, baudRate: number, overtaken: () => boolean) {
+  const connected = await invokeMachine<{ banner: string; connId: number }>("serial_connect", {
+    portName,
+    baudRate,
+  });
+  if (overtaken()) {
+    await invokeMachine("serial_disconnect", { jobActive: false }).catch((e) =>
+      console.error("Disconnect error:", e)
+    );
+  }
+  return connected;
+}
+
 /**
  * S1: settings generation. Bumped by every settings write; a readback only
  * counts when no write landed between its capture and its parse. Module-level,
  * not store state (no selector churn).
  */
 let settingsGeneration = 0;
-
-/** Normalize as GRBL 1.1's line reader does before it executes the line:
- *  drop ( ... ) comments, cut at ';', delete every char <= 0x20 and every '/',
- *  upper-case. (S3: extracted verbatim from isGrblSettingsWrite.) */
-function normalizeGrblLine(cmd: string): string {
-  return (
-    cmd
-      .replace(/\([^)]*\)?/g, "")
-      .split(";")[0]
-      // eslint-disable-next-line no-control-regex
-      .replace(/[\x00-\x20/]/g, "")
-      .toUpperCase()
-  );
-}
 
 /** S1: true for commands that change a controller setting ($N=, $Nx=, $RST=).
  *  A startup block ($N0=...) runs after every reset, so it counts as a write. */
@@ -327,6 +485,12 @@ function markStatusUnknown(): void {
 /** The text of the last "Send failed" line, so a jog can name its own failure. */
 let lastSendFailure = "";
 
+/** The last "Send failed: …" line, "" before any. Set before `send` returns
+ *  `error:disconnected`, so a caller may read it straight after. */
+export function getLastSendFailure(): string {
+  return lastSendFailure;
+}
+
 async function sendJogLine(line: string, jogBasis: number): Promise<string[]> {
   return machineConnection.send(line, { jogBasis });
 }
@@ -467,7 +631,10 @@ export const machineConnection = {
     try {
       await this.connect(last.name, last.baudRate);
       return true;
-    } catch {
+    } catch (e) {
+      if ((e as Partial<ConnectionError>).message === CONNECT_BLOCKED_TEXT) {
+        useStore.getState().addConsoleLine(AUTO_CONNECT_SKIPPED_TEXT, "warning");
+      }
       return false;
     }
   },
@@ -477,15 +644,32 @@ export const machineConnection = {
     // coalesce onto the existing in-flight connect instead of racing a second.
     if (connectingPromise) return connectingPromise;
 
+    connectSeq++;
+    const disconnects = disconnectSeq;
+    // A Disconnect since this call: it owns the link, so this connect stops.
+    const overtaken = () => disconnectSeq !== disconnects;
+
     const doConnect = async (): Promise<string> => {
       const store = useStore.getState();
       try {
-        const connected = await invoke<{ banner: string; connId: number }>("serial_connect", {
-          portName,
-          baudRate,
-        });
+        if (unsettledLinks.size > 0) {
+          const answered = await linksAnswered();
+          if (overtaken()) return "";
+          // This press is over: the late answer opens nothing.
+          if (!answered) throw { message: LINK_STUCK_TEXT, suggestions: [] };
+        }
+        const connected = await saySlow(trackLink(openPort(portName, baudRate, overtaken)));
         const response = connected.banner;
+        if (overtaken()) return response;
+        // Replacing a connection nobody disconnected: its bed does not carry over.
+        if (connId !== 0) {
+          store.setWorkspaceVerified(false);
+          forgetConnectionBed();
+          markBed(null);
+          settingsGeneration++;
+        }
         connId = connected.connId;
+        stopConnectionStarted(connId);
         store.setMachineConnected(true);
         connectedPort = portName;
         markStatusUnknown();
@@ -537,6 +721,7 @@ export const machineConnection = {
         // sValueMax stayed 1000 on a $30=255 machine (4x overpower), no laser-mode
         // warning, default workspace. Both entry paths now produce identical output.
         const settingsVerified = await this.queryGrblSettings();
+        if (overtaken()) return response;
 
         // BUG 3 companion fix: query the real machine state immediately after
         // connect so the UI reflects ALARM (or any other state) before the first
@@ -561,6 +746,7 @@ export const machineConnection = {
         } catch {
           // Non-fatal: pollStatus will correct the state within 250ms.
         }
+        if (overtaken()) return response;
 
         if (settingsVerified) {
           // $32 warning ONLY on a successful $$ parse: grblLaserMode defaults
@@ -581,71 +767,87 @@ export const machineConnection = {
 
         return response;
       } catch (e) {
+        // A reconnect that failed after a lost link: the clean-up of the old
+        // connection gave way to it, so what that one left is cleared here.
+        if (connId !== 0 && !useStore.getState().machineConnected) {
+          forgetLink();
+          markDisconnected();
+        }
+        if ((e as Partial<ConnectionError>).message === LINK_STUCK_TEXT) {
+          store.addConsoleLine(LINK_STUCK_TEXT, "warning");
+          throw e;
+        }
         const msg = String(e);
+        if (msg.startsWith(BLOCKED_BY_DIALOG)) {
+          store.addConsoleLine(CONNECT_BLOCKED_TEXT, "warning");
+          const refused: ConnectionError = { message: CONNECT_BLOCKED_TEXT, suggestions: [] };
+          throw refused;
+        }
         store.addConsoleLine(`Connection failed: ${msg}`, "error");
         throw categorizeConnectionError(msg);
       }
     }; // end doConnect
 
     // A7: set the coalescing promise; clear on settle (success or failure).
-    connectingPromise = doConnect().finally(() => {
-      connectingPromise = null;
+    const attempt: Promise<string> = doConnect().finally(() => {
+      if (connectingPromise === attempt) connectingPromise = null;
     });
-    return connectingPromise;
+    connectingPromise = attempt;
+    return attempt;
   },
 
-  async disconnect(): Promise<void> {
+  /** `link` is `linkToken()` from when the caller's connection was live. A
+   *  clean-up after a lost link passes it: once a newer connect has started
+   *  there is nothing left for it to close. The operator's Disconnect passes
+   *  none. */
+  async disconnect(link?: number): Promise<void> {
+    if (link !== undefined && link !== connectSeq) return;
     const store = useStore.getState();
+    // After every wait below, a newer connect or another disconnect may own the
+    // link, and this one then touches nothing.
+    const connects = connectSeq;
+    const conn = connId;
+    disconnectSeq++;
+    connectingPromise = null; // a later Connect starts afresh
 
     // A2: disconnect beam-on safety — if a job is active or the machine is in
     // a motion state, fire emergencyStop BEFORE teardown so the laser is
     // de-energized. setJobRunning(false) first so the streaming loop exits
     // on its next iteration and skips its own safety volley (we handle it).
-    const needsEstop =
+    // D2 (DECISIONS 2026-10-05): the operator's Disconnect on a live link also
+    // resets first while Kerf's record says the laser may be on. The clean-up
+    // after a lost link does not (`machineConnected` is already false there).
+    const midJob =
       store.jobRunning || store.machineState === "run" || store.machineState === "hold";
+    const needsEstop = midJob || (conn !== 0 && store.machineConnected && outputMayBeOn());
+    // The operator's own Disconnect (the link was still up) says so if it is
+    // never answered. Nothing is cancelled.
+    const own = store.machineConnected;
+    const slow = <T>(call: Promise<T>) => (own ? saySlow(call) : call);
+    let resetSent = false;
     if (needsEstop) {
       store.setJobRunning(false);
       try {
-        await this.emergencyStop();
+        resetSent = await slow(this.emergencyStop());
       } catch {
         // E-stop failed (port already gone) — proceed with teardown.
         // emergencyStop already logged the failure to the console.
       }
+      if (connectSeq !== connects || connId !== conn) return;
     }
 
     try {
-      if (statusPollInterval) {
-        clearInterval(statusPollInterval);
-        statusPollInterval = null;
-      }
-      if (unsubscribeJobRunning) {
-        unsubscribeJobRunning();
-        unsubscribeJobRunning = null;
-      }
-      jobPollingSuspended = false;
-      // S1 N3: a previous controller's laser-mode TRUE never survives.
-      store.setGrblLaserMode(false);
-      // S3: nor does its bed, its status freshness, or a jog in flight.
-      store.setWorkspaceVerified(false);
-      markStatusUnknown();
-      connectedPort = null;
-      forgetConnectionBed();
-      markBed(null);
-      // B2+B3: nothing from this connection is current any more; a settings
-      // readback begun under it can never count.
-      connId = 0;
-      settingsGeneration++;
-      await invoke("serial_disconnect", { jobActive: needsEstop });
-      store.setMachineConnected(false);
-      // Tail clear: a job-running flag must never outlive the connection,
-      // whatever set it while the teardown was in progress.
-      store.setJobRunning(false);
-      store.setMachineState("disconnected");
-      resetStatusConsumer();
+      forgetLink();
+      // One reset per Disconnect: native sends its own only if ours did not go
+      // out. It still stops by itself for a running pump or an admitted job.
+      const jobActive = needsEstop && !resetSent;
+      await slow(trackLink(invokeMachine("serial_disconnect", { jobActive })));
+      if (connId !== 0) return; // connected again while this waited
+      markDisconnected();
       store.addConsoleLine("Disconnected", "info");
     } catch (e) {
-      store.setJobRunning(false);
       console.error("Disconnect error:", e);
+      if (connId === 0 || connId === conn) store.setJobRunning(false);
     }
   },
 
@@ -678,7 +880,7 @@ export const machineConnection = {
       if (opts?.jogBasis !== undefined) args.jogBasis = opts.jogBasis;
       let outcome: SendOutcome;
       try {
-        outcome = await invoke<SendOutcome>("serial_send", args);
+        outcome = await invokeMachine<SendOutcome>("serial_send", args);
       } finally {
         // S1 W1: invalidate again once the write has settled — only for the
         // connection it was made on (a late settle must not touch the next).
@@ -727,7 +929,7 @@ export const machineConnection = {
 
   async sendByte(byte: number): Promise<void> {
     try {
-      await invoke("serial_send_byte", { conn: connId, byte });
+      await invokeMachine("serial_send_byte", { conn: connId, byte });
     } catch (e) {
       console.error("Send byte error:", e);
       // Re-throw so callers (e.g. feedHold, cycleResume) can detect failures
@@ -761,6 +963,10 @@ export const machineConnection = {
     if (jobPollingSuspended) return;
 
     const c = connId;
+    const link = connectSeq;
+    // Sampled before the post: a report proves idle only if nothing was
+    // reserved or settled since.
+    const generation = activityGeneration();
     try {
       const outcome = await invoke<StatusOutcome>("serial_get_status", { conn: c });
       // A late result for an earlier connection writes nothing.
@@ -776,6 +982,9 @@ export const machineConnection = {
       // - Event surfacing (ALARM, MSG)
       // - Nonfinite value rejection
       const accepted = consumeStatusOutcome(outcome);
+      if (outcome.kind === "report") {
+        noteStatusReport(generation, accepted && useStore.getState().machineState === "idle");
+      }
 
       // B2b: update the statusStale store field from isStatusEligible().
       // This drives the canStartJob gate (3s eligibility rule).
@@ -791,9 +1000,9 @@ export const machineConnection = {
         });
       }
     } catch {
-      // A rejection of a poll made under an earlier connection is not a
-      // strike against this one.
-      if (c !== connId) return;
+      // A rejection of a poll made under an earlier connection, or before a
+      // newer connect began, is not a strike against this one.
+      if (c !== connId || link !== connectSeq) return;
       consecutivePollFailures++;
       if (consecutivePollFailures >= 3) {
         store.setMachineConnected(false);
@@ -875,7 +1084,7 @@ export const machineConnection = {
    * flag which the pump checks on each iteration. This is NOT the e-stop path. */
   async abortJob(): Promise<void> {
     try {
-      await invoke("serial_abort_job");
+      await invokeMachine("serial_abort_job");
     } catch (e) {
       console.error("Abort job error:", e);
     }
@@ -956,14 +1165,19 @@ export const machineConnection = {
    * The old sequence (`!` → settle → `0x18` → re-poll → conditional M5) is
    * deleted per the ruling: "Abort sends 0x18 immediately — no feed hold,
    * no M5, no ack wait."
+   *
+   * Resolves true when native says the reset went out (confirmed or not).
    */
-  async emergencyStop(): Promise<void> {
+  async emergencyStop(): Promise<boolean> {
     const store = useStore.getState();
     provisionalRevoke();
     store.addConsoleLine("Emergency stop initiated", "warning");
+    // Bindings only: nothing runs ahead of the dispatch.
+    let attempt = 0;
+    let sentOn: number | null = null;
 
     try {
-      const result = await invoke<{
+      const reply = invoke<{
         outcome: string;
         messages: string[];
         epochBefore?: number;
@@ -971,6 +1185,12 @@ export const machineConnection = {
         epoch?: number;
         error?: string;
       }>("serial_stop");
+      // The connection the dispatch was made on. Nothing may come between it
+      // and the line above.
+      sentOn = connId;
+      stopReserve();
+      attempt = beginStopAttempt(sentOn);
+      const result = await reply;
 
       // Surface every message from the native stop. All messages carry
       // "Beam state unqualified" per the Rust side — honest about what
@@ -980,16 +1200,23 @@ export const machineConnection = {
         store.addConsoleLine(msg, isError ? "error" : "warning");
       }
 
-      if (result.outcome === "submissionFailed") {
+      settleStopAttempt(attempt, sentOn, connId, result);
+      // A late failure from an earlier connection says nothing about this one.
+      if (result.outcome === "submissionFailed" && sentOn === connId) {
         store.setMachineState("alarm");
       }
+      return result.outcome === "confirmed" || result.outcome === "submittedUnconfirmed";
     } catch (e) {
       // invoke rejected — Tauri IPC failure, port already gone, etc.
-      store.setMachineState("alarm");
+      if (attempt) settleStopAttempt(attempt, sentOn, connId, { rejected: String(e) });
+      if (sentOn === null || sentOn === connId) store.setMachineState("alarm");
       store.addConsoleLine(
         `E-stop send failed: ${String(e)}. Beam state unqualified — use the machine's physical stop.`,
         "error"
       );
+      return false;
+    } finally {
+      if (sentOn !== null) stopRelease(attempt); // out of the ledger, exactly once
     }
   },
 
@@ -1004,7 +1231,7 @@ export const machineConnection = {
       const c = connId;
       let outcome: SendOutcome;
       try {
-        outcome = await invoke<SendOutcome>("serial_send", { command: "$32=1", conn: c });
+        outcome = await invokeMachine<SendOutcome>("serial_send", { command: "$32=1", conn: c });
       } finally {
         // S1 W1: invalidate again once the write has settled (this
         // connection's write only).
@@ -1038,7 +1265,7 @@ export const machineConnection = {
     const c = connId;
     try {
       store.addConsoleLine("$$", "sent");
-      const outcome = await invoke<SendOutcome>("serial_send", { command: "$$", conn: c });
+      const outcome = await invokeMachine<SendOutcome>("serial_send", { command: "$$", conn: c });
       if (staleResult(c, outcome)) return false;
       for (const d of outcome.drained) surfaceUnsolicited(d);
       if (opts?.laserModeOnly) {

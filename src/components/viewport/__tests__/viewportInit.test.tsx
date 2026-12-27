@@ -134,9 +134,11 @@ vi.mock("pixi.js", () => {
     }
   }
   class Text extends Container {
-    constructor() {
+    constructor(opts?: unknown) {
       super();
       (this as unknown as FakeNodeT).kind = "Text";
+      // Kept so a test can read the style the text was built with.
+      (this as unknown as FakeNodeT).opts = opts;
     }
   }
   class TextStyle {
@@ -166,13 +168,15 @@ vi.mock("pixi.js", () => {
 });
 
 import { render, act, cleanup } from "@testing-library/react";
-import { useStore } from "../../../app/store";
-import type { DesignObject } from "../../../app/types";
+import { useStore, getDirtyObjectIds } from "../../../app/store";
+import type { DesignObject, Layer } from "../../../app/types";
+import { DEFAULT_LAYERS } from "../../../app/types";
 import { PX_PER_MM } from "../../../lib/constants";
 import { Texture } from "pixi.js";
-import { pathPointsToWorld } from "../../../lib/geometry";
+import { buildGroupObject, pathPointsToWorld } from "../../../lib/geometry";
 import { clearTextures } from "../textureCache";
 import { Viewport } from "../Viewport";
+import { CANVAS_COLOURS } from "../layerDisplayColor";
 
 function makeRect(id: string): DesignObject {
   return {
@@ -504,4 +508,611 @@ describe("camera at go-live (R2 Stage 2.5, Razor RW1)", () => {
       expect(w.y).toBeCloseTo(cam.y, 6);
     });
   }
+});
+
+/**
+ * Canvas B10: shapes in their layer's colour, a steady 1.5 px line, a white
+ * selection outline and a prompt on the empty bed.
+ *
+ * Work is counted, not timed: a spy call is one draw call, on any machine.
+ */
+describe("layer colours and steady line weight (canvas B10)", () => {
+  const ENGRAVE = 0xe24a4a;
+  const SCORE = 0x4ae28a;
+  const CUT = 0x4a90e2;
+  const originalDecode = HTMLImageElement.prototype.decode;
+
+  interface StrokeStyle {
+    width: number;
+    color: number;
+    alpha: number;
+  }
+
+  function count(n: FakeNodeT, name: string): number {
+    return n.calls.get(name)?.mock.calls.length ?? 0;
+  }
+  function strokeStyles(n: FakeNodeT): StrokeStyle[] {
+    return (n.calls.get("setStrokeStyle")?.mock.calls ?? []).map((c) => c[0] as StrokeStyle);
+  }
+  function lastStyle(n: FakeNodeT): StrokeStyle {
+    const all = strokeStyles(n);
+    return all[all.length - 1];
+  }
+  /** The container the shapes are drawn into. */
+  function shapesOf(app: (typeof fake.apps)[number]): FakeNodeT {
+    return worldOf(app).children[2];
+  }
+  /** The very same display objects, in order. Identity, because a deep
+   *  comparison of two fakes passes whatever they hold. */
+  function sameNodes(now: FakeNodeT[], then: FakeNodeT[]): boolean {
+    return now.length === then.length && now.every((n, i) => n === then[i]);
+  }
+  function total(nodes: FakeNodeT[], name: string): number {
+    return nodes.reduce((sum, n) => sum + count(n, name), 0);
+  }
+  function textFill(n: FakeNodeT): unknown {
+    return (n.opts as { style: { fill: unknown } }).style.fill;
+  }
+  function contour(id: string, i: number): DesignObject {
+    const x = (i % 50) * 8;
+    const y = Math.floor(i / 50) * 6;
+    return {
+      ...makeRect(id),
+      type: "path",
+      layerIndex: i % 6,
+      stroke: "#000000",
+      transform: { x, y, width: 5, height: 5, rotation: 0, scaleX: 1, scaleY: 1 },
+      points: [
+        { x, y },
+        { x: x + 5, y },
+        { x: x + 5, y: y + 5 },
+        { x, y: y + 5 },
+      ],
+      closed: true,
+    };
+  }
+  function setObjects(objects: DesignObject[]) {
+    useStore.setState({ objects, objectsById: new Map(objects.map((o) => [o.id, o])) });
+  }
+  function recolour(index: number, color: string) {
+    useStore.setState({
+      layers: useStore.getState().layers.map((l) => (l.index === index ? { ...l, color } : l)),
+    });
+  }
+  async function zoomTo(zoom: number) {
+    await act(async () => {
+      useStore.getState().setCamera({ zoom });
+      await flush();
+    });
+  }
+  async function wait(ms: number) {
+    await act(async () => {
+      vi.advanceTimersByTime(ms);
+      await flush();
+    });
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    clearTextures();
+    HTMLImageElement.prototype.decode = function () {
+      return Promise.resolve();
+    };
+    vi.mocked(Texture.from).mockClear();
+    useStore.setState({
+      layers: DEFAULT_LAYERS.map((l): Layer => ({ ...l })),
+      activeTool: "select",
+      camera: { x: 0, y: 0, zoom: 1 },
+      drawingObject: null,
+      nodeEditState: { pathId: null, selectedNodeIndex: null },
+      jobRunning: false,
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    HTMLImageElement.prototype.decode = originalDecode;
+    clearTextures();
+    useStore.setState({ layers: DEFAULT_LAYERS, jobRunning: false });
+  });
+
+  it("a black filled shape on Engrave draws red, tinted, and stays black in the store", async () => {
+    const black = { ...makeRect("blk"), stroke: "#000000", fill: "#000000", strokeWidth: 0.1 };
+    useStore.getState().addObject(black);
+    const live = await mountLive();
+    const g = shapesOf(live).children[0];
+    expect(strokeStyles(g)).toEqual([{ width: 1.5, color: ENGRAVE, alpha: 1 }]);
+    expect(g.calls.get("fill")?.mock.calls).toEqual([[{ color: ENGRAVE, alpha: 0.3 }]]);
+    expect(count(g, "stroke")).toBe(1);
+    expect(useStore.getState().objectsById.get("blk")).toEqual(black);
+  });
+
+  it("a shape the file left unfilled is tinted on Engrave: it will burn solid", async () => {
+    useStore.getState().addObject({ ...makeRect("open"), layerIndex: 0, fill: null });
+    const live = await mountLive();
+    const g = shapesOf(live).children[0];
+    expect(g.calls.get("fill")?.mock.calls).toEqual([[{ color: ENGRAVE, alpha: 0.3 }]]);
+    expect(count(g, "stroke")).toBe(1);
+  });
+
+  it("a shape the file filled is not tinted on Cut: only its outline is cut", async () => {
+    useStore.getState().addObject({ ...makeRect("painted"), layerIndex: 2, fill: "#000000" });
+    const live = await mountLive();
+    const g = shapesOf(live).children[0];
+    expect(count(g, "fill")).toBe(0);
+    expect(count(g, "stroke")).toBe(1);
+    expect(lastStyle(g).color).toBe(CUT);
+  });
+
+  it("changing a layer's mode redraws its shapes once, with or without the tint", async () => {
+    useStore.getState().addObject({ ...makeRect("m1"), layerIndex: 2 });
+    useStore.getState().addObject({ ...makeRect("m2"), layerIndex: 2 });
+    const live = await mountLive();
+    const shapes = [...shapesOf(live).children];
+    expect(total(shapes, "fill")).toBe(0);
+    const setMode = async (mode: Layer["mode"]) => {
+      await act(async () => {
+        useStore.setState({
+          layers: useStore.getState().layers.map((l) => (l.index === 2 ? { ...l, mode } : l)),
+        });
+        await flush();
+      });
+    };
+    await setMode("fill");
+    expect(total(shapes, "clear")).toBe(2);
+    expect(total(shapes, "stroke")).toBe(4);
+    expect(shapes[0].calls.get("fill")?.mock.calls).toEqual([[{ color: CUT, alpha: 0.3 }]]);
+    expect(shapes[1].calls.get("fill")?.mock.calls).toEqual([[{ color: CUT, alpha: 0.3 }]]);
+    // Back to a line layer: one more redraw each, and no new tint.
+    await setMode("line");
+    expect(total(shapes, "clear")).toBe(4);
+    expect(total(shapes, "fill")).toBe(2);
+    expect(sameNodes(shapesOf(live).children, shapes)).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a sharp rectangle turned on Engrave is tinted as the box the engine scans", async () => {
+    useStore.getState().addObject({
+      ...makeRect("turned"),
+      layerIndex: 0,
+      transform: { x: 10, y: 20, width: 30, height: 40, rotation: 90, scaleX: 1, scaleY: 1 },
+    });
+    const live = await mountLive();
+    const g = shapesOf(live).children[0];
+    const rects = rectCalls(g) as number[][];
+    // The box first (40 x 30 about the centre, in the shape's own frame), then the outline.
+    expect(rects).toHaveLength(2);
+    expect(rects[0][0]).toBeCloseTo(5 * PX_PER_MM, 6);
+    expect(rects[0][1]).toBeCloseTo(25 * PX_PER_MM, 6);
+    expect(rects[0][2]).toBeCloseTo(40 * PX_PER_MM, 6);
+    expect(rects[0][3]).toBeCloseTo(30 * PX_PER_MM, 6);
+    expect(rects[1]).toEqual([10 * PX_PER_MM, 20 * PX_PER_MM, 30 * PX_PER_MM, 40 * PX_PER_MM]);
+    expect(g.calls.get("fill")?.mock.calls).toEqual([[{ color: ENGRAVE, alpha: 0.3 }]]);
+    expect(count(g, "stroke")).toBe(1);
+  });
+
+  it("outlines apart in a group are tinted; where two touch, neither is", async () => {
+    const child = (id: string, x: number): DesignObject => ({
+      ...contour(id, 0),
+      layerIndex: 0,
+      transform: { x, y: 10, width: 5, height: 5, rotation: 0, scaleX: 1, scaleY: 1 },
+      points: [
+        { x, y: 10 },
+        { x: x + 5, y: 10 },
+        { x: x + 5, y: 15 },
+        { x, y: 15 },
+      ],
+    });
+    const grouped = (bx: number) =>
+      buildGroupObject([child("a", 10), child("b", bx)], "grp", "Group", 0);
+    useStore.getState().addObject(grouped(30));
+    const live = await mountLive();
+    const [a, b] = shapesOf(live).children;
+    // Apart in one group: each burns as it would alone, so each is tinted.
+    expect(count(a, "fill")).toBe(1);
+    expect(count(b, "fill")).toBe(1);
+    await act(async () => {
+      // "b" is moved onto "a". Only "b" is named as changed, as in a drag.
+      setObjects([grouped(12)]);
+      getDirtyObjectIds().add("b");
+      await flush();
+    });
+    expect(sameNodes(shapesOf(live).children, [a, b])).toBe(true);
+    // Both were redrawn without a tint, "a" although nothing named it.
+    expect(count(a, "clear")).toBe(1);
+    expect(count(a, "stroke")).toBe(2);
+    expect(count(a, "fill")).toBe(1);
+    expect(count(b, "clear")).toBe(1);
+    expect(count(b, "fill")).toBe(1);
+    await act(async () => {
+      setObjects([grouped(30)]);
+      getDirtyObjectIds().add("b");
+      await flush();
+    });
+    // Apart again: both tints come back.
+    expect(count(a, "fill")).toBe(2);
+    expect(count(b, "fill")).toBe(2);
+  });
+
+  it("turning a layer's output off takes the tint away, and on brings it back", async () => {
+    useStore.getState().addObject({ ...makeRect("out"), layerIndex: 0 });
+    const live = await mountLive();
+    const g = shapesOf(live).children[0];
+    expect(count(g, "fill")).toBe(1);
+    const setOutput = async (output: boolean) => {
+      await act(async () => {
+        useStore.setState({
+          layers: useStore.getState().layers.map((l) => (l.index === 0 ? { ...l, output } : l)),
+        });
+        await flush();
+      });
+    };
+    await setOutput(false);
+    expect(count(g, "clear")).toBe(1);
+    expect(count(g, "fill")).toBe(1);
+    // The outline stays, in the layer's colour, as something to line up against.
+    expect(count(g, "stroke")).toBe(2);
+    expect(lastStyle(g).color).toBe(ENGRAVE);
+    await setOutput(true);
+    expect(count(g, "fill")).toBe(2);
+  });
+
+  it("the colour follows the layer's index after the list is reordered", async () => {
+    useStore.setState({ layers: [...useStore.getState().layers].reverse() });
+    useStore.getState().addObject({ ...makeRect("onCut"), layerIndex: 2, stroke: "#000000" });
+    useStore.getState().addObject({ ...makeRect("onScore"), layerIndex: 1, stroke: "#000000" });
+    const live = await mountLive();
+    const [onCut, onScore] = shapesOf(live).children;
+    expect(lastStyle(onCut).color).toBe(CUT);
+    expect(lastStyle(onScore).color).toBe(SCORE);
+  });
+
+  it("moving a shape to another layer redraws it in that layer's colour", async () => {
+    useStore.getState().addObject({ ...makeRect("mv"), layerIndex: 2 });
+    const live = await mountLive();
+    const g = shapesOf(live).children[0];
+    expect(lastStyle(g).color).toBe(CUT);
+    await act(async () => {
+      useStore.getState().updateObject("mv", { layerIndex: 0 });
+      await flush();
+    });
+    expect(shapesOf(live).children[0]).toBe(g);
+    expect(lastStyle(g).color).toBe(ENGRAVE);
+  });
+
+  it("a layer's new colour reaches every shape, even with another one mid-edit", async () => {
+    useStore.getState().addObject({ ...makeRect("a"), layerIndex: 0 });
+    useStore.getState().addObject({ ...makeRect("b"), layerIndex: 0 });
+    const live = await mountLive();
+    const [a, b] = shapesOf(live).children;
+    await act(async () => {
+      // Shape "a" is marked as the only one that changed, as in a drag, and
+      // the layer is recoloured in the same pass.
+      getDirtyObjectIds().add("a");
+      recolour(0, "#00ff00");
+      await flush();
+    });
+    expect(lastStyle(a).color).toBe(0x00ff00);
+    expect(lastStyle(b).color).toBe(0x00ff00);
+  });
+
+  it("a layer colour that is not hex draws light grey and does not throw", async () => {
+    recolour(0, "red");
+    useStore.getState().addObject({ ...makeRect("odd"), layerIndex: 0, fill: "#000000" });
+    const live = await mountLive();
+    const g = shapesOf(live).children[0];
+    expect(lastStyle(g).color).toBe(CANVAS_COLOURS.unreadable);
+    expect(Number.isNaN(lastStyle(g).color)).toBe(false);
+  });
+
+  it("text follows its layer and is rebuilt when the layer's colour changes", async () => {
+    const text: DesignObject = {
+      ...makeRect("txt"),
+      type: "text",
+      text: "Hello",
+      fontSize: 10,
+      fontFamily: "sans-serif",
+      layerIndex: 1,
+      fill: "#000000",
+      stroke: "#000000",
+    };
+    useStore.getState().addObject(text);
+    const live = await mountLive();
+    const before = shapesOf(live).children[0];
+    expect(before.kind).toBe("Text");
+    expect(textFill(before)).toBe(SCORE);
+    await act(async () => {
+      recolour(1, "#00ff00");
+      await flush();
+    });
+    const after = shapesOf(live).children[0];
+    expect(after).not.toBe(before);
+    expect(textFill(after)).toBe(0x00ff00);
+    expect(useStore.getState().objectsById.get("txt")).toEqual(text);
+  });
+
+  it("an image is untouched by a layer's colour and by a zoom", async () => {
+    const live = await mountLive();
+    await act(async () => {
+      useStore.getState().addObject({
+        ...makeRect("img"),
+        type: "image",
+        imageData: "data:image/png;base64,AAAA",
+        layerIndex: 0,
+      });
+      await flush();
+    });
+    await act(async () => {
+      await flush();
+    });
+    expect(shapesOf(live).children).toHaveLength(1);
+    const sprite = shapesOf(live).children[0];
+    expect(sprite.kind).toBe("Sprite");
+    const made = fake.nodes.length;
+    await act(async () => {
+      recolour(0, "#00ff00");
+      await flush();
+    });
+    await zoomTo(4);
+    await wait(150);
+    expect(sameNodes(shapesOf(live).children, [sprite])).toBe(true);
+    expect(fake.nodes.length).toBe(made);
+    expect(Texture.from).toHaveBeenCalledTimes(1);
+    expect(count(sprite, "setStrokeStyle")).toBe(0);
+  });
+
+  it("the shape being drawn takes its layer's colour and the steady width", async () => {
+    useStore.setState({
+      drawingObject: { ...makeRect("draw"), layerIndex: 1, stroke: "#000000" },
+    });
+    const live = await mountLive();
+    expect(lastStyle(worldOf(live).children[3])).toEqual({ width: 1.5, color: SCORE, alpha: 1 });
+  });
+
+  it("lines are 1.5 px at 25, 100 and 400 per cent once the zoom has settled", async () => {
+    useStore.getState().addObject(makeRect("w"));
+    const live = await mountLive();
+    const g = shapesOf(live).children[0];
+    expect(lastStyle(g).width * 1).toBeCloseTo(1.5, 10);
+    await zoomTo(4);
+    await wait(150);
+    expect(lastStyle(g).width).toBeCloseTo(0.375, 10);
+    expect(lastStyle(g).width * 4).toBeCloseTo(1.5, 10);
+    await zoomTo(0.25);
+    await wait(150);
+    expect(lastStyle(g).width).toBeCloseTo(6, 10);
+    expect(lastStyle(g).width * 0.25).toBeCloseTo(1.5, 10);
+    expect(shapesOf(live).children[0]).toBe(g);
+  });
+
+  it("a run of zoom steps redraws once, 150 ms after the last one, and not before", async () => {
+    useStore.getState().addObject(makeRect("z"));
+    const live = await mountLive();
+    const g = shapesOf(live).children[0];
+    expect(count(g, "stroke")).toBe(1);
+    await zoomTo(1.1);
+    await wait(100);
+    await zoomTo(1.21);
+    await wait(100);
+    await zoomTo(1.331);
+    // 200 ms into the gesture, and nothing has been redrawn.
+    expect(count(g, "stroke")).toBe(1);
+    expect(count(g, "clear")).toBe(0);
+    await wait(149);
+    expect(count(g, "stroke")).toBe(1);
+    await wait(1);
+    expect(count(g, "stroke")).toBe(2);
+    expect(count(g, "clear")).toBe(1);
+    expect(lastStyle(g).width).toBeCloseTo(1.5 / 1.331, 10);
+    // Nothing is left waiting, and time alone draws nothing more.
+    expect(vi.getTimerCount()).toBe(0);
+    await wait(1000);
+    expect(count(g, "stroke")).toBe(2);
+  });
+
+  it("a zoom that comes back to where it started redraws nothing", async () => {
+    useStore.getState().addObject(makeRect("back"));
+    const live = await mountLive();
+    const g = shapesOf(live).children[0];
+    await zoomTo(2);
+    await wait(50);
+    await zoomTo(1);
+    expect(vi.getTimerCount()).toBe(0);
+    await wait(1000);
+    expect(count(g, "stroke")).toBe(1);
+    expect(count(g, "clear")).toBe(0);
+  });
+
+  it("a settled zoom leaves text as it is, template text included", async () => {
+    useStore.getState().addObject({
+      ...makeRect("tpl"),
+      type: "text",
+      text: "Part {serial}",
+      fontSize: 10,
+      fontFamily: "sans-serif",
+    });
+    useStore.getState().addObject({
+      ...makeRect("plain"),
+      type: "text",
+      text: "Plain",
+      fontSize: 10,
+      fontFamily: "sans-serif",
+    });
+    const live = await mountLive();
+    const before = [...shapesOf(live).children];
+    expect(before.map((n) => n.kind)).toEqual(["Container", "Text"]);
+    const made = fake.nodes.length;
+    await zoomTo(3);
+    await wait(150);
+    expect(sameNodes(shapesOf(live).children, before)).toBe(true);
+    expect(fake.nodes.length).toBe(made);
+  });
+
+  it("2,000 contours: one stroke each to draw, one each per settled zoom, none for a job", async () => {
+    const N = 2000;
+    setObjects(Array.from({ length: N }, (_, i) => contour(`c${i}`, i)));
+    const live = await mountLive();
+    const shapes = [...shapesOf(live).children];
+    expect(shapes).toHaveLength(N);
+
+    // First paint: one style and one stroke per contour, and one tint for each
+    // of the 334 that sit on Engrave, the one layer that fills.
+    const onEngrave = 334;
+    expect(total(shapes, "setStrokeStyle")).toBe(N);
+    expect(total(shapes, "stroke")).toBe(N);
+    expect(total(shapes, "fill")).toBe(onEngrave);
+    expect(total(shapes, "clear")).toBe(0);
+    const made = fake.nodes.length;
+
+    // Twenty zoom steps, 10 ms apart: nothing is redrawn while they arrive.
+    let zoom = 1;
+    for (let i = 0; i < 20; i++) {
+      zoom *= 1.1;
+      await zoomTo(zoom);
+      await wait(10);
+    }
+    expect(total(shapes, "stroke")).toBe(N);
+    expect(total(shapes, "clear")).toBe(0);
+
+    // 150 ms after the last step: exactly one redraw of each.
+    await wait(150);
+    expect(total(shapes, "clear")).toBe(N);
+    expect(total(shapes, "setStrokeStyle")).toBe(2 * N);
+    expect(total(shapes, "stroke")).toBe(2 * N);
+    expect(total(shapes, "fill")).toBe(2 * onEngrave);
+    expect(lastStyle(shapes[0]).width * zoom).toBeCloseTo(1.5, 10);
+    expect(lastStyle(shapes[N - 1]).width * zoom).toBeCloseTo(1.5, 10);
+
+    // A job starting, running and stopping draws nothing and arms no timer.
+    await act(async () => {
+      const store = useStore.getState();
+      store.setJobRunning(true);
+      store.setMachineState("run");
+      for (let i = 1; i <= 10; i++) {
+        store.setJobProgress(i / 10);
+        store.setMachinePosition({ x: i, y: i, z: 0 });
+      }
+      store.setMachineState("idle");
+      store.setJobRunning(false);
+      await flush();
+    });
+    expect(vi.getTimerCount()).toBe(0);
+    await wait(1000);
+    expect(total(shapes, "clear")).toBe(N);
+    expect(total(shapes, "stroke")).toBe(2 * N);
+    // Nothing was rebuilt at any point: the same 2,000 display objects.
+    expect(sameNodes(shapesOf(live).children, shapes)).toBe(true);
+    expect(fake.nodes.length).toBe(made);
+  });
+
+  it("the selection outline is white on a dark halo, never the layer's colour", async () => {
+    useStore.getState().addObject({ ...makeRect("sel"), layerIndex: 2 });
+    useStore.getState().setSelectedIds(["sel"]);
+    const live = await mountLive();
+    const styles = strokeStyles(worldOf(live).children[4]);
+    expect(styles[0]).toEqual({ width: 3, color: 0x000000, alpha: 0.5 });
+    expect(styles[1]).toEqual({ width: 1, color: 0xffffff, alpha: 0.85 });
+    // Both are drawn round the shape itself.
+    const box = [10 * PX_PER_MM, 10 * PX_PER_MM, 20 * PX_PER_MM, 20 * PX_PER_MM];
+    expect(
+      rectCalls(worldOf(live).children[4]).filter((c) => c.join() === box.join())
+    ).toHaveLength(2);
+  });
+
+  it("the outline round several selected shapes is white on a halo too", async () => {
+    useStore.getState().addObject({ ...makeRect("s1"), layerIndex: 0 });
+    useStore.getState().addObject({
+      ...makeRect("s2"),
+      layerIndex: 1,
+      transform: { x: 60, y: 60, width: 20, height: 20, rotation: 0, scaleX: 1, scaleY: 1 },
+    });
+    useStore.getState().setSelectedIds(["s1", "s2"]);
+    const live = await mountLive();
+    const styles = strokeStyles(worldOf(live).children[4]);
+    const white = styles.filter((s) => s.color === 0xffffff && s.alpha === 0.85 && s.width === 1);
+    const halo = styles.filter((s) => s.color === 0x000000 && s.alpha === 0.5 && s.width === 3);
+    // One pair per shape and one for the box round them all.
+    expect(white).toHaveLength(3);
+    expect(halo).toHaveLength(3);
+    expect(styles.some((s) => s.color === ENGRAVE || s.color === SCORE)).toBe(false);
+  });
+
+  describe("a large selection draws one outer box and no box per shape", () => {
+    async function selectAll(n: number) {
+      const objects = Array.from({ length: n }, (_, i) => contour(`s${i}`, i));
+      setObjects(objects);
+      useStore.getState().setSelectedIds(objects.map((o) => o.id));
+      const live = await mountLive();
+      const overlay = worldOf(live).children[4];
+      const styles = strokeStyles(overlay);
+      return {
+        white: styles.filter((s) => s.color === 0xffffff && s.alpha === 0.85).length,
+        halo: styles.filter((s) => s.color === 0x000000 && s.alpha === 0.5).length,
+        styles: styles.length,
+        rects: rectCalls(overlay).length,
+        strokes: count(overlay, "stroke"),
+      };
+    }
+
+    it("20 shapes: a box each and the one round them all", async () => {
+      const drawn = await selectAll(20);
+      expect(drawn.white).toBe(21);
+      expect(drawn.halo).toBe(21);
+    });
+
+    it("21 shapes: only the one round them all", async () => {
+      const drawn = await selectAll(21);
+      expect(drawn.white).toBe(1);
+      expect(drawn.halo).toBe(1);
+    });
+
+    it("1,000 shapes: still one, and not one draw call more than for 21", async () => {
+      const few = await selectAll(21);
+      cleanup();
+      fake.nodes.length = 0;
+      fake.apps.length = 0;
+      const many = await selectAll(1000);
+      expect(many.white).toBe(1);
+      expect(many.halo).toBe(1);
+      expect(many.styles).toBe(few.styles);
+      expect(many.rects).toBe(few.rects);
+      expect(many.strokes).toBe(few.strokes);
+    });
+  });
+
+  it("the bed outline is drawn at 0.18 and the bed in its own colour", async () => {
+    const live = await mountLive();
+    const bed = worldOf(live).children[0];
+    expect(lastStyle(bed)).toEqual({ width: 1, color: 0xffffff, alpha: 0.18 });
+    expect(bed.calls.get("fill")?.mock.calls[0][0]).toEqual({ color: 0x222222, alpha: 1 });
+  });
+
+  it("an empty bed says what to do, takes no clicks, and goes when a shape arrives", async () => {
+    await mountLive();
+    const prompt = () => document.querySelector<HTMLElement>('[data-testid="empty-bed-prompt"]');
+    expect(prompt()).not.toBeNull();
+    expect(prompt()!.children[0].textContent).toBe("Drop an SVG, DXF, PDF or image here");
+    expect(prompt()!.children[1].textContent).toBe("or use File > Open");
+    expect(prompt()!.textContent).not.toContain("\u2014");
+    expect(prompt()!.style.pointerEvents).toBe("none");
+    await act(async () => {
+      useStore.getState().addObject(makeRect("first"));
+      await flush();
+    });
+    expect(prompt()).toBeNull();
+    await act(async () => {
+      useStore.getState().removeObjects(["first"]);
+      await flush();
+    });
+    expect(prompt()).not.toBeNull();
+  });
+
+  it("the prompt steps aside while the first shape is being drawn", async () => {
+    await mountLive();
+    await act(async () => {
+      useStore.setState({ drawingObject: makeRect("draw") });
+      await flush();
+    });
+    expect(document.querySelector('[data-testid="empty-bed-prompt"]')).toBeNull();
+  });
 });

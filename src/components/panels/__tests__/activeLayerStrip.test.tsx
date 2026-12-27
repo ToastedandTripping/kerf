@@ -85,6 +85,8 @@ describe("ActiveLayerStrip", () => {
     const speedNumberInput = spinbuttons[1]; // speed bare number field
 
     fireEvent.change(speedNumberInput, { target: { value: "1500" } });
+    expect(updateLayerSpy).not.toHaveBeenCalled();
+    fireEvent.keyDown(speedNumberInput, { key: "Enter" });
 
     // handleSpeedChange(v) calls updateLayer(active.index, { speed: v, activePreset: undefined })
     // clampSpeed(1500, effectiveMaxSpeed(0, 0)) = clampSpeed(1500, 30000) = 1500
@@ -101,16 +103,19 @@ describe("ActiveLayerStrip", () => {
         typeof useStore.setState
       >[0]);
       const { getAllByRole } = render(<ActiveLayerStrip />);
-      fireEvent.change(getAllByRole("spinbutton")[1], { target: { value } });
+      const speed = getAllByRole("spinbutton")[1];
+      fireEvent.change(speed, { target: { value } });
+      fireEvent.keyDown(speed, { key: "Enter" });
       return updateLayerSpy;
     }
 
-    it("an emptied field writes speed 1, not 0", () => {
-      expect(speedChange("")).toHaveBeenCalledWith(0, expect.objectContaining({ speed: 1 }));
+    it("an emptied field keeps the speed and writes nothing", () => {
+      expect(speedChange("")).not.toHaveBeenCalled();
     });
 
-    it('"0" writes speed 1', () => {
-      expect(speedChange("0")).toHaveBeenCalledWith(0, expect.objectContaining({ speed: 1 }));
+    it.each(["0", "-600"])('"%s" is refused in words and writes nothing', (typed) => {
+      expect(speedChange(typed)).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain(`${typed} is too small here, so Kerf kept 6000.`);
     });
 
     it("line layer (Score, index 1) caps at the slower axis", () => {
@@ -122,10 +127,10 @@ describe("ActiveLayerStrip", () => {
     });
 
     it("fill layer (Engrave, index 0) caps at the X axis (raster sweeps X)", () => {
-      useStore.setState({ activeLayerIndex: 0, grblMaxFeedRateX: 6000, grblMaxFeedRateY: 5000 });
+      useStore.setState({ activeLayerIndex: 0, grblMaxFeedRateX: 6500, grblMaxFeedRateY: 5000 });
       expect(speedChange("999999")).toHaveBeenCalledWith(
         0,
-        expect.objectContaining({ speed: 6000 })
+        expect.objectContaining({ speed: 6500 })
       );
     });
 
@@ -147,8 +152,8 @@ describe("ActiveLayerStrip", () => {
     it("the input carries max = the active layer's cap", () => {
       useStore.setState({ activeLayerIndex: 1, grblMaxFeedRateX: 6000, grblMaxFeedRateY: 5000 });
       const { getAllByRole } = render(<ActiveLayerStrip />);
-      expect(getAllByRole("spinbutton")[1].getAttribute("max")).toBe("5000");
-      expect(getAllByRole("spinbutton")[1].getAttribute("min")).toBe("1");
+      expect(getAllByRole("spinbutton")[1].getAttribute("aria-valuemax")).toBe("5000");
+      expect(getAllByRole("spinbutton")[1].getAttribute("aria-valuemin")).toBe("1");
     });
   });
 

@@ -94,7 +94,7 @@ function legacyProject(objects: DesignObject[]): KerfProject {
     version: "0.5.0",
     name: "Legacy",
     objects,
-    layers: DEFAULT_LAYERS,
+    layers: DEFAULT_LAYERS.map((l) => ({ ...l })),
     camera: { x: 0, y: 0, zoom: 1 },
     workspaceWidth: 500,
     workspaceHeight: 300,

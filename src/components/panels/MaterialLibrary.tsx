@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { useStore } from "../../app/store";
 import type { MaterialPreset } from "../../app/types";
+import { editLayer } from "../../app/store/layerEdits";
+import { presetPatch } from "../../lib/presets";
 
 // P3-B: Validate that an object has the minimum shape of a MaterialPreset.
 // Returns true only if all required fields are present and have correct types.
@@ -45,7 +47,6 @@ export function MaterialLibrary() {
   const materials = useStore((s) => s.materials);
   const layers = useStore((s) => s.layers);
   const activeLayerIndex = useStore((s) => s.activeLayerIndex);
-  const updateLayer = useStore((s) => s.updateLayer);
   const [filter, setFilter] = useState("");
   const [expanded, setExpanded] = useState(false);
 
@@ -67,15 +68,7 @@ export function MaterialLibrary() {
   );
 
   function applyPreset(preset: MaterialPreset) {
-    updateLayer(activeLayerIndex, {
-      mode: preset.mode,
-      power: preset.power,
-      powerMin: preset.powerMin,
-      speed: preset.speed,
-      passes: preset.passes,
-      airAssist: preset.airAssist,
-      interval: preset.interval,
-    });
+    editLayer(activeLayerIndex, presetPatch(preset));
   }
 
   // P3-B: Replaced window.prompt flow with inline form submission.

@@ -3,7 +3,7 @@ import { Application, Container, Graphics, Text, TextStyle } from "pixi.js";
 import { useShallow } from "zustand/shallow";
 import { useStore } from "../../app/store";
 import { getDirtyObjectIds, clearDirtyObjectIds, setCursorPosition } from "../../app/store";
-import type { DesignObject } from "../../app/types";
+import type { DesignObject, Layer } from "../../app/types";
 import { hasPlaceholders } from "../../lib/variableText";
 import { loadFont, BUNDLED_FONTS } from "../../app/store/geometryActions";
 
@@ -18,13 +18,19 @@ import {
   getMarqueeState,
   getSelectionBBox,
   handleViewportDoubleClick,
+  handleViewportClick,
+  disarmPositionLaser,
   hitTestHandle,
   isDraggingRotateHandle,
   getActiveDragHandle,
   isPointerDragging,
   getMeasureState,
+  isGestureLive,
+  onGestureCancel,
+  selectForContextMenu,
 } from "../../lib/tools/toolHandler";
 import { measureDistance, measureAngleDeg, formatMeasureLabel } from "../../lib/measure";
+import { isMac } from "../../lib/platform";
 
 import {
   PX_PER_MM,
@@ -36,9 +42,30 @@ import {
 import { drawnLeaves, orientedHandlePoints, pathPointsToWorld } from "../../lib/geometry";
 import { applyObjectRotation, applyTextImageTransform, renderImageObject } from "./renderHelpers";
 import { clearTextures, evictTextures, setTextureReadyListener } from "./textureCache";
+import {
+  CANVAS_COLOURS,
+  FILL_TINT_ALPHA,
+  LINE_SETTLE_MS,
+  MAX_SELECTION_BOXES,
+  canvasLineWidth,
+  colourNumber,
+  burnGrouping,
+  burnLayer,
+  layerDisplayColor,
+  layerDisplayTextColor,
+  layersByIndex,
+  sharedFillLeaves,
+  solidBurn,
+} from "./layerDisplayColor";
+import type { SolidBurn } from "./layerDisplayColor";
 
 // P8: Content hash cache keyed by display cache key (avoids rebuilding text/image when only transform changes)
 const contentHashCache = new Map<string, string>();
+
+/** Wheel events closer together than this belong to one swipe. */
+const SWIPE_QUIET_MS = 150;
+/** Wheel travel after which a swipe keeps the axis it has shown. */
+const SWIPE_LOCK_DELTA = 8;
 
 export function Viewport() {
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
@@ -55,6 +82,16 @@ export function Viewport() {
   // R2 F5: bumped when an image texture finishes decoding (or fails), so the
   // objects effect reruns and draws it. A scalar, safe from React Error 185.
   const [textureTick, setTextureTick] = useState(0);
+  // Bumped when what is drawn from marqueeRef changes, which alone renders
+  // nothing. A scalar, safe from React Error 185.
+  const [, setOverlayTick] = useState(0);
+  // The press in progress: whose it is, which button bit holds it, and whether
+  // the press itself reported that bit. Null when no button is being held.
+  const gestureRef = useRef<{
+    pointerId: number;
+    button: 1 | 4;
+    reportsButtons: boolean;
+  } | null>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
   const appRef = useRef<Application | null>(null);
   const worldRef = useRef<Container | null>(null);
@@ -106,6 +143,26 @@ export function Viewport() {
     })
   );
 
+  // The zoom the outlines are drawn for. It follows the camera only once the
+  // zoom has been still for LINE_SETTLE_MS, so a run of zoom steps costs one
+  // redraw of the shapes, not one per step. Until then the world's own scale
+  // carries the lines. A scalar, safe from React Error 185.
+  const [lineZoom, setLineZoom] = useState(() => useStore.getState().camera.zoom);
+  useEffect(() => {
+    if (camera.zoom === lineZoom) return;
+    const timer = setTimeout(() => setLineZoom(camera.zoom), LINE_SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, [camera.zoom, lineZoom]);
+  // What the last objects pass was drawn from, to tell a restyle from an edit.
+  const drawnFromRef = useRef<{
+    objects: DesignObject[];
+    layers: Layer[];
+    lineZoom: number;
+    textureTick: number;
+  } | null>(null);
+  // The grouped outlines that touched another of their group at the last objects pass.
+  const sharedFillRef = useRef<Set<string>>(new Set());
+
   // Initialize Pixi.js
   useEffect(() => {
     if (!canvasRef.current || appRef.current) return;
@@ -120,7 +177,7 @@ export function Viewport() {
       .init({
         preference: "webgl",
         resizeTo: canvasRef.current,
-        background: 0x1a1a1a,
+        background: CANVAS_COLOURS.offBed,
         antialias: true,
         resolution: window.devicePixelRatio || 1,
         autoDensity: true,
@@ -237,9 +294,13 @@ export function Viewport() {
     const h = workspaceHeight * PX_PER_MM;
 
     // Workspace background
-    g.rect(0, 0, w, h).fill({ color: 0x222222, alpha: 1 });
+    g.rect(0, 0, w, h).fill({ color: CANVAS_COLOURS.bed, alpha: 1 });
     // Workspace border
-    g.setStrokeStyle({ width: 1, color: 0xffffff, alpha: 0.15 });
+    g.setStrokeStyle({
+      width: 1,
+      color: CANVAS_COLOURS.bedOutline,
+      alpha: CANVAS_COLOURS.bedOutlineAlpha,
+    });
     g.rect(0, 0, w, h).stroke();
   }, [workspaceWidth, workspaceHeight, pixiReady]);
 
@@ -260,26 +321,62 @@ export function Viewport() {
     const dirty = getDirtyObjectIds();
     clearDirtyObjectIds();
 
+    // A change of layers or of the settled zoom restyles every outline, so the
+    // dirty set cannot narrow that pass. When the settled zoom is the only
+    // thing that changed, text and images have nothing to redo.
+    const last = drawnFromRef.current;
+    const restyle = !!last && (last.layers !== layers || last.lineZoom !== lineZoom);
+    const zoomOnly =
+      !!last &&
+      last.lineZoom !== lineZoom &&
+      last.objects === objects &&
+      last.layers === layers &&
+      last.textureTick === textureTick;
+    drawnFromRef.current = { objects, layers, lineZoom, textureTick };
+    const byIndex = layersByIndex(layers);
+    const lineWidth = canvasLineWidth(lineZoom);
+
+    // W1b: group composition (translation + rotation; path/line points are
+    // GROUP-LOCAL) lives in lib/geometry's composeGroupChild — the ONE
+    // function shared with gcodeGen's flatten, so screen and cut agree.
+    const leaves: Array<{ key: string; obj: DesignObject }> = [];
+    for (const obj of objects) {
+      for (const leaf of drawnLeaves(obj, layers)) leaves.push(leaf);
+    }
+    // A grouped outline's tint depends on whether it touches another outline
+    // of its group, so that is settled before anything is drawn. A leaf for
+    // which it changed is redrawn even when the dirty set does not name it.
+    const sharedFill = sharedFillLeaves(leaves, byIndex, layers);
+    const lastSharedFill = sharedFillRef.current;
+    sharedFillRef.current = sharedFill;
+
     // Build set of IDs that should be visible this frame
     // Group leaves are keyed by full id path: "outer/inner/leaf" (depth 1: "groupId/childId")
     const activeIds = new Set<string>();
+
+    // Worked out only for a shape that is about to be drawn.
+    function burnOf(key: string, obj: DesignObject) {
+      const layer = burnLayer(obj, byIndex, layers);
+      return solidBurn(obj, layer, burnGrouping(key, obj, layer, sharedFill));
+    }
 
     function ensureDisplayObject(key: string, obj: DesignObject) {
       activeIds.add(key);
       const existing = cache.get(key);
       if (existing) {
+        const groupMoved = sharedFill.has(key) !== lastSharedFill.has(key);
         // P3: If dirty set is non-empty and this object isn't dirty, skip re-render
-        if (dirty.size > 0 && !dirty.has(obj.id)) {
+        if (!restyle && !groupMoved && dirty.size > 0 && !dirty.has(obj.id)) {
           return;
         }
         // Update existing: clear and re-render (cheaper than full teardown/rebuild)
         if (existing instanceof Graphics) {
           (existing as Graphics).clear();
-          renderObject(existing as Graphics, obj);
+          renderObject(existing as Graphics, obj, byIndex, lineWidth, burnOf(key, obj));
           applyObjectRotation(existing, obj.transform);
-        } else {
+        } else if (!zoomOnly) {
           // P8: Content hash for text/image -- skip destroy+rebuild when only transform changed
-          const hash = contentHash(obj);
+          const hash = contentHash(obj, byIndex);
           // Content unchanged -- just update transform position. R2 F4: template
           // text (a plain Container) cannot be moved in place and falls through.
           if (contentHashCache.get(key) === hash && applyTextImageTransform(existing, obj)) {
@@ -291,7 +388,7 @@ export function Viewport() {
           existing.destroy({ children: true });
           const newEl =
             obj.type === "text"
-              ? renderTextObject(obj)
+              ? renderTextObject(obj, byIndex)
               : obj.type === "image"
                 ? renderImageObject(obj)
                 : null;
@@ -306,14 +403,14 @@ export function Viewport() {
         // Create new display object
         let el: Container | null;
         if (obj.type === "text") {
-          el = renderTextObject(obj);
-          if (el) contentHashCache.set(key, contentHash(obj));
+          el = renderTextObject(obj, byIndex);
+          if (el) contentHashCache.set(key, contentHash(obj, byIndex));
         } else if (obj.type === "image") {
           el = renderImageObject(obj);
-          if (el) contentHashCache.set(key, contentHash(obj));
+          if (el) contentHashCache.set(key, contentHash(obj, byIndex));
         } else {
           const g = new Graphics();
-          renderObject(g, obj);
+          renderObject(g, obj, byIndex, lineWidth, burnOf(key, obj));
           el = g;
         }
         if (el) {
@@ -324,12 +421,7 @@ export function Viewport() {
       }
     }
 
-    for (const obj of objects) {
-      // W1b: group composition (translation + rotation; path/line points are
-      // GROUP-LOCAL) lives in lib/geometry's composeGroupChild — the ONE
-      // function shared with gcodeGen's flatten, so screen and cut agree.
-      for (const leaf of drawnLeaves(obj, layers)) ensureDisplayObject(leaf.key, leaf.obj);
-    }
+    for (const leaf of leaves) ensureDisplayObject(leaf.key, leaf.obj);
 
     // Remove stale entries
     for (const [key, displayObj] of cache) {
@@ -352,7 +444,7 @@ export function Viewport() {
     evictTextures(activeImageIds);
     // textureTick is read only to rerun this effect when a decode settles.
     void textureTick;
-  }, [objects, layers, pixiReady, textureTick]);
+  }, [objects, layers, pixiReady, textureTick, lineZoom]);
 
   // Draw temporary drawing object
   useEffect(() => {
@@ -360,9 +452,11 @@ export function Viewport() {
     const g = drawingLayerRef.current;
     g.clear();
     if (drawingObject) {
-      renderObject(g, drawingObject);
+      const byIndex = layersByIndex(layers);
+      const burn = solidBurn(drawingObject, burnLayer(drawingObject, byIndex, layers), "alone");
+      renderObject(g, drawingObject, byIndex, canvasLineWidth(lineZoom), burn);
     }
-  }, [drawingObject, pixiReady]);
+  }, [drawingObject, layers, lineZoom, pixiReady]);
 
   // Draw selection indicators + handles + marquee (P7: uses derived slice)
   useEffect(() => {
@@ -371,9 +465,11 @@ export function Viewport() {
     g.clear();
     g.removeChildren();
 
-    // Per-object selection outlines (color-coded by layer)
-    const layers = useStore.getState().layers;
-    for (const sel of selectedTransforms) {
+    // Per-object selection outlines. White on a dark halo, never a layer's
+    // colour: a colour on the canvas means a layer and nothing else. A large
+    // selection draws none of them, only the one box round it all below.
+    const ownBoxes = selectedTransforms.length <= MAX_SELECTION_BOXES ? selectedTransforms : [];
+    for (const sel of ownBoxes) {
       if (!sel) continue;
       const t = sel.transform;
       const px = t.x * PX_PER_MM;
@@ -382,19 +478,31 @@ export function Viewport() {
       const ph = t.height * PX_PER_MM;
       const rot = ((t.rotation || 0) * Math.PI) / 180;
 
-      const layerColor = layers[sel.layerIndex]?.color || "#4a90e2";
-      const selColor = parseInt(layerColor.replace("#", ""), 16);
-      g.setStrokeStyle({ width: 1 / camera.zoom, color: selColor, alpha: 0.8 });
-      if (rot !== 0) {
-        // Draw rotated bounding box (R2 core-16: the same corners the handles use)
-        const o = orientedHandlePoints(t, 0);
-        const corners = [o.nw, o.ne, o.se, o.sw].map((c) => [c.x * PX_PER_MM, c.y * PX_PER_MM]);
-        g.moveTo(corners[0][0], corners[0][1]);
-        for (let i = 1; i < 4; i++) g.lineTo(corners[i][0], corners[i][1]);
-        g.closePath().stroke();
-      } else {
-        g.rect(px, py, pw, ph).stroke();
-      }
+      const outline = () => {
+        if (rot !== 0) {
+          // Draw rotated bounding box (R2 core-16: the same corners the handles use)
+          const o = orientedHandlePoints(t, 0);
+          const corners = [o.nw, o.ne, o.se, o.sw].map((c) => [c.x * PX_PER_MM, c.y * PX_PER_MM]);
+          g.moveTo(corners[0][0], corners[0][1]);
+          for (let i = 1; i < 4; i++) g.lineTo(corners[i][0], corners[i][1]);
+          g.closePath().stroke();
+        } else {
+          g.rect(px, py, pw, ph).stroke();
+        }
+      };
+      // The halo is the 1 px line widened by 1 px on each side, drawn first.
+      g.setStrokeStyle({
+        width: 3 / camera.zoom,
+        color: CANVAS_COLOURS.selectionHalo,
+        alpha: CANVAS_COLOURS.selectionHaloAlpha,
+      });
+      outline();
+      g.setStrokeStyle({
+        width: 1 / camera.zoom,
+        color: CANVAS_COLOURS.selection,
+        alpha: CANVAS_COLOURS.selectionAlpha,
+      });
+      outline();
 
       // Lock indicator
       if (sel.locked) {
@@ -415,7 +523,17 @@ export function Viewport() {
           const by = bbox.y * PX_PER_MM;
           const bw = bbox.w * PX_PER_MM;
           const bh = bbox.h * PX_PER_MM;
-          g.setStrokeStyle({ width: 1 / camera.zoom, color: 0x4a90e2, alpha: 0.4 });
+          g.setStrokeStyle({
+            width: 3 / camera.zoom,
+            color: CANVAS_COLOURS.selectionHalo,
+            alpha: CANVAS_COLOURS.selectionHaloAlpha,
+          });
+          g.rect(bx, by, bw, bh).stroke();
+          g.setStrokeStyle({
+            width: 1 / camera.zoom,
+            color: CANVAS_COLOURS.selection,
+            alpha: CANVAS_COLOURS.selectionAlpha,
+          });
           g.rect(bx, by, bw, bh).stroke();
         }
 
@@ -671,71 +789,169 @@ export function Viewport() {
     }
   }, [textEditingId]);
 
-  // Zoom with scroll wheel
-  const handleWheel = useCallback(
-    (e: React.WheelEvent) => {
+  // Zoom with scroll wheel. A native listener, because React's is passive and
+  // cannot prevent the default. The camera is read from the store each time, so
+  // no event in a quick run is lost between renders.
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    // The swipe in progress: how far it has gone each way, and its last event.
+    let across = 0;
+    let along = 0;
+    let lastAt = -Infinity;
+    const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
-      const rect = canvasRef.current?.getBoundingClientRect();
-      if (!rect) return;
+      // A pan in progress writes the camera when it ends, undoing any zoom.
+      if (isPanning.current) return;
+      if (e.timeStamp - lastAt > SWIPE_QUIET_MS) across = along = 0;
+      lastAt = e.timeStamp;
+      // A swipe's axis is the one it has travelled further along, fixed once it
+      // has gone a little way, so a stray event at either end cannot turn a
+      // sideways swipe into a zoom. A tie has not shown an axis yet.
+      if (Math.max(across, along) < SWIPE_LOCK_DELTA || across === along) {
+        across += Math.abs(e.deltaX);
+        along += Math.abs(e.deltaY);
+      }
+      // A tie is sideways, one unit of vertical travel is noise, and an event
+      // with no vertical part never zooms.
+      if (across >= along || along <= 1 || e.deltaY === 0) return;
+      const rect = el.getBoundingClientRect();
+      const { camera: cam, setCamera: moveCamera } = useStore.getState();
 
       const mouseX = e.clientX - rect.left;
       const mouseY = e.clientY - rect.top;
 
       const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
-      const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, camera.zoom * zoomFactor));
+      const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, cam.zoom * zoomFactor));
 
       // Zoom toward cursor
-      const worldX = (mouseX - camera.x) / camera.zoom;
-      const worldY = (mouseY - camera.y) / camera.zoom;
+      const worldX = (mouseX - cam.x) / cam.zoom;
+      const worldY = (mouseY - cam.y) / cam.zoom;
 
-      setCamera({
+      moveCamera({
         zoom: newZoom,
         x: mouseX - worldX * newZoom,
         y: mouseY - worldY * newZoom,
       });
+    };
+    el.addEventListener("wheel", handleWheel, { passive: false });
+    return () => el.removeEventListener("wheel", handleWheel);
+  }, []);
+
+  // Escape can end a drag from the keyboard: drop what was drawn for it now,
+  // not at the next pointer move.
+  useEffect(
+    () =>
+      onGestureCancel(() => {
+        marqueeRef.current = null;
+        setRotationReadout(null);
+        setOverlayTick((n) => n + 1);
+        if (canvasRef.current) {
+          canvasRef.current.style.cursor = getCursor(useStore.getState().activeTool);
+        }
+      }),
+    []
+  );
+
+  // The one way a press ends: a release, a cancel, or any sign the button is up.
+  // No position is read here, so the artwork stays where it was last drawn.
+  const endGesture = useCallback(
+    (e: React.PointerEvent) => {
+      gestureRef.current = null;
+      if (isPanning.current) {
+        // P5: Single sync to Zustand store when pan ends
+        setCamera(panCameraRef.current);
+        isPanning.current = false;
+        if (canvasRef.current) {
+          canvasRef.current.style.cursor = spaceHeld.current ? "grab" : getCursor(activeTool);
+        }
+        return;
+      }
+
+      const rect = canvasRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const worldX = (e.clientX - rect.left - camera.x) / camera.zoom / PX_PER_MM;
+      const worldY = (e.clientY - rect.top - camera.y) / camera.zoom / PX_PER_MM;
+      handleViewportPointerUp(worldX, worldY, e);
+      marqueeRef.current = null;
+      // R3: clear rotation readout on pointer-up
+      setRotationReadout(null);
+      // R2: reset cursor to tool default after drag ends
+      if (canvasRef.current) {
+        canvasRef.current.style.cursor = getCursor(activeTool);
+      }
     },
-    [camera, setCamera]
+    [camera, activeTool, setCamera]
   );
 
   // Mouse handlers for pan + tools
   const handlePointerDown = useCallback(
     (e: React.PointerEvent) => {
+      const held = gestureRef.current;
+      if (held) {
+        // A second pointer cannot take over a drag.
+        if (held.pointerId !== e.pointerId) return;
+        // The same pointer pressing again means its release never arrived.
+        endGesture(e);
+      }
+      // On macOS Ctrl+press is a right-click: it starts nothing.
+      if (e.button === 0 && e.ctrlKey && isMac()) return;
+
       // Middle-button pan, spacebar-held pan, OR pan-tool left-drag all enter the same
       // isPanning / panCameraRef deferred-write path (no new camera math).
-      const isPanTool = useStore.getState().activeTool === "pan";
-      if (
-        e.button === 1 ||
-        (e.button === 0 && spaceHeld.current) ||
-        (e.button === 0 && isPanTool)
-      ) {
+      const tool = useStore.getState().activeTool;
+      const pans = e.button === 1 || (e.button === 0 && (spaceHeld.current || tool === "pan"));
+      if (!pans) {
+        if (e.button !== 0) return;
+        // If text editing is active, let the input's blur handler commit the edit.
+        // Bail here to avoid processing a canvas action before blur fires.
+        if (useStore.getState().textEditingId !== null) return;
+      }
+
+      gestureRef.current = {
+        pointerId: e.pointerId,
+        button: e.button === 1 ? 4 : 1,
+        reportsButtons: !!e.buttons,
+      };
+      // Keep the moves and the release coming when the pointer leaves the canvas.
+      // Not for the text tool, whose press hands over to its text box.
+      if (pans || tool !== "text") canvasRef.current?.setPointerCapture?.(e.pointerId);
+
+      if (pans) {
         isPanning.current = true;
         lastPan.current = { x: e.clientX, y: e.clientY };
         // P5: Initialize pan camera ref from current camera state
-        panCameraRef.current = { x: camera.x, y: camera.y, zoom: camera.zoom };
+        panCameraRef.current = { ...useStore.getState().camera };
         if (canvasRef.current) canvasRef.current.style.cursor = "grabbing";
         return;
       }
 
-      if (e.button === 0) {
-        // If text editing is active, let the input's blur handler commit the edit.
-        // Bail here to avoid processing a canvas action before blur fires.
-        if (useStore.getState().textEditingId !== null) return;
-        const rect = canvasRef.current?.getBoundingClientRect();
-        if (!rect) return;
-        const worldX = (e.clientX - rect.left - camera.x) / camera.zoom / PX_PER_MM;
-        const worldY = (e.clientY - rect.top - camera.y) / camera.zoom / PX_PER_MM;
-        handleViewportPointerDown(worldX, worldY, e);
-        // Jen-2: show grabbing cursor immediately on rotate-handle drag start
-        if (canvasRef.current && getActiveDragHandle() === "rotate") {
-          canvasRef.current.style.cursor = "grabbing";
-        }
+      const rect = canvasRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const worldX = (e.clientX - rect.left - camera.x) / camera.zoom / PX_PER_MM;
+      const worldY = (e.clientY - rect.top - camera.y) / camera.zoom / PX_PER_MM;
+      handleViewportPointerDown(worldX, worldY, e);
+      // Jen-2: show grabbing cursor immediately on rotate-handle drag start
+      if (canvasRef.current && getActiveDragHandle() === "rotate") {
+        canvasRef.current.style.cursor = "grabbing";
       }
     },
-    [camera]
+    [camera, endGesture]
   );
 
   const handlePointerMove = useCallback(
     (e: React.PointerEvent) => {
+      const held = gestureRef.current;
+      if (held) {
+        if (e.pointerId !== held.pointerId) return;
+        // The button is up and no release came: end here, without this position.
+        // Only trusted from an engine that reported the button on the press.
+        if (held.reportsButtons && (e.buttons & held.button) === 0) {
+          endGesture(e);
+          return;
+        }
+      }
+
       const rect = canvasRef.current?.getBoundingClientRect();
       if (!rect) return;
 
@@ -796,6 +1012,7 @@ export function Viewport() {
         const sw = Math.abs(worldX - marquee.startX);
         const sh = Math.abs(worldY - marquee.startY);
         marqueeRef.current = { x: sx, y: sy, w: sw, h: sh, dir: marquee.direction };
+        setOverlayTick((n) => n + 1);
       } else {
         marqueeRef.current = null;
       }
@@ -817,35 +1034,15 @@ export function Viewport() {
         setRotationReadout(null);
       }
     },
-    [camera, setCamera, setMeasureTick]
+    [camera, setCamera, setMeasureTick, endGesture]
   );
 
+  // Release and pointercancel. Another pointer's is not ours to end.
   const handlePointerUp = useCallback(
     (e: React.PointerEvent) => {
-      if (isPanning.current) {
-        // P5: Single sync to Zustand store when pan ends
-        setCamera(panCameraRef.current);
-        isPanning.current = false;
-        if (canvasRef.current) {
-          canvasRef.current.style.cursor = spaceHeld.current ? "grab" : getCursor(activeTool);
-        }
-        return;
-      }
-
-      const rect = canvasRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      const worldX = (e.clientX - rect.left - camera.x) / camera.zoom / PX_PER_MM;
-      const worldY = (e.clientY - rect.top - camera.y) / camera.zoom / PX_PER_MM;
-      handleViewportPointerUp(worldX, worldY, e);
-      marqueeRef.current = null;
-      // R3: clear rotation readout on pointer-up
-      setRotationReadout(null);
-      // R2: reset cursor to tool default after drag ends
-      if (canvasRef.current) {
-        canvasRef.current.style.cursor = getCursor(activeTool);
-      }
+      if (gestureRef.current?.pointerId === e.pointerId) endGesture(e);
     },
-    [camera, activeTool]
+    [endGesture]
   );
 
   // Derive the object currently being text-edited (stable: objects array is already selected above)
@@ -877,10 +1074,14 @@ export function Viewport() {
           height: "100%",
           cursor: getCursor(activeTool),
         }}
-        onWheel={handleWheel}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onLostPointerCapture={(e) => {
+          // Only the canvas's own capture: a child losing one bubbles here too.
+          if (e.target === e.currentTarget) handlePointerUp(e);
+        }}
         onDoubleClick={(e) => {
           const rect = canvasRef.current?.getBoundingClientRect();
           if (!rect) return;
@@ -888,15 +1089,56 @@ export function Viewport() {
           const worldY = (e.clientY - rect.top - camera.y) / camera.zoom / PX_PER_MM;
           handleViewportDoubleClick(worldX, worldY);
         }}
+        onPointerDownCapture={disarmPositionLaser}
+        onClick={(e) => {
+          const rect = canvasRef.current?.getBoundingClientRect();
+          if (!rect) return;
+          handleViewportClick(
+            (e.clientX - rect.left - camera.x) / camera.zoom / PX_PER_MM,
+            (e.clientY - rect.top - camera.y) / camera.zoom / PX_PER_MM
+          );
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
-          const store = useStore.getState();
-          if (store.selectedIds.length > 0) {
+          // A menu opening over a live left-button drag would take its release.
+          if (gestureRef.current?.button === 1 && isGestureLive()) return;
+          const rect = canvasRef.current?.getBoundingClientRect();
+          if (!rect) return;
+          selectForContextMenu(
+            (e.clientX - rect.left - camera.x) / camera.zoom / PX_PER_MM,
+            (e.clientY - rect.top - camera.y) / camera.zoom / PX_PER_MM
+          );
+          if (useStore.getState().selectedIds.length > 0) {
             setContextMenu({ x: e.clientX, y: e.clientY });
           }
         }}
       />
       {marqueeStyle && <div style={marqueeStyle} />}
+      {/* An empty bed says what to do. It takes no clicks and no drops. */}
+      {objects.length === 0 && !drawingObject && (
+        <div
+          data-testid="empty-bed-prompt"
+          style={{
+            position: "absolute",
+            inset: 0,
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: "6px",
+            textAlign: "center",
+            pointerEvents: "none",
+            zIndex: 4,
+          }}
+        >
+          <div style={{ fontSize: "var(--text-md)", color: "var(--text-secondary)" }}>
+            Drop an SVG, DXF, PDF or image here
+          </div>
+          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+            or use File &gt; Open
+          </div>
+        </div>
+      )}
       {/* Right-click context menu */}
       {contextMenu && (
         <>
@@ -1018,7 +1260,7 @@ export function Viewport() {
                 fontSize: `${fontSize * camera.zoom}px`,
                 fontFamily:
                   CSS_FONT_FAMILY[textEditingObj.fontFamily ?? "sans-serif"] ?? "sans-serif",
-                color: textEditingObj.fill || "#e8e8e8",
+                color: layerDisplayTextColor(textEditingObj, layersByIndex(layers)),
                 background: "rgba(255, 255, 255, 0.04)",
                 border: "1px solid rgba(74, 144, 226, 0.4)",
                 borderRadius: "2px",
@@ -1104,9 +1346,9 @@ export function Viewport() {
 }
 
 /** P8: Content hash for text/image objects -- skip GPU texture rebuild when only transform changed */
-function contentHash(obj: DesignObject): string {
+function contentHash(obj: DesignObject, byIndex: ReadonlyMap<number, Layer>): string {
   if (obj.type === "text")
-    return `${obj.text}|${obj.fontSize}|${obj.fontFamily}|${obj.textAlign}|${obj.fill}|${obj.stroke}|${obj.opacity}|${obj.transform.width}`;
+    return `${obj.text}|${obj.fontSize}|${obj.fontFamily}|${obj.textAlign}|${layerDisplayTextColor(obj, byIndex)}|${obj.opacity}|${obj.transform.width}`;
   if (obj.type === "image")
     return `${obj.imageData?.slice(0, 50)}|${obj.opacity}|${JSON.stringify(obj.imageAdjustments)}`;
   return "";
@@ -1177,20 +1419,41 @@ function getHandleCursor(
   }
 }
 
-function renderObject(g: Graphics, obj: DesignObject) {
+/**
+ * Draws one vector shape. The colour is its layer's and the outline is
+ * `lineWidth` world units, which the caller sizes to 1.5 px on screen. The
+ * tint is what the generator will burn solid (`solidBurn`), never the file's
+ * fill. The shape's own stroke, stroke width and fill are not read here and
+ * are kept for SVG export.
+ */
+function renderObject(
+  g: Graphics,
+  obj: DesignObject,
+  byIndex: ReadonlyMap<number, Layer>,
+  lineWidth: number,
+  burn: SolidBurn
+) {
   const t = obj.transform;
   const px = t.x * PX_PER_MM;
   const py = t.y * PX_PER_MM;
   const pw = t.width * PX_PER_MM;
   const ph = t.height * PX_PER_MM;
 
-  const strokeColor = parseInt(obj.stroke.replace("#", ""), 16);
-  const strokeWidth = obj.strokeWidth;
+  const strokeColor = colourNumber(layerDisplayColor(obj, byIndex));
+  const tint = { color: strokeColor, alpha: obj.opacity * FILL_TINT_ALPHA };
+  // Tints the outline itself: the path is filled, then stroked.
+  const fillStyle = burn.kind === "shape" ? tint : null;
 
-  g.setStrokeStyle({ width: strokeWidth, color: strokeColor, alpha: obj.opacity });
+  g.setStrokeStyle({ width: lineWidth, color: strokeColor, alpha: obj.opacity });
 
-  if (obj.fill) {
-    // Pre-set fill for shapes that use it below
+  // The burn is a box that is not the outline: it is drawn first, on its own.
+  if (burn.kind === "box") {
+    g.rect(
+      burn.x * PX_PER_MM,
+      burn.y * PX_PER_MM,
+      burn.width * PX_PER_MM,
+      burn.height * PX_PER_MM
+    ).fill(tint);
   }
 
   switch (obj.type) {
@@ -1201,17 +1464,13 @@ function renderObject(g: Graphics, obj: DesignObject) {
       } else {
         g.rect(px, py, pw, ph);
       }
-      if (obj.fill) {
-        g.fill({ color: parseInt(obj.fill.replace("#", ""), 16), alpha: obj.opacity * 0.3 });
-      }
+      if (fillStyle) g.fill(fillStyle);
       g.stroke();
       break;
     }
     case "ellipse": {
       g.ellipse(px + pw / 2, py + ph / 2, pw / 2, ph / 2);
-      if (obj.fill) {
-        g.fill({ color: parseInt(obj.fill.replace("#", ""), 16), alpha: obj.opacity * 0.3 });
-      }
+      if (fillStyle) g.fill(fillStyle);
       g.stroke();
       break;
     }
@@ -1261,9 +1520,7 @@ function renderObject(g: Graphics, obj: DesignObject) {
           }
           g.closePath();
         }
-        if (obj.fill) {
-          g.fill({ color: parseInt(obj.fill.replace("#", ""), 16), alpha: obj.opacity * 0.3 });
-        }
+        if (fillStyle) g.fill(fillStyle);
         g.stroke();
       }
       break;
@@ -1271,7 +1528,10 @@ function renderObject(g: Graphics, obj: DesignObject) {
   }
 }
 
-function renderTextObject(obj: DesignObject): Container | null {
+function renderTextObject(
+  obj: DesignObject,
+  byIndex: ReadonlyMap<number, Layer>
+): Container | null {
   if (!obj.text) return null;
   const t = obj.transform;
   const px = t.x * PX_PER_MM;
@@ -1282,7 +1542,7 @@ function renderTextObject(obj: DesignObject): Container | null {
       CSS_FONT_FAMILY[obj.fontFamily ?? "sans-serif"] ??
       "-apple-system, BlinkMacSystemFont, sans-serif",
     fontSize: (obj.fontSize || 16) * PX_PER_MM,
-    fill: obj.fill || obj.stroke || "#e8e8e8",
+    fill: colourNumber(layerDisplayTextColor(obj, byIndex)),
     align: obj.textAlign ?? "left",
     wordWrap: t.width > 0,
     wordWrapWidth: t.width > 0 ? t.width * PX_PER_MM : undefined,

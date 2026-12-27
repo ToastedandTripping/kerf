@@ -1,5 +1,6 @@
 import type { StoreApi } from "zustand";
 import type { GenerationTicket, PublishOutcome } from "./generationInputs";
+import type { StopOutcomeView } from "../../lib/machine/stopOutcome";
 import type {
   ToolType,
   DesignObject,
@@ -56,6 +57,9 @@ export interface AppState {
    *  Does NOT delete lineOverlay when mode changes away from fillLine — a
    *  fill→fillLine→fill→fillLine round-trip preserves the user's settings. */
   updateLineOverlay: (layerIndex: number, changes: Partial<LineOverlay>) => void;
+  /** For undo and redo of a layer edit: sets `values` and removes the `absent`
+   *  keys in one write. */
+  restoreLayer: (index: number, values: Partial<Layer>, absent: Array<keyof Layer>) => void;
 
   // Camera
   camera: CameraState;
@@ -164,6 +168,11 @@ export interface AppState {
   setAccessoryFlags: (v: string | null) => void;
   statusStale: boolean; // B2b: true when last valid status is older than 3s
   setStatusStale: (v: boolean) => void;
+
+  // The last STOP's outcome, for the job bar. Runtime only, never saved;
+  // written only by `lib/machine/stopOutcome.ts`.
+  stopOutcome: StopOutcomeView | null;
+  setStopOutcome: (view: StopOutcomeView | null) => void;
 
   // Workspace verification — true only when $130/$131 were both > 0
   workspaceVerified: boolean;
@@ -286,6 +295,9 @@ export interface AppState {
   // UI
   showConsole: boolean;
   setShowConsole: (v: boolean) => void;
+  /** Bumped by revealConsole so an open, scrolled-up log moves to the newest line. */
+  consoleReveal: number;
+  revealConsole: () => void;
   statusMessage: string | null;
   setStatusMessage: (msg: string | null) => void;
   // Node editing

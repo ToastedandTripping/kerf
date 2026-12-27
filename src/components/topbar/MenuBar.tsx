@@ -1,4 +1,5 @@
-import { useState, useRef, useCallback } from "react";
+import { useState, useRef, useCallback, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { useStore } from "../../app/store";
 import { fileOperations } from "../../lib/fileOps";
 import { getRecentFiles, clearRecentFiles } from "../../lib/recentFiles";
@@ -11,7 +12,7 @@ import {
   duplicateSelection,
   flipSelection,
 } from "../../lib/editCommands";
-import { resetOnboarding } from "../panels/OnboardingOverlay";
+import { OnboardingOverlay } from "../panels/OnboardingOverlay";
 import {
   openMaterialTest,
   openImageTrace,
@@ -39,10 +40,14 @@ function buildRecentFilesItems(): MenuItem[] {
 }
 
 const MENU_COUNT = 6; // File, Edit, View, Arrange, Tools, Help
+const HELP_MENU = MENU_COUNT - 1;
+const GUIDE_REFUSAL = "Disconnect the laser first, then open the Welcome Guide.";
 
 export function MenuBar() {
   const projectName = useStore((s) => s.projectName);
   const isDirty = useStore((s) => s.isDirty);
+  const machineConnected = useStore((s) => s.machineConnected);
+  const [guideOpen, setGuideOpen] = useState(false);
 
   // Refs for each top-level menu trigger so Arrow keys can move focus between them
   const triggerRefs = useRef<Array<HTMLButtonElement | null>>(
@@ -54,6 +59,20 @@ export function MenuBar() {
     const el = triggerRefs.current[index];
     if (el) el.focus();
   }, []);
+
+  const closeGuide = useCallback(() => {
+    setGuideOpen(false);
+    focusTrigger(HELP_MENU);
+  }, [focusTrigger]);
+
+  // The guide covers STOP, and Kerf can connect by itself behind it. Close it for
+  // good then, so it does not come back at the next disconnect.
+  useEffect(() => {
+    if (!guideOpen) return;
+    return useStore.subscribe((s) => {
+      if (s.machineConnected) closeGuide();
+    });
+  }, [guideOpen, closeGuide]);
 
   const handleMenubarKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -431,13 +450,12 @@ export function MenuBar() {
             label: "Welcome Guide",
             action: () => {
               const store = useStore.getState();
-              if (
-                store.isDirty &&
-                !confirm("You have unsaved changes. Reload to show the welcome guide?")
-              )
+              if (store.machineConnected) {
+                store.setStatusMessage(GUIDE_REFUSAL);
+                store.addConsoleLine(GUIDE_REFUSAL, "warning");
                 return;
-              resetOnboarding();
-              window.location.reload();
+              }
+              setGuideOpen(true);
             },
           },
         ]}
@@ -448,6 +466,9 @@ export function MenuBar() {
         {projectName}
         {isDirty ? " *" : ""}
       </span>
+      {guideOpen &&
+        !machineConnected &&
+        createPortal(<OnboardingOverlay onClose={closeGuide} />, document.body)}
     </div>
   );
 }

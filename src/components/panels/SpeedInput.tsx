@@ -3,12 +3,12 @@
  *
  * Reads grblMaxFeedRateX and grblMaxFeedRateY as TWO SEPARATE scalar selectors
  * (never a single object selector — React Error 185 guard) and computes the
- * effective cap internally. Parents pass only value+onChange; no cap threading.
+ * effective cap internally. Parents pass no cap: only a label, value and onChange.
  *
- * NumberField from PropertiesPanel.tsx was not reused: it is an unexported
- * local function with a mandatory label prop and its own flex wrapper, which
- * conflicts with the inline slider+number row layout already used by LayerPanel.
- * A standalone <input type="number"> matches the existing pattern exactly.
+ * The box is the shared ui/NumberField, which stores a typed speed once. A
+ * speed under 1 is refused there rather than raised to 1, where the head all
+ * but stands still with the beam on. The slider writes as it moves, and hands a
+ * token with each write so that one drag is one undo step.
  */
 
 import { useStore } from "../../app/store";
@@ -19,41 +19,28 @@ import {
   effectiveMaxSpeed,
   rasterMaxSpeed,
 } from "../../lib/speedScale";
-
-// Matches the existing inputStyle in LayerPanel.tsx for visual parity.
-const numInputStyle: React.CSSProperties = {
-  background: "var(--bg-input)",
-  border: "1px solid var(--border)",
-  borderRadius: "var(--radius-sm)",
-  color: "var(--text-primary)",
-  padding: "3px 6px",
-  fontSize: "11px",
-  width: "50px",
-  textAlign: "right",
-};
+import { NumberField } from "../ui/NumberField";
+import { useSliderToken } from "../../app/store/layerEdits";
 
 interface SpeedInputProps {
+  label: string;
   value: number;
-  onChange: (v: number) => void;
+  onChange: (v: number, token?: object) => void;
   raster?: boolean;
 }
 
-export function SpeedInput({ value, onChange, raster = false }: SpeedInputProps) {
+export function SpeedInput({ label, value, onChange, raster = false }: SpeedInputProps) {
   // TWO SEPARATE scalar selectors — never a single object selector (Error 185).
   const mx = useStore((s) => s.grblMaxFeedRateX);
   const my = useStore((s) => s.grblMaxFeedRateY);
   const effectiveMax = raster ? rasterMaxSpeed(mx, my) : effectiveMaxSpeed(mx, my);
 
   const sliderPos = speedToSliderPos(value, effectiveMax);
+  const slide = useSliderToken();
 
   function handleSlider(e: React.ChangeEvent<HTMLInputElement>) {
     const pos = Number(e.target.value);
-    onChange(sliderPosToSpeed(pos, effectiveMax));
-  }
-
-  function handleNumber(e: React.ChangeEvent<HTMLInputElement>) {
-    const raw = Number(e.target.value);
-    onChange(clampSpeed(raw, effectiveMax));
+    onChange(sliderPosToSpeed(pos, effectiveMax), slide.token());
   }
 
   return (
@@ -64,16 +51,21 @@ export function SpeedInput({ value, onChange, raster = false }: SpeedInputProps)
         max="1000"
         step="1"
         value={sliderPos}
+        {...slide.ends}
         onChange={handleSlider}
         style={{ flex: 1, accentColor: "var(--accent)" }}
       />
-      <input
-        type="number"
-        min="1"
+      <NumberField
+        label={label}
+        min={1}
         max={effectiveMax}
         value={value}
-        onChange={handleNumber}
-        style={numInputStyle}
+        whole="Speed"
+        refuse={(n) => n < 1}
+        limit={(n) => clampSpeed(n, effectiveMax)}
+        onCommit={onChange}
+        width={50}
+        side="left"
       />
       <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>mm/min</span>
     </div>

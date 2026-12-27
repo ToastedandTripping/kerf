@@ -1,0 +1,71 @@
+{
+  "current": {
+    "version": "0.6.0",
+    "formatVersion": 4,
+    "name": "layers lane fixture",
+    "objects": [
+      {"id":"cuta","type":"path","name":"cut outer cw","transform":{"x":10,"y":10,"width":30,"height":30,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":2,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1,"points":[{"x":10,"y":10},{"x":40,"y":10},{"x":40,"y":40},{"x":10,"y":40}],"closed":true},
+      {"id":"cutb","type":"path","name":"cut inner ccw","transform":{"x":20,"y":20,"width":10,"height":10,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":2,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1,"points":[{"x":20,"y":30},{"x":30,"y":30},{"x":30,"y":20},{"x":20,"y":20}],"closed":true},
+      {"id":"cutc","type":"path","name":"cut outer ccw","transform":{"x":50,"y":10,"width":30,"height":30,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":2,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1,"points":[{"x":50,"y":40},{"x":80,"y":40},{"x":80,"y":10},{"x":50,"y":10}],"closed":true},
+      {"id":"cutd","type":"path","name":"cut inner cw","transform":{"x":60,"y":20,"width":10,"height":10,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":2,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1,"points":[{"x":60,"y":20},{"x":70,"y":20},{"x":70,"y":30},{"x":60,"y":30}],"closed":true},
+      {"id":"scorea","type":"path","name":"score outer cw","transform":{"x":10,"y":50,"width":30,"height":30,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":1,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1,"points":[{"x":10,"y":50},{"x":40,"y":50},{"x":40,"y":80},{"x":10,"y":80}],"closed":true},
+      {"id":"scoreb","type":"path","name":"score inner ccw","transform":{"x":20,"y":60,"width":10,"height":10,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":1,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1,"points":[{"x":20,"y":70},{"x":30,"y":70},{"x":30,"y":60},{"x":20,"y":60}],"closed":true},
+      {"id":"scorec","type":"path","name":"score outer ccw","transform":{"x":50,"y":50,"width":30,"height":30,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":1,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1,"points":[{"x":50,"y":80},{"x":80,"y":80},{"x":80,"y":50},{"x":50,"y":50}],"closed":true},
+      {"id":"scored","type":"path","name":"score inner cw","transform":{"x":60,"y":60,"width":10,"height":10,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":1,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1,"points":[{"x":60,"y":60},{"x":70,"y":60},{"x":70,"y":70},{"x":60,"y":70}],"closed":true},
+      {"id":"fx1","type":"ellipse","name":"cut ellipse","transform":{"x":90,"y":10,"width":24,"height":18,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":2,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1},
+      {"id":"fx2","type":"rectangle","name":"engrave rectangle","transform":{"x":120,"y":10,"width":20,"height":14,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":0,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1},
+      {"id":"fx3","type":"ellipse","name":"engrave ellipse","transform":{"x":150,"y":10,"width":20,"height":14,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":0,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1},
+      {"id":"fx4","type":"image","name":"engrave image","transform":{"x":180,"y":10,"width":30,"height":20,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":0,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1,"imageData":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNoAAAAggCBd81ytgAAAABJRU5ErkJggg=="},
+      {"id":"fx5","type":"rectangle","name":"fill and line rounded","transform":{"x":120,"y":40,"width":30,"height":20,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":3,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1,"cornerRadius":4},
+      {"id":"fx6","type":"path","name":"fill and line path","transform":{"x":160,"y":40,"width":20,"height":20,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":3,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1,"points":[{"x":160,"y":40},{"x":180,"y":40},{"x":180,"y":60},{"x":160,"y":60}],"closed":true},
+      {"id":"fx7","type":"path","name":"offset path","transform":{"x":190,"y":40,"width":20,"height":20,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":4,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1,"points":[{"x":190,"y":40},{"x":210,"y":40},{"x":210,"y":60},{"x":190,"y":60}],"closed":true},
+      {"id":"fx8","type":"group","name":"group across two layers","transform":{"x":220,"y":10,"width":40,"height":20,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":2,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1,"children":[{"id":"fx9","type":"rectangle","name":"group child on cut","transform":{"x":0,"y":0,"width":18,"height":18,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":2,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1},{"id":"fx10","type":"rectangle","name":"group child on score","transform":{"x":22,"y":0,"width":18,"height":18,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":1,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1}]},
+      {"id":"fx11","type":"rectangle","name":"part on the unused layer","transform":{"x":90,"y":50,"width":10,"height":10,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":5,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1}
+    ],
+    "layers": [
+      {"visible":true,"locked":false,"output":true,"powerMin":0,"powerMode":"variable","interval":0.127,"airAssist":false,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":15,"angleIncrement":0,"overcut":0,"leadIn":0,"leadOut":0,"overscan":2.5,"bidirectional":true,"crossHatch":false,"scanningOffset":0.05,"tabSpacing":0,"tabWidth":2,"kerfOffset":0,"perforationCut":0,"perforationSkip":0,"index":0,"name":"Engrave","color":"#e24a4a","mode":"fill","power":47.5,"speed":8000,"passes":1,"activePreset":"Old Birch Engrave"},
+      {"visible":true,"locked":false,"output":true,"powerMin":0,"powerMode":"variable","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overcut":0.3,"leadIn":0.5,"leadOut":0.5,"overscan":0.5,"bidirectional":true,"crossHatch":false,"scanningOffset":0,"tabSpacing":0,"tabWidth":0.2,"kerfOffset":-0.075,"perforationCut":1.5,"perforationSkip":0.75,"index":1,"name":"Score","color":"#4ae28a","mode":"line","power":30,"speed":3000,"passes":2},
+      {"visible":true,"locked":false,"output":true,"powerMin":0,"powerMode":"variable","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overcut":0,"leadIn":1,"leadOut":0,"overscan":0.5,"bidirectional":true,"crossHatch":false,"scanningOffset":0,"tabSpacing":40,"tabWidth":2.5,"kerfOffset":0.075,"perforationCut":0,"perforationSkip":0,"index":2,"name":"Cut","color":"#4a90e2","mode":"line","power":100,"speed":1200,"passes":1,"activePreset":"Cut"},
+      {"visible":true,"locked":false,"output":true,"powerMin":12.5,"powerMode":"variable","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"newsprint","scanAngle":375,"angleIncrement":0,"overcut":0,"leadIn":0,"leadOut":0,"overscan":45,"bidirectional":true,"crossHatch":true,"scanningOffset":0,"tabSpacing":0,"tabWidth":2,"kerfOffset":0,"perforationCut":0,"perforationSkip":0,"index":3,"name":"Fill and line","color":"#ff8000","mode":"fillLine","power":60,"speed":4000,"passes":2,"newsprintCellSize":8,"newsprintAngle":30,"fillOrder":"flood","powerCurve":[{"x":0,"y":90},{"x":128,"y":40},{"x":255,"y":0}],"lineOverlay":{"power":40,"powerMin":60,"speed":9000,"passes":2,"powerMode":"constant"}},
+      {"visible":true,"locked":false,"output":true,"powerMin":40,"powerMode":"constant","interval":0.2,"airAssist":true,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":10,"overcut":0,"leadIn":0,"leadOut":0,"overscan":0.5,"bidirectional":true,"crossHatch":false,"scanningOffset":0,"tabSpacing":0,"tabWidth":2,"kerfOffset":0,"perforationCut":0,"perforationSkip":0,"index":4,"name":"Offset","color":"#e2e24a","mode":"offsetFill","power":35,"speed":1234.5,"passes":3},
+      {"visible":true,"locked":false,"output":false,"powerMin":0,"powerMode":"variable","interval":0.1,"airAssist":true,"cutInnerFirst":true,"dither":"floydSteinberg","scanAngle":0,"angleIncrement":0,"overcut":0,"leadIn":0,"leadOut":0,"overscan":0.5,"bidirectional":true,"crossHatch":false,"scanningOffset":0,"tabSpacing":0,"tabWidth":2,"kerfOffset":0,"perforationCut":0,"perforationSkip":0,"index":5,"name":"Unused","color":"#e24ae2","mode":"line","power":100,"speed":1200,"passes":1}
+    ],
+    "camera": {
+      "x": 0,
+      "y": 0,
+      "zoom": 1
+    },
+    "workspaceWidth": 400,
+    "workspaceHeight": 300,
+    "notes": "",
+    "materials": [
+      {"id":"invented_1","name":"Cut","material":"Invented ply","thickness":"3mm","mode":"line","power":90,"powerMin":0,"speed":600,"passes":1,"airAssist":true,"interval":0.1}
+    ],
+    "startCorner": "bottomLeft",
+    "originTop": false
+  },
+  "legacy": {
+    "version": "0.1.0",
+    "name": "layers lane old fixture",
+    "objects": [
+      {"id":"ol1","type":"rectangle","name":"old engrave","transform":{"x":10,"y":10,"width":20,"height":14,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":0,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1},
+      {"id":"ol2","type":"path","name":"old sub-layer part","transform":{"x":40,"y":10,"width":20,"height":20,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":1,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1,"points":[{"x":40,"y":10},{"x":60,"y":10},{"x":60,"y":30},{"x":40,"y":30}],"closed":true},
+      {"id":"ol3","type":"path","name":"old flipped path","transform":{"x":70,"y":10,"width":20,"height":20,"rotation":0,"scaleX":-1,"scaleY":1},"layerIndex":2,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1,"points":[{"x":70,"y":10},{"x":90,"y":10},{"x":70,"y":30}],"closed":true},
+      {"id":"ol4","type":"path","name":"old fill and line part","transform":{"x":100,"y":10,"width":20,"height":20,"rotation":0,"scaleX":1,"scaleY":1},"layerIndex":3,"visible":true,"locked":false,"fill":null,"stroke":"#4a90e2","strokeWidth":1,"opacity":1,"points":[{"x":100,"y":10},{"x":120,"y":10},{"x":120,"y":30},{"x":100,"y":30}],"closed":true}
+    ],
+    "layers": [
+      {"index":0,"name":"Engrave","color":"#e24a4a","mode":"fill","power":50,"speed":100,"passes":1,"visible":true,"locked":false,"powerMin":0,"powerMode":"constant","interval":0.1,"airAssist":false,"cutInnerFirst":true,"dither":"floydSteinberg","overscan":2.5,"bidirectional":true,"kerfOffset":0},
+      {"index":1,"name":"Score","color":"#4ae28a","mode":"line","power":30,"speed":50,"passes":1,"visible":true,"locked":false,"powerMin":0,"powerMode":"constant","interval":0.1,"airAssist":false,"cutInnerFirst":true,"dither":"floydSteinberg","overscan":2.5,"bidirectional":true,"kerfOffset":0,"subLayers":[{"id":"s1","mode":"fill","power":25,"speed":80,"passes":1,"interval":0.15},{"id":"s2","mode":"line","power":70,"speed":15,"passes":2}]},
+      {"index":2,"name":"Cut","color":"#4a90e2","mode":"line","power":100,"speed":20.575,"passes":1,"visible":true,"locked":false,"powerMin":0,"powerMode":"constant","interval":0.1,"airAssist":false,"cutInnerFirst":true,"dither":"floydSteinberg","overscan":2.5,"bidirectional":true,"kerfOffset":0},
+      {"index":3,"name":"Outline","color":"#ff8000","mode":"fillLine","power":40,"speed":60,"passes":1,"visible":true,"locked":false,"powerMin":0,"powerMode":"constant","interval":0.1,"airAssist":false,"cutInnerFirst":true,"dither":"floydSteinberg","overscan":2.5,"bidirectional":true,"kerfOffset":0}
+    ],
+    "camera": {
+      "x": 0,
+      "y": 0,
+      "zoom": 1
+    },
+    "workspaceWidth": 400,
+    "workspaceHeight": 300,
+    "notes": ""
+  }
+}

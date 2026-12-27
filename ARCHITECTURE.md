@@ -18,8 +18,11 @@ Line counts are `wc -l` at the time of writing and include inline test modules.
 
 ```
 src/
-  main.tsx                   — React root + error boundary; calls installKeepAwake() once
+  main.tsx                   — React root inside AppErrorBoundary; calls installKeepAwake(),
+                               installStopKey() and installFirstClickGuard() once, before React
+                               renders
   app/
+    AppErrorBoundary.tsx     - The crash screen, with its own STOP (operatorStop)
     App.tsx                  — Root component, dialog wiring, auto-save, onboarding;
                                mounts ActiveLayerStrip and JobActionBar
     types.ts                 — DesignObject, Layer, SubLayer, MaterialPreset, KerfProject
@@ -30,6 +33,7 @@ src/
       geometryActions.ts     — Align, flip, group, boolean, array, convert, offset
                                (~1200 lines, uses polygon-clipping + opentype)
       storeHelpers.ts        — buildObjectsById, selectionPatch
+      layerEdits.ts          - Layer edits as undo steps; the only caller of the store's layer writers
       storeTypes.ts          — AppState interface, Command, generateId, type aliases
       __tests__/             — Store and geometry action tests
 
@@ -42,15 +46,18 @@ src/
       ActiveLayerStrip.tsx   — Pinned-top strip: active layer colour, name, power, speed
       JobActionBar.tsx       — Pinned-bottom START / FRAME / PAUSE / STOP + progress and
                                elapsed time; the main job entry point (see Data Flow)
+      jobBarPresentation.ts  - Pure: how the job bar is drawn and worded (JOB_BAR's one height,
+                               STOP's look, the stop's answer)
+      usePressGuard.ts       - START, FRAME and RESUME ignore a press that began before they were
+                               available; STOP and PAUSE have no guard
       LayerPanel.tsx         — Cut layers with drag reorder, inline settings, sub-layers
       PropertiesPanel.tsx    — Object transform, opacity, power scale, image adjustments
       MachinePanel.tsx       — Serial connect, alarm/unlock/home, limits and laser-mode
                                controls, jog, set origin, Generate G-code
       MaterialLibrary.tsx    — Browse/search/apply/save/export/import presets
-      SvgImportDialog.tsx    — SVG colour-to-layer dialog AND the live SVG importer
-                               (~1030 lines): importSvgWithLayers, transform attr, units,
-                               embedded CSS cascade, element walker. No other SVG
-                               importer exists; tests reach it via _testImportSvgWithLayers
+      SvgImportDialog.tsx    — The SVG and DXF import window (see Import): rows, picture, size
+                               and totals. It reads through lib/fileOps; tests still reach the
+                               SVG importer via _testImportSvgWithLayers
       ImageImportDialog.tsx  — Drag-and-drop image import (layer choice, auto-trace option)
       [11 other dialogs]     — Settings, GRBL settings, QR, image trace, material test,
                                PDF import, power curve, dither preview, variable text,
@@ -60,6 +67,9 @@ src/
       SpeedInput.tsx         — Log-scale speed slider + field, capped by $110/$111
       CollapsibleSection.tsx — Shared collapsible panel section
       __tests__/             — Panel, job-loop and SVG import tests
+    ui/
+      NumberField.tsx        - The number box of the layer panel, strip and SpeedInput (see Layer edits)
+      startHold.ts           - Holds one START press after a typed number was thrown away
     toolbar/
       Toolbar.tsx            — Tool selection (select, rect, ellipse, line, pen, text, node,
                                measure, pan)
@@ -68,6 +78,10 @@ src/
       CommandPalette.tsx     — Ctrl+K fuzzy command search
     viewport/
       Viewport.tsx           — Pixi.js 8 WebGL canvas, persistent display cache, selection handles
+      layerDisplayColor.ts   — what colour and line weight the canvas draws a shape in:
+                               CANVAS_COLOUR_SOURCE, layerDisplayColor / TextColor, solidBurn
+                               (what the generator burns solid), canvasLineWidth,
+                               colourNumber, CANVAS_COLOURS, contrastRatio
       renderHelpers.ts       — placeSprite / applyTextImageTransform / rotationPlacement /
                                applyObjectRotation / renderImageObject: one placement rule for
                                rotated and flipped text, images and Graphics (pivot at centre)
@@ -82,9 +96,21 @@ src/
       index.ts               — fileOperations object, Tauri dialog routing, project I/O,
                                project-load migrations
       svgImport.ts           — parsePathD only (~530 lines): SVG path `d` parser returning
-                               subpaths, incl. arc flattening. Used by SvgImportDialog and
-                               ImageTraceDialog. It is NOT the SVG importer (see above)
-      dxfImport.ts           — DXF LINE/CIRCLE/ARC/LWPOLYLINE parser (importDxfDirect)
+                               subpaths, incl. arc flattening. Used by svgDocument and
+                               ImageTraceDialog. It is NOT the SVG importer (see below)
+      svgDocument.ts         — The SVG importer, the only one. readSvg parses once and returns
+                               rows, what was left out, damage and the page, plus build(choices):
+                               transform attr, units, paint cascade (inline, stylesheet by
+                               specificity, attribute, parent), colours to #rrggbb, element walker
+      importLayers.ts        — The only answer to "which layer does an imported row start on":
+                               the starting table, pickLineLayer / pickFillLayer / pickCutLayer,
+                               the light-Score limit and burnMeasure, the cut-order warning,
+                               the shared ImportRead shape and importRead (one undo step),
+                               and the window's sentences (totalsText, sizeText, otherFilesText)
+      importPreview.ts       — The import window's picture: the paper and ink colours, the
+                               one-pixel line style, and which file colours show on the paper
+      dxfImport.ts           — DXF LINE/CIRCLE/ARC/LWPOLYLINE/POLYLINE reader, same read shape
+                               as SVG (readDxf, importDxfRows); importDxfDirect opens the window
       imageImport.ts         — Image byte→base64→canvas import, PNG pHYs DPI
       svgExport.ts           — Design objects→SVG XML export
       pdfImport.ts           — PDF vector extraction via pdf.js (paths, lines, rectangles);
@@ -95,7 +121,8 @@ src/
     machine/
       connection.ts          — machineConnection: connect/disconnect, $$ settings parse,
                                250ms status poll + 3-strike disconnect, send, jog, home,
-                               emergencyStop (invokes serial_stop)
+                               emergencyStop (invokes serial_stop), and the rule that a connect
+                               waits for the last link to close
                                The spindle-drop check is `noteSpindleSample` in
                                `lastSentLine.ts` (total, status only), fed from
                                `pollStatus` (no job), `send()` in-pump reports
@@ -107,6 +134,13 @@ src/
                                pauseJob (= stop) / resumeJob
       jobSession.ts          — JobSession: job lifetime from serial_job_begin through
                                drain to serial_job_end; module-level single active session
+      operatorStop.ts        - The operator's STOP, shared by the button, the Stop keys and the
+                               crash screen
+      activityLedger.ts      - invokeMachine, the one door for commands that can write to the
+                               machine; what is in flight; whether output may be on
+      stopOutcome.ts         - What a stop may say about itself (see Stop outcome)
+      stopFailsafe.ts        - STOP_LAYER_Z and the page-level banner of last resort
+      grblLine.ts            - normalizeGrblLine and the line and program classifiers the ledger uses
       machineStatus.ts       — Status consumer: GrblSnapshot mirror types, monotonic
                                epoch/seq rejection, store writes, 3s eligibility
       canStartJob.ts         — The one admission for all four powered doors (START,
@@ -137,7 +171,11 @@ src/
                                restored on close only if it is on body or inside the closing dialog.
     autoSave.ts              — 60s periodic save to Tauri appDataDir, crash recovery
     constants.ts             — Shared constants (PX_PER_MM, MM_PER_INCH, zoom limits, formatTime)
-    fileDrop.ts              — Drag-and-drop file handler (SVG/DXF/image/PDF detection)
+    fileDrop.ts              — Drag-and-drop file handler (SVG/DXF/image/PDF detection, one file
+                               per drop) and useImportGate, the busy gate of every import window
+    openModal.ts             - isModalOpen(): is any aria-modal window on the page
+    stopKey.ts               - The Stop keys (isStopChord, installStopKey)
+    firstClick.ts            - The click that brings Kerf forward presses nothing but STOP and PAUSE
     geometry/
       index.ts               — Shared geometry utilities: 2x3 affine helpers,
                                composeGroupChild(Transform), buildGroupObject,
@@ -147,8 +185,10 @@ src/
                                partials, orientedHandlePoints, offsetRingByDistance,
                                adaptive bezier sampler + CURVE_CHORD_TOLERANCE_MM
     materials.ts             — 18 default MaterialPreset entries
+    presets.ts               - What a preset writes, which one a layer still holds, and its menu label
     measure.ts               — Pure helpers for the Measure tool
     nesting.ts               — Skyline Bottom-Left-Fill bin-packing algorithm
+    platform.ts              — isMac(), the one platform test
     recentFiles.ts           — localStorage-backed recent file list
     shortcuts.ts             — Keyboard shortcut registration (includes 1-6 layer assignment). First
                                statement: any mounted [aria-modal="true"] makes every global shortcut
@@ -271,14 +311,14 @@ src-tauri/tests/
 
 ```
 1. Import
-   SVG   → SvgImportDialog (importSvgWithLayers, parsePathD) → store.withUndo → addObject
-   DXF   → dxfImport.ts importDxfDirect → store.withUndo → addObject
+   SVG, DXF → menu or drop → SvgImportDialog → readSvg or readDxf → one ImportRead
+           → startRow per row → importRead → store.withUndo → addObject → zoomToFitAll
    PDF   → PdfImportDialog (pdfImport.ts extraction) → App onImportVector → addObject
    Image → menu: imageImport.ts importImageData → addObject
            drop: ImageImportDialog → addObject
 
 2. Assign to Layers
-   LayerPanel.tsx → store.updateLayer()
+   LayerPanel.tsx → layerEdits.editLayer() → store.updateLayer()
    Objects have layerIndex, layers have cut settings
 
 3. Generate G-code
@@ -306,6 +346,20 @@ src-tauri/tests/
                   then run_buffered_pump; Progress/Console/Status/Finished JobEvents
    → session.drain() → session.end() → invoke("serial_job_end")
 ```
+
+**Import (SVG and DXF).** A file is read once, into one `ImportRead`: its rows, what was left
+out, damage, the page, and `build(choices)`, so the rows count exactly what the import makes.
+`startRow` in `importLayers.ts` is the only layer table, for both formats. What the file hides,
+page backgrounds and white fills start on Don't import. A group or layer named exactly `cut`
+starts on Cut, outlines only, while Cut is on and a line layer. Closed filled shapes named
+`engrave` and unnamed filled shapes start on Engrave. Every other outline starts on Score. Score
+counts only while it is a light line layer and Engrave only while it fills; without them the row
+waits for a choice and blocks the import. A DXF states no fills, so its `engrave` starts on Score.
+"Import all" uses the active layer and is off when that layer would fill outlines.
+
+`useImportGate` keeps the SVG, DXF, image and PDF windows off the screen while the machine is
+busy: a job running, motion pending, or state run, hold or door. A drop is refused then, and an
+open window closes with a sentence in the console. Alarm does not count as busy.
 
 JobActionBar FRAME, MaterialTestDialog "Send" and MaterialTestDialog "Frame" take the same
 path (beginJobSession → streamJob) without `waitForIdle`. All four doors pass `canStartJob`
@@ -389,7 +443,7 @@ is the module doc at the top of `serial.rs`.
 
 ### State Architecture
 
-Single Zustand store with 60 state fields and 99 actions, counted from the `AppState`
+Single Zustand store with 70 state fields and 103 actions, counted from the `AppState`
 interface in `storeTypes.ts` (members whose type is a function are actions; the rest are
 state). Dialog state managed via `openDialogs: Set<string>` with `openDialog`/`closeDialog`
 actions (no module-level state).
@@ -417,8 +471,21 @@ eviction walks image ids at any depth.
 **Layer reorder is one undo command** (F6/F7). `reorderLayers` remaps `layerIndex` through
 every descendant (`remapLayerIndexDeep`) and pushes a `reorder-layers` command whose
 undo and redo apply the inverse or forward index permutation to LIVE state
-(`applyLayerIndexMap`). It never restores a layers or objects snapshot, so edits that
-are not commands (layer power and speed, imports) are kept across undo.
+(`applyLayerIndexMap`). It never restores a layers or objects snapshot, so nothing
+done in between is lost.
+
+**Layer edits.** The layer panel, the strip and the Material library write a layer only through
+`layerEdits.ts`, which records each edit as one undo step holding just the keys it changed; one
+slider drag or one held arrow key is one step. A source test bans other callers of the store's
+layer writers. `NumberField` keeps typing as a draft and stores it once, on Enter, on leaving the
+box, on an arrow key or on a press elsewhere, and only then applies the limits. Speed and Passes
+under 1 and an interval of zero or less are refused. When an entry was thrown away the G-code is
+still current, so `startHold.ts` holds the START press that follows, once; STOP and FRAME never
+read it. The Material Test window does not use `NumberField` yet.
+
+**Presets** are found by id (`activePresetId`), because names are not unique. `activePresetOf`
+names a preset only while the layer holds all seven of its settings; otherwise the menu says
+Custom.
 
 ### Rendering
 
@@ -444,6 +511,83 @@ returns undefined by design; callers needing a nested object walk `children`.
 Selection overlay and drawing layer are separate Pixi containers on top of the
 objects container.
 
+**The canvas shows the layer, not the file** (DECISIONS 2026-10-02). Outlines, tints
+and text are drawn in the colour of the shape's layer, found by `layer.index` through a Map
+built once per pass (`layerDisplayColor.ts`). This is display only. `stroke`, `fill` and
+`strokeWidth` on the object are never written, so the project, SVG export and the engine
+request keep the file's values. Images are not coloured. `CANVAS_COLOUR_SOURCE` is the one
+switch; `"file"` is the old rendering. A stored colour that is not hex draws light grey
+through `colourNumber`, because Pixi throws on NaN.
+
+**Outlines are 1.5 px on screen.** They are drawn `1.5 / lineZoom` world units wide, where
+`lineZoom` is Viewport state that follows `camera.zoom` only after the zoom has been still
+for 150 ms. A run of zoom steps therefore costs one redraw of the vector shapes; while it
+runs, the world's scale carries the lines. That pass skips text and images. A change of
+`layers` or of `lineZoom` restyles every shape, so the dirty set does not narrow it. Nothing
+here runs per frame, and the Viewport reads no job or machine state.
+
+**The tint is what will burn solid, never what the file painted.** `solidBurn` mirrors
+`toCutObjects` (`gcodeGen.ts`) and the engine's `fill`, `maskFill` and `offsetFill` arms.
+A line layer tints nothing, and neither does a layer with its output off. On a filling
+layer a shape is tinted as drawn when the engine fills exactly that, and a sharp turned
+rectangle on a Fill layer is tinted as the box the engine scans. In a group, an outline
+whose box touches no other outline of the same fill is tinted as it would be alone
+(`sharedFillLeaves`). Nothing is tinted where the burn cannot be drawn one leaf at a time:
+outlines that touch within a group (holes, islands), any scanned fill on a layer with a
+scan angle, a curve that leaves its anchor box (the engine's mask is that box), a turned
+ellipse in a group. For the first of these Properties shows `SHARED_BURN_NOTE`, so an
+untinted letter is not read as unburned. `layerDisplayColor.test.ts` runs every shape kind through the real `toCutObjects` and
+compares the tint with the request, so a change to what the generator asks for (which
+shapes, which mode, which group key) turns that test red. It sees requests only, never the
+area the engine burns from one. **A change in the engine to what a `fill`, `maskFill` or
+`offsetFill` request burns (`src-tauri/src/engine/gcode_gen.rs`, `mask_fill.rs`,
+`offset.rs`) is not caught by any test here: `solidBurn` in
+`src/components/viewport/layerDisplayColor.ts` and its tests must be changed by hand in
+the same change.** The Properties note is checked when the selection or the layers
+change, and 150 ms after the shapes last changed, never on each move of a drag.
+
+Selection outlines are white on a dark halo. No canvas chrome uses a layer's colour.
+Above `MAX_SELECTION_BOXES` (20) selected shapes only the one box round the whole
+selection is drawn, so a fresh import does not bury its layer colours under boxes.
+
+### Canvas gestures
+
+Artwork moves only while a button is held and has really travelled.
+
+**One press record in `Viewport`.** A press stores its pointer id, the button bit that
+holds it, and whether the press itself reported a non-zero `buttons`. Events from another
+pointer are ignored. A press ends one way, on release, `pointercancel`, a move with that
+bit off, the canvas losing pointer capture, or a new press from the same pointer (its
+release was lost). The ending event's position is never applied. The bit is only trusted if the press reported it, so an engine
+that never fills `buttons` still drags. Every press captures its pointer except the text
+tool's, which hands over to its text box.
+
+**A live drag** (`isGestureLive()` in `toolHandler`) is a move, resize, rotate, marquee,
+shape drawing or node drag. It comes from what the press started, not from `drag.isDragging`, which
+every press sets, and moves and releases are dispatched on it even if the tool changes
+underneath. While one is live, Escape puts the pressed objects back without touching undo,
+and other keys are consumed, except the Stop chords (Cmd+. or Ctrl+., Shift+Escape). The
+undo record is made from the ids captured at press. A project opened mid-drag
+(`projectEpoch`) drops the gesture without writing. A node drag is one `node-edit` command
+for its own path, recorded on release or when the tool changes, so no document snapshot
+is held while it runs.
+
+**Thresholds.** Move, resize, rotate, node drags and shape drawing begin after 4 screen px,
+then follow the whole distance, so a jittery click draws nothing. Guides pull within 6 screen px and never more than 2 mm, to the nearest
+edge of the rotated bounds; Cmd or Ctrl turns them off. Grid snap applies one offset to the
+whole selection, and while it is on there are no guides.
+
+**Also.** On macOS (`lib/platform.ts` `isMac()`) Ctrl+press is a right-click and starts
+nothing. With the Select tool a right-click first selects the shape under the pointer. The
+wheel listener is native and non-passive. A swipe (events under 150 ms apart) keeps the
+axis it has travelled further along; a sideways one never zooms, nor does an event with no
+vertical part. The wheel does nothing during a pan.
+
+**The canvas baseline.** `lib/machine/__tests__/canvasLanePayload.test.ts` compares every
+request the fixture projects send to the generators with
+`fixtures/canvasLane.requests.json`. No canvas change re-records it. A change that alters
+requests on purpose re-records in its own commit and states each changed field.
+
 ### Machine Communication
 
 **Connect.** `serial_connect_inner` opens the port, toggles DTR, reads the startup banner
@@ -451,6 +595,13 @@ through the one persistent reader, sends a fallback `0x18`, installs the command
 realtime handles, increments the session epoch and sets phase Idle. `connection.ts`
 `connect()` then starts the status poll, runs `queryGrblSettings()` (`$$`) and one
 `serial_get_status`.
+
+Native does not order `serial_connect` and `serial_disconnect`, so `connect()` posts only once
+every earlier one has been answered. It waits up to 10 s (`LINK_LIMIT_MS`), then gives up and says
+to unplug the cable. A connect or an operator's Disconnect still unanswered at 10 s says the same
+and keeps running. After every wait each side checks whether the other has overtaken it, and an
+overtaken one touches nothing that belongs to the newer connection. A job's own clean-up passes
+`linkToken()`, so it cannot close a connection made since.
 
 **Settings read on connect** (`queryGrblSettings`; the only full parse. A console or dialog `$$` and the Enable Laser Mode readback apply `$32` only):
 
@@ -479,8 +630,9 @@ During a job the poll is off. In perLine mode the `<…>` reports collected by e
 update position only, never `machineState`. In buffered mode `Status` JobEvents update
 position. `JobSession.drain()` polls `getStatusReport()` directly.
 
-**Stop.** JobActionBar STOP calls `stopActiveSession()` (not awaited), `setJobRunning(false)`,
-then `machineConnection.emergencyStop()` → `serial_stop`. Per the DECISIONS ruling of
+**Stop.** STOP on the job bar, the Stop keys (Ctrl+. or Cmd+., and Shift+Escape) and the crash
+screen all call `operatorStop()`: `stopActiveSession()` (not awaited), `setJobRunning(false)`,
+then `machineConnection.emergencyStop()` → `serial_stop`. Nothing may be added before it. Per the DECISIONS ruling of
 2026-09-20 ("Abort sends 0x18 immediately — no feed hold, no M5, no ack wait"),
 `serial_stop_inner`:
 1. Single-flights via `StopGuard`; a concurrent caller waits up to 3s and returns `last_stop`.
@@ -493,9 +645,43 @@ Result: `confirmed` (epoch incremented, phase Idle via a Stopping→Idle compare
 `submittedUnconfirmed` (phase Unknown) or `submissionFailed` (phase Unknown; TS sets
 `machineState` to alarm). Every message says beam state is unqualified. One stop sends one
 reset; `serial_stop_inner` is the only production writer of an abort `0x18`. A concurrent stop call is a joiner: it waits, returns `last_stop`, and sends no byte. Job
-error/abort outcomes in `jobStream.ts` and `disconnect()` with a job active route through the
-same `emergencyStop()`; Rust `disconnect_inner_with_job` calls `serial_stop_inner` before
-teardown when a pump or job is active.
+error/abort outcomes in `jobStream.ts` route through the same `emergencyStop()`. So does
+`disconnect()` when a job or motion is active, or when the link is up and the ledger says output
+may be on. Rust `disconnect_inner_with_job` calls `serial_stop_inner` before teardown when a pump
+or job is active, or when TS reports that its own reset did not go out, so a Disconnect sends one
+reset.
+
+**Activity ledger** (`activityLedger.ts`). Every command that can write to the machine or admit a
+job goes through `invokeMachine`, which holds it in one in-flight set until its IPC promise
+settles. `serial_stop` is posted directly and recorded straight after, so nothing delays it; lint
+rules and `stopIdentityScan.test.ts` pin both. The ledger also keeps Kerf's last word to the laser:
+output counts as on until a clean `M5`, sent with nothing else in flight and answered `ok`. If the
+Tauri bridge ever falls back to its second path, output stays "maybe on" and no stop reads as
+confirmed until Kerf is restarted. Its blocking calls, for native file dialogs, have no callers yet.
+
+**Stop outcome** (`stopOutcome.ts` → store `stopOutcome`). Presses are grouped into episodes. A
+stop reads as confirmed only if every press was confirmed by a fresh reset on this connection and
+nothing else could have written meanwhile. A stop during a buffered job therefore always reads as
+not confirmed. After 7 s without an answer it reads as not confirmed too. A confirmed answer clears
+at the next command, and any settled one at the next job or connection. A fault while showing the
+result draws the `stopFailsafe.ts` banner. The words say what the controller answered, never that
+the beam is off.
+
+**Stop layer.** STOP and its answer sit at `STOP_LAYER_Z`, above every other z-index in the app;
+`stopLayer.test.ts` fails on anything higher and on an ancestor that would trap or disable them.
+Native file dialogs and select menus are outside its reach. The job bar is one height in every
+state (`JOB_BAR`), so its buttons never move under a pointer: the stop's answer, job progress and
+the skipped-layers note share one slot.
+
+**First click.** `acceptFirstMouse` in `tauri.conf.json` lets the click that activates the window
+on macOS reach the page. `firstClick.ts`, window capture listeners on every platform, then swallows
+any press that began without window focus, within 150 ms of gaining it, or in the same quick run of
+clicks. With or without focus, a later click of a double click counts only on the control where the
+run began, so one that closes a window presses nothing behind it. Elements marked
+`data-stop-control` are exempt: both STOP buttons, and PAUSE while it reads
+PAUSE. A new control that stops the machine needs that mark. Keys are not touched. No canvas press
+moves the head: the Position tool acts on the completed click, at the pressed spot, and a drag of
+more than 4 px cancels it. How the Mac's webview orders focus and press is unproven.
 
 **Pause becomes stop.** `pauseJob()` logs that paused jobs cannot resume until a dark hold is
 qualified on hardware, clears `jobRunning` and calls `emergencyStop()` (DECISIONS 2026-09-10,
@@ -562,7 +748,7 @@ releases it on true→false.
 
 - GRBL only (no other firmware)
 - Coordinates in mm, origin bottom-left in G-code (Y-flipped from screen)
-- 6 default layers: Cut, Engrave, Score + 3 custom
+- 6 default layers, in the order they run: Engrave, Score, Cut + 3 custom
 - Layer order = G-code output order (drag to reorder)
 - Dark mode only, Apple-esque design (CSS custom properties)
 - TypeScript strict mode, zero ts-ignore
