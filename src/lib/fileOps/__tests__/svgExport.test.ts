@@ -9,6 +9,7 @@ import { useStore } from "../../../app/store";
 import type { DesignObject, PathPoint } from "../../../app/types";
 import { DEFAULT_LAYERS } from "../../../app/types";
 import { exportSvgContent } from "../svgExport";
+import { readSvg } from "../svgDocument";
 import { _testImportSvgWithLayers } from "../../../components/panels/SvgImportDialog";
 import { toCutObjectsForTest } from "../../machine/gcodeGen";
 
@@ -515,5 +516,44 @@ describe("refresh-cut-vs-screen F4: SVG export keeps image and text flips", () =
     const svg = exportSvgContent();
     expect(svg).toContain('transform="rotate(30, 30, 35)"');
     expect(svg).not.toContain("scale(");
+  });
+});
+
+describe("svgExport — a corner radius larger than the rectangle holds", () => {
+  const rounded = (cornerRadius: number, rotation = 0): DesignObject => ({
+    ...makeRotatedRect("round", 10, 20, 40, 20, rotation),
+    cornerRadius,
+  });
+  const exported = (obj: DesignObject): string => {
+    useStore.setState({
+      objects: [obj],
+      selectedIds: [],
+      layers: DEFAULT_LAYERS,
+      workspaceWidth: 300,
+      workspaceHeight: 200,
+    });
+    return exportSvgContent();
+  };
+
+  it.each([
+    [5, 5],
+    [10, 10],
+    [15, 10],
+    [99, 10],
+  ])("writes radius %d as the %d the cut uses, and reads the same back", (radius, cut) => {
+    const svg = exported(rounded(radius));
+    expect(svg).toContain(` rx="${cut}"`);
+    const [back] = readSvg(svg).build(null);
+    expect(back.type).toBe("rectangle");
+    expect(back.cornerRadius).toBe(cut);
+    expect(back.transform).toMatchObject({ x: 10, y: 20, width: 40, height: 20 });
+  });
+
+  it("limits it on a turned rectangle too", () => {
+    expect(exported(rounded(15, 30))).toContain(' rx="10"');
+  });
+
+  it("writes no radius for sharp corners", () => {
+    expect(exported(rounded(0))).not.toContain("rx=");
   });
 });

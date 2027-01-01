@@ -4,6 +4,7 @@ import { sortPortsByPriority } from "./knownDevices";
 import { noteSpindleSample, resetSpindleDrop } from "./lastSentLine";
 import {
   consumeStatusOutcome,
+  endJobOnAlarm,
   resetStatusConsumer,
   machineStateToStore,
   isStatusEligible,
@@ -33,6 +34,18 @@ import {
   stopConnectionStarted,
 } from "./stopOutcome";
 import { normalizeGrblLine } from "./grblLine";
+import { POWER_SCALE_TEXT } from "./canStartJob";
+import {
+  answeredOk,
+  forgetReportedZero,
+  noteOriginBanner,
+  noteOriginConnect,
+  noteOriginLine,
+  noteOriginReset,
+  originClock,
+  originMoment,
+  originResets,
+} from "./workOrigin";
 
 interface PortInfo {
   name: string;
@@ -45,7 +58,8 @@ interface PortInfo {
 
 /** Mirror of Rust `SendOutcome`: the command's own response lines plus
  * console-meaningful lines drained from the buffer BEFORE the command was
- * written (stale banner/ALARM debris — never attributed to this command). */
+ * written (stale banner/ALARM debris — never attributed to this command). A line
+ * refused after that drain has the refusal as its only response. */
 interface SendOutcome {
   responses: string[];
   drained: string[];
@@ -83,6 +97,18 @@ function staleResult(atInvoke: number, result?: { connId?: number } | null): boo
   return typeof result?.connId === "number" && result.connId !== atInvoke;
 }
 
+/** True when the snapshot was read from this answer's own frame, and the frame came
+ *  whole. Native says "report" for any line that begins with `<`; when it cannot
+ *  parse one it attaches the last snapshot it holds. */
+function carriesWholeReport({ kind, status, snapshot }: StatusOutcome): boolean {
+  if (kind !== "report" || !snapshot) return false;
+  if (snapshot.raw !== status) return false;
+  // A second `<` is two frames run together.
+  if (status.lastIndexOf("<") !== 0) return false;
+  const { state, position } = snapshot;
+  return position !== null && !(typeof state === "object" && "unknown" in state);
+}
+
 /** Test-only: the settings generation (T-C8). */
 export function _testSettingsGeneration(): number {
   return settingsGeneration;
@@ -99,7 +125,12 @@ function provisionalMotion(): void {
   useStore.getState().setTrust({ motionPending: true, trustObserved: false });
 }
 function provisionalRevoke(): void {
-  useStore.getState().setTrust({ trustHomed: false, trustObserved: false });
+  useStore.getState().setTrust({ trustHomed: false, trustObserved: false, resetLock: false });
+}
+
+/** Whether a machine homes, and what locked it, are read again on each connection. */
+function forgetHomingFacts(): void {
+  useStore.getState().setTrust({ homingSetting: "unread", resetLock: false });
 }
 
 /** The plain reason inside a native `refused: <code>: <reason>` string. */
@@ -117,14 +148,11 @@ function surfaceUnsolicited(line: string): void {
   const store = useStore.getState();
   if (line.startsWith("ALARM")) {
     store.addConsoleLine(line, "error");
-    // Mid-job ALARM via drained/unsolicited path: flip jobRunning so the job
-    // loop exits on its next iteration. The loop checks jobRunning before each
-    // send and surfaces "Job cancelled" — that's the right exit message for an
-    // externally-triggered alarm. The job loop already surfaces the ALARM line
-    // it received directly; this path handles ALARMs that arrived as debris.
-    if (store.jobRunning) {
-      store.setJobRunning(false);
-    }
+    // Mid-job ALARM via drained/unsolicited path: end the job, so the job loop
+    // (which checks before each send) or the drain exits and reports an alarm.
+    // The job loop already surfaces the ALARM line it received directly; this
+    // path handles ALARMs that arrived as debris.
+    endJobOnAlarm();
   } else if (line.startsWith("[MSG:")) {
     store.addConsoleLine(line, "info");
   } else {
@@ -266,11 +294,14 @@ function forgetLink(): void {
     unsubscribeJobRunning = null;
   }
   jobPollingSuspended = false;
-  // S1 N3: a previous controller's laser-mode TRUE never survives.
+  // S1 N3: a previous controller's laser-mode TRUE never survives, nor does
+  // what it said about its power scale.
+  store.setPowerScaleUnread(false);
   store.setGrblLaserMode(false);
   // S3: nor does its bed, its status freshness, or a jog in flight.
   store.setWorkspaceVerified(false);
   markStatusUnknown();
+  forgetHomingFacts();
   connectedPort = null;
   forgetConnectionBed();
   markBed(null);
@@ -337,31 +368,63 @@ function invalidateGrblSettings(): void {
  *  that began before the write reached the wire must not count. */
 function invalidateGrblSettingsSilently(): void {
   settingsGeneration++;
-  useStore.getState().setGrblLaserMode(false);
+  const store = useStore.getState();
+  store.setPowerScaleUnread(false);
+  store.setGrblLaserMode(false);
+}
+
+/** The power scale (`$30`) in a `$$` reply, or null when it carries none above 0. */
+function readPowerScale(responses: string[]): number | null {
+  for (const line of responses) {
+    const m = line.trim().match(/^\$30=([\d.]+)/);
+    const value = m ? parseFloat(m[1]) : NaN;
+    if (Number.isFinite(value) && value > 0) return value;
+  }
+  return null;
 }
 
 /**
  * S1: the ONLY code that sets `grblLaserMode` true. True iff the readback
- * carried `$32=1` AND no settings write landed since the readback began.
- * Every other outcome (no $32 line, $32=0, rejected readback, stale
- * generation) ends false.
+ * carried `$32=1` AND a usable `$30` AND no settings write landed since the
+ * readback began. Every other outcome (no $32 line, $32=0, no $30 line,
+ * rejected readback, stale generation) ends false.
+ *
+ * The power scale is taken from the same reply, and only from a fresh one: a
+ * job scaled to a number this machine does not hold burns at the wrong power.
  */
 function applyLaserModeReadback(responses: string[], genAtStart: number): void {
   const store = useStore.getState();
   const readOne = responses.some((l) => /^\$32=1(\.0+)?\s*$/.test(l.trim()));
   const fresh = genAtStart === settingsGeneration;
-  store.setGrblLaserMode(readOne && fresh);
+  const scale = readPowerScale(responses);
+  if (fresh && scale !== null) {
+    // C2: firmware always wins (safety); log when it differs from the persisted value
+    const prev = store.grblSValueMax;
+    if (scale !== prev) {
+      store.addConsoleLine(`S-value max updated from machine: ${prev} → ${scale}`, "info");
+    }
+    store.setGrblSValueMax(scale);
+    store.addConsoleLine(`$30=${scale} (S-value max)`, "info");
+  }
+  const powerScaleUnread = readOne && fresh && scale === null;
+  // A reply with no settings in it says nothing new about the power scale.
+  if (responses.some((l) => /^\$\d+=/.test(l.trim()))) store.setPowerScaleUnread(powerScaleUnread);
+  store.setGrblLaserMode(readOne && fresh && scale !== null);
   const line32 = responses.find((l) => /^\$32=/.test(l.trim()));
   if (line32) {
     const m = line32.trim().match(/^\$32=([\d.]+)/);
     const value = m ? parseFloat(m[1]) : NaN;
-    const verdict =
-      readOne && fresh
+    const verdict = powerScaleUnread
+      ? "on, but no power scale ($30) above 0"
+      : readOne && fresh
         ? "enabled"
         : readOne
           ? "readback stale -- a settings write overlapped it; re-verify"
           : "disabled";
     store.addConsoleLine(`$32=${value} (laser mode ${verdict})`, "info");
+  }
+  if (powerScaleUnread) {
+    store.addConsoleLine(POWER_SCALE_TEXT, "warning");
   }
 }
 
@@ -460,6 +523,42 @@ function readRememberedBed(key: string): { w: number; h: number } | null {
   return hit ? { w: hit.w, h: hit.h } : null;
 }
 
+const LAST_BED_KEY = "kerf-last-bed";
+/** This session's copy, for when storage refuses the write. */
+let lastBed: { w: number; h: number } | null = null;
+
+/** Noted whenever a bed is learned, so an import can tell a bed-sized page with
+ *  the machine off. It is not a confirmation. */
+function noteLastBed(w: number, h: number): void {
+  lastBed = { w, h };
+  try {
+    localStorage.setItem(LAST_BED_KEY, JSON.stringify(lastBed));
+  } catch {
+    // Storage unavailable: known for this session only.
+  }
+}
+
+/**
+ * The last bed this computer knew for the machine, or null. ONLY for comparing
+ * an imported page with it. It never sets the bed, never marks it verified, and
+ * no START, FRAME or jog check may read it.
+ */
+export function getLastKnownBed(): { w: number; h: number } | null {
+  if (lastBed) return { ...lastBed };
+  try {
+    const kept = JSON.parse(localStorage.getItem(LAST_BED_KEY) ?? "null") as Partial<{
+      w: number;
+      h: number;
+    }> | null;
+    if (kept && validBedSize(kept.w, kept.h)) return { w: kept.w!, h: kept.h! };
+  } catch {
+    // Unavailable or damaged: the confirmations may still know one.
+  }
+  // The newest confirmation is kept first.
+  const typed = readBedEntries()[0];
+  return typed ? { w: typed.w, h: typed.h } : null;
+}
+
 /** Returns false when storage refused the write; the caller says so (N6). */
 function writeRememberedBed(key: string, w: number, h: number): boolean {
   try {
@@ -472,11 +571,13 @@ function writeRememberedBed(key: string, w: number, h: number): boolean {
   }
 }
 
-/** S3 fold 3: a status Kerf has not yet seen is unknown, never fresh. */
+/** S3 fold 3: a status Kerf has not yet seen is unknown, never fresh. Nor is the work origin
+ *  zero, or the last machine's, before this one has reported it. */
 function markStatusUnknown(): void {
   const st = useStore.getState();
   st.setStatusStale(true);
   st.setPositionKind(null);
+  st.setWorkCoordOffset({ x: NaN, y: NaN });
 }
 
 // B2+B3: one jog in flight is native's rule now (motion ledger + barrier);
@@ -502,10 +603,39 @@ function refusedLine(msg: string): string {
     : `Not sent: ${refusalReason(msg)}`;
 }
 
+/** Refusals the job itself explains (`jobStream`, `homeBeforeJob`), in its own words. */
+const TOLD_BY_THE_JOB = new RegExp(
+  `^${PERMIT_REFUSED_PREFIX} job-(not-homed|homing-unread|locked):`
+);
+
+/** Say that native refused a line, once. Returns what `send` answers with. */
+function answerRefusal(msg: string): string[] {
+  if (!TOLD_BY_THE_JOB.test(msg)) {
+    useStore.getState().addConsoleLine(refusedLine(msg), "error");
+  }
+  return [msg];
+}
+
+const ORIGIN_UNCHECKED_TEXT =
+  "The project you opened changed Origin, and the machine's settings don't say which origin is right. " +
+  "Check Origin and confirm the bed size in the Machine panel.";
+
+/** Trust a bed size nobody typed just now. The settings carry no origin, so they
+ *  never confirm a bed whose origin an opened file changed. */
+function verifyBedFrom(source: "machine" | "remembered"): void {
+  const store = useStore.getState();
+  if (store.originUnchecked) {
+    markBed(null);
+    return;
+  }
+  store.setWorkspaceVerified(true);
+  markBed(source);
+}
+
 /**
  * S1: parse a `$$` response set (parse-only; sends nothing). Applies
- * $20-22, $30, $110/111, $120/121, $130/131 as the connect parse always has;
- * $32 is decided by applyLaserModeReadback. Returns true when at least one
+ * $20-22, $110/111, $120/121, $130/131 as the connect parse always has;
+ * $30 and $32 are decided by applyLaserModeReadback. Returns true when at least one
  * `$N=V` line parsed.
  */
 function parseSettingsResponses(responses: string[], gen: number): boolean {
@@ -543,14 +673,6 @@ function parseSettingsResponses(responses: string[], gen: number): boolean {
           `$22=${value} (homing cycle ${value === 1 ? "enabled" : "disabled"})`,
           "info"
         );
-      } else if (key === 30) {
-        // C2: firmware always wins (safety); log when it differs from the persisted value
-        const prev = store.grblSValueMax;
-        if (value !== prev) {
-          store.addConsoleLine(`S-value max updated from machine: ${prev} → ${value}`, "info");
-        }
-        store.setGrblSValueMax(value);
-        store.addConsoleLine(`$30=${value} (S-value max)`, "info");
       } else if (key === 110) {
         maxFeedRateX = value;
       } else if (key === 111) {
@@ -578,9 +700,9 @@ function parseSettingsResponses(responses: string[], gen: number): boolean {
   }
   bedKey = parsedAny ? bedKeyFrom(connectedPort, geo) : null;
   if (maxTravelX > 0 && maxTravelY > 0) {
+    noteLastBed(maxTravelX, maxTravelY);
     store.setWorkspaceSize(maxTravelX, maxTravelY);
-    store.setWorkspaceVerified(true);
-    markBed("machine");
+    verifyBedFrom("machine");
     store.addConsoleLine(
       `Workspace set to ${maxTravelX}×${maxTravelY}mm from machine settings`,
       "info"
@@ -588,15 +710,16 @@ function parseSettingsResponses(responses: string[], gen: number): boolean {
   } else if (bedKey) {
     const remembered = readRememberedBed(bedKey);
     if (remembered) {
+      noteLastBed(remembered.w, remembered.h);
       store.setWorkspaceSize(remembered.w, remembered.h);
-      store.setWorkspaceVerified(true);
-      markBed("remembered");
+      verifyBedFrom("remembered");
       store.addConsoleLine(
         `Using the bed size you confirmed for this machine before: ${remembered.w} × ${remembered.h} mm. Change it in the Machine panel if that's wrong.`,
         "info"
       );
     }
   }
+  if (parsedAny && store.originUnchecked) store.addConsoleLine(ORIGIN_UNCHECKED_TEXT, "warning");
   return parsedAny;
 }
 
@@ -673,6 +796,8 @@ export const machineConnection = {
         store.setMachineConnected(true);
         connectedPort = portName;
         markStatusUnknown();
+        forgetHomingFacts();
+        noteOriginConnect();
         // Reset spindle-drop diagnostic state so a stale value from a previous
         // connection doesn't produce a spurious warning on the first poll.
         resetSpindleDrop();
@@ -684,6 +809,9 @@ export const machineConnection = {
         // left in "disconnected" while the status query is in-flight.
         store.setMachineState("idle");
         store.addConsoleLine(response, "received");
+        // Whatever the console holds so far, the controller's first words included, is no part
+        // of an alarm this connection is in.
+        store.markConnection();
 
         try {
           localStorage.setItem(LAST_PORT_KEY, portName);
@@ -729,11 +857,12 @@ export const machineConnection = {
         // the machine is actually locked.
         try {
           const c = connId;
+          const askedAt = originClock();
           const initOutcome = await invoke<StatusOutcome>("serial_get_status", { conn: c });
           if (staleResult(c, initOutcome)) return response;
           // consumeStatusOutcome handles event surfacing — no separate loop
           // to avoid double surfacing.
-          consumeStatusOutcome(initOutcome);
+          consumeStatusOutcome(initOutcome, askedAt);
           if (initOutcome.snapshot) {
             const storeState = machineStateToStore(initOutcome.snapshot.state);
             if (storeState === "alarm") {
@@ -751,8 +880,9 @@ export const machineConnection = {
         if (settingsVerified) {
           // $32 warning ONLY on a successful $$ parse: grblLaserMode defaults
           // false, so warning off the default after a failed query would be a
-          // spurious alarm.
-          if (!useStore.getState().grblLaserMode) {
+          // spurious alarm. An unread $30 has already said so in its own words.
+          const { grblLaserMode, powerScaleUnread } = useStore.getState();
+          if (!grblLaserMode && !powerScaleUnread) {
             store.addConsoleLine(
               "GRBL laser mode ($32) is disabled. Laser will not auto-zero at speed changes. Run $32=1 in the console to enable.",
               "warning"
@@ -853,8 +983,9 @@ export const machineConnection = {
 
   /**
    * Send one line and pump to its terminal. `opts.jobEpoch` marks a JOB line:
-   * the backend admits it only while that job is admitted (RF-15). Console,
-   * `$H`, jog and settings writes omit it and are unchanged on the wire.
+   * the backend admits it only while that job is admitted (RF-15). A job that
+   * homes first sends its own `M5` and `$H` as job lines. Console, the Home
+   * button, jog and settings writes omit it and are unchanged on the wire.
    * A refusal returns `[<refusal string>]` (never `error:disconnected`).
    */
   async send(command: string, opts?: { jobEpoch?: number; jogBasis?: number }): Promise<string[]> {
@@ -878,6 +1009,7 @@ export const machineConnection = {
       const args: Record<string, unknown> = { command, conn: c };
       if (opts?.jobEpoch !== undefined) args.jobEpoch = opts.jobEpoch;
       if (opts?.jogBasis !== undefined) args.jogBasis = opts.jogBasis;
+      const sentAt = originMoment();
       let outcome: SendOutcome;
       try {
         outcome = await invokeMachine<SendOutcome>("serial_send", args);
@@ -889,8 +1021,17 @@ export const machineConnection = {
       // A reply for an earlier connection is dropped whole: that connection's
       // end was already reported, and nothing in it describes this machine.
       if (staleResult(c, outcome)) return [];
+      const resetMeanwhile = originResets() !== sentAt.resets;
       for (const d of outcome.drained) surfaceUnsolicited(d);
+      // Refused after native had read those lines, so it comes beside them and
+      // not as a rejection. An alarm among them has ended the job by now.
+      const refusal = outcome.responses[0];
+      if (refusal?.startsWith(PERMIT_REFUSED_PREFIX)) {
+        provisionalRevoke();
+        return answerRefusal(refusal);
+      }
       for (const r of outcome.responses) {
+        noteOriginBanner(r);
         if (r.startsWith("<")) {
           // In-pump status reports: filter from console (a 60s segment would
           // flood it at ~1/sec). B2+B3: they never write position; native
@@ -905,9 +1046,10 @@ export const machineConnection = {
             : ("received" as const);
         store.addConsoleLine(r, type);
       }
-      // S1 W3: a console/dialog `$$` applies the $32 readback only; the full
+      // S1 W3: a console/dialog `$$` applies the $32 and $30 readback only; the full
       // settings parse runs only via queryGrblSettings().
       if (isReadback) applyLaserModeReadback(outcome.responses, readbackGen);
+      noteOriginLine(command, outcome.responses, sentAt, resetMeanwhile);
       return outcome.responses;
     } catch (e) {
       // A rejection for an earlier connection: dropped (see staleResult).
@@ -918,8 +1060,7 @@ export const machineConnection = {
         // RF-15: an admission refusal is not a dead port. Not-admitted lines
         // were never written; B2+B3 refusals (jog admission, malformed,
         // stale-connection) carry a plain reason, shown as is. No retry.
-        store.addConsoleLine(refusedLine(msg), "error");
-        return [msg];
+        return answerRefusal(msg);
       }
       lastSendFailure = `Send failed: ${msg}`;
       store.addConsoleLine(lastSendFailure, "error");
@@ -950,6 +1091,31 @@ export const machineConnection = {
     return outcome.status;
   },
 
+  /** One status read for a job that is running, when the poll is off. Only a
+   *  whole report on this connection that the consumer accepted is returned. A
+   *  busy answer or a cut-off frame carries an older snapshot, so it is null and
+   *  writes nothing; the events that came with it still count. A failure here is
+   *  never a strike against the link. */
+  async readStatusNow(): Promise<GrblSnapshot | null> {
+    const c = connId;
+    const askedAt = originClock();
+    try {
+      const outcome = await invoke<StatusOutcome>("serial_get_status", { conn: c });
+      if (staleResult(c, outcome)) return null;
+      const whole = carriesWholeReport(outcome);
+      const accepted = consumeStatusOutcome(
+        whole ? outcome : { ...outcome, kind: "noResponse" },
+        askedAt
+      );
+      if (!whole || !accepted) return null;
+      // The poll is what keeps this true, and it is off.
+      useStore.getState().setStatusStale(!isStatusEligible());
+      return outcome.snapshot;
+    } catch {
+      return null;
+    }
+  },
+
   async pollStatus(): Promise<void> {
     const store = useStore.getState();
     // F19: guard against stacking — if disconnected, clear the interval and bail.
@@ -967,6 +1133,7 @@ export const machineConnection = {
     // Sampled before the post: a report proves idle only if nothing was
     // reserved or settled since.
     const generation = activityGeneration();
+    const askedAt = originClock();
     try {
       const outcome = await invoke<StatusOutcome>("serial_get_status", { conn: c });
       // A late result for an earlier connection writes nothing.
@@ -981,7 +1148,7 @@ export const machineConnection = {
       // - State/position/WCO/spindle/feed/accessory writes to the store
       // - Event surfacing (ALARM, MSG)
       // - Nonfinite value rejection
-      const accepted = consumeStatusOutcome(outcome);
+      const accepted = consumeStatusOutcome(outcome, askedAt);
       if (outcome.kind === "report") {
         noteStatusReport(generation, accepted && useStore.getState().machineState === "idle");
       }
@@ -1097,6 +1264,7 @@ export const machineConnection = {
   },
 
   async setOrigin(): Promise<void> {
+    const resets = originResets();
     const responses = await this.send("G92 X0 Y0");
     const store = useStore.getState();
     const { workCoordOffset } = store;
@@ -1112,13 +1280,28 @@ export const machineConnection = {
     // N5: only a fresh machine-frame report gives the exact MPos. Otherwise the
     // offset is unknown (NaN, never 0) until the next WCO: field, so jogTo's
     // offset refusal applies instead of a zero it cannot vouch for.
-    const trusted = !store.statusStale && store.positionKind === "machine";
+    // The same when a reset went out while the line was on its way.
+    const trusted =
+      !store.statusStale && store.positionKind === "machine" && resets === originResets();
     if (!trusted) {
       store.setWorkCoordOffset({ x: NaN, y: NaN });
       return;
     }
     const mpos = store.machinePosition;
     store.setWorkCoordOffset({ x: mpos.x, y: mpos.y }); // S3: G92 X0 Y0 makes WCO equal to MPos
+  },
+
+  /** Go back to the bed corner as the work origin. True once the machine has
+   *  confirmed it: its report already says zero, or it answered `ok` to `G92.1`.
+   *  The offset is then unknown until the next report. False changes nothing: the
+   *  origin may still be there, and so is any question about it. An origin stored
+   *  in the controller with `G10` stays, and the next report shows it. */
+  async useBedCorner(): Promise<boolean> {
+    if (forgetReportedZero()) return true;
+    const responses = await this.send("G92.1");
+    if (!answeredOk(responses)) return false;
+    useStore.getState().setWorkCoordOffset({ x: NaN, y: NaN });
+    return true;
   },
 
   async softReset(): Promise<void> {
@@ -1129,6 +1312,7 @@ export const machineConnection = {
       useStore.getState().addConsoleLine("Soft reset send failed", "error");
       return;
     }
+    noteOriginReset();
     const store = useStore.getState();
     store.addConsoleLine("Soft reset sent", "info");
     await this.pollStatus();
@@ -1205,7 +1389,9 @@ export const machineConnection = {
       if (result.outcome === "submissionFailed" && sentOn === connId) {
         store.setMachineState("alarm");
       }
-      return result.outcome === "confirmed" || result.outcome === "submittedUnconfirmed";
+      const resetSent = result.outcome === "confirmed" || result.outcome === "submittedUnconfirmed";
+      if (resetSent && sentOn === connId) noteOriginReset();
+      return resetSent;
     } catch (e) {
       // invoke rejected — Tauri IPC failure, port already gone, etc.
       if (attempt) settleStopAttempt(attempt, sentOn, connId, { rejected: String(e) });
@@ -1243,7 +1429,7 @@ export const machineConnection = {
       const enabled = useStore.getState().grblLaserMode;
       if (enabled) {
         store.addConsoleLine("$32=1 — laser mode enabled", "info");
-      } else {
+      } else if (!useStore.getState().powerScaleUnread) {
         store.addConsoleLine(
           `$32=1 may not have been accepted. Re-check with $$ in the console. Response: ${outcome.responses.join(", ")}; readback did not show $32=1`,
           "warning"
@@ -1258,7 +1444,7 @@ export const machineConnection = {
 
   /** S1: send `$$` and parse it. Does NOT reset homing. A readback that never
    * returned clears laser mode (fail-closed). Returns true when the response
-   * parsed as settings. `laserModeOnly` (W3) applies $32 and nothing else. */
+   * parsed as settings. `laserModeOnly` (W3) applies $32 and $30 and nothing else. */
   async readbackGrblSettings(opts?: { laserModeOnly?: boolean }): Promise<boolean> {
     const store = useStore.getState();
     const gen = settingsGeneration;
@@ -1292,7 +1478,9 @@ export const machineConnection = {
       );
       return false;
     }
+    noteLastBed(w, h);
     store.setWorkspaceSize(w, h);
+    store.setOriginUnchecked(false);
     store.setWorkspaceVerified(true);
     if (bedKey && writeRememberedBed(bedKey, w, h)) {
       markBed("confirmed");
@@ -1407,4 +1595,5 @@ export function _testResetJogAndBedState(): void {
   connectedPort = null;
   bedKey = null;
   bedSource = null;
+  lastBed = null;
 }

@@ -333,6 +333,9 @@ const READY: Partial<AppState> = {
   grblLaserMode: true,
   statusStale: false,
   motionPending: false,
+  // Homing read as off: START refuses a machine whose homing is unread.
+  homingSetting: "off",
+  trustHomed: false,
   stopOutcome: null,
 };
 

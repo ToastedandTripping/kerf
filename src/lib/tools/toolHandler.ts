@@ -88,6 +88,18 @@ const penState = {
   objectId: "",
 };
 
+/** The key now held down dropped a pen point. Its repeats go no further once
+ *  the path is gone, or holding Backspace would go on to delete the selection. */
+let penDropHeld = false;
+
+// A path being drawn belongs to the project it was started in. Opening another
+// drops it at once, so it neither shows on the new bed nor joins the new file.
+useStore.subscribe((state, before) => {
+  if (state.projectEpoch === before.projectEpoch || !penState.isDrawing) return;
+  resetPenState();
+  state.setDrawingObject(null);
+});
+
 // --- NODE EDITOR STATE ---
 const nodeDrag = {
   isDragging: false,
@@ -1344,51 +1356,31 @@ function handleShapeMove(worldX: number, worldY: number, tool: string) {
   const obj = store.drawingObject;
   if (!obj) return;
 
-  let x = Math.min(drag.startX, worldX);
-  let y = Math.min(drag.startY, worldY);
-  let w = Math.abs(worldX - drag.startX);
-  let h = Math.abs(worldY - drag.startY);
+  // The grid takes both corners, never a corner and a size: a size rounded on
+  // its own leaves the far edge a whole step from the pointer.
+  const toGrid = (n: number) =>
+    store.snapToGrid ? Math.round(n / store.gridSize) * store.gridSize : n;
+  const startX = toGrid(drag.startX);
+  const startY = toGrid(drag.startY);
+  const endX = toGrid(worldX);
+  const endY = toGrid(worldY);
 
-  if (store.snapToGrid) {
-    x = Math.round(x / store.gridSize) * store.gridSize;
-    y = Math.round(y / store.gridSize) * store.gridSize;
-    w = Math.round(w / store.gridSize) * store.gridSize;
-    h = Math.round(h / store.gridSize) * store.gridSize;
-  }
-
-  if (tool === "line") {
-    let endX = worldX;
-    let endY = worldY;
-    if (store.snapToGrid) {
-      endX = Math.round(endX / store.gridSize) * store.gridSize;
-      endY = Math.round(endY / store.gridSize) * store.gridSize;
-    }
-    store.setDrawingObject({
-      ...obj,
+  store.setDrawingObject({
+    ...obj,
+    ...(tool === "line" && {
       points: [
-        { x: drag.startX, y: drag.startY },
+        { x: startX, y: startY },
         { x: endX, y: endY },
       ],
-      transform: {
-        ...obj.transform,
-        x: Math.min(drag.startX, endX),
-        y: Math.min(drag.startY, endY),
-        width: Math.abs(endX - drag.startX),
-        height: Math.abs(endY - drag.startY),
-      },
-    });
-  } else {
-    store.setDrawingObject({
-      ...obj,
-      transform: {
-        ...obj.transform,
-        x,
-        y,
-        width: w,
-        height: h,
-      },
-    });
-  }
+    }),
+    transform: {
+      ...obj.transform,
+      x: Math.min(startX, endX),
+      y: Math.min(startY, endY),
+      width: Math.abs(endX - startX),
+      height: Math.abs(endY - startY),
+    },
+  });
 }
 
 function handleShapeUp() {
@@ -1585,6 +1577,27 @@ function cancelPen() {
   }
   useStore.getState().setDrawingObject(null);
   resetPenState();
+}
+
+/** Backspace, Delete or Ctrl/Cmd+Z, pressed outside a field being typed in. */
+function isPenDropKey(e: KeyboardEvent): boolean {
+  if (
+    e.target instanceof Element &&
+    e.target.closest("input, textarea, select, [contenteditable='true']")
+  ) {
+    return false;
+  }
+  if (e.key === "Backspace" || e.key === "Delete") return true;
+  return (e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z";
+}
+
+/** Take back the last point. With none left the path is over. */
+function dropLastPenPoint() {
+  penState.points.pop();
+  // A button still down was shaping the point that just went.
+  penState.isDraggingHandle = false;
+  if (penState.points.length === 0) cancelPen();
+  else updatePenPreview();
 }
 
 function resetPenState() {
@@ -2051,6 +2064,13 @@ export function handleViewportKeyDown(e: KeyboardEvent): boolean {
   const tool = store.activeTool;
 
   // Pen tool key intercepts
+  if (!e.repeat) penDropHeld = false;
+  if (tool === "pen" && (penState.isDrawing || penDropHeld) && isPenDropKey(e)) {
+    e.preventDefault();
+    if (penState.isDrawing) dropLastPenPoint();
+    penDropHeld = true;
+    return true;
+  }
   if (tool === "pen" && penState.isDrawing) {
     if (e.key === "Enter") {
       e.preventDefault();

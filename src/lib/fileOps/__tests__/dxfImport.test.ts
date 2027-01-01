@@ -168,15 +168,15 @@ describe("DXF Import — F23 fixes", () => {
   });
 
   it("F23 unsupported entity: console message emitted (not silent drop)", () => {
-    const dxf = `0\nSECTION\n2\nENTITIES\n0\nSPLINE\n10\n0.0\n20\n0.0\n0\nLINE\n10\n0.0\n20\n0.0\n11\n10.0\n21\n10.0\n0\nENDSEC\n0\nEOF`;
+    const dxf = `0\nSECTION\n2\nENTITIES\n0\nTEXT\n10\n0.0\n20\n0.0\n0\nLINE\n10\n0.0\n20\n0.0\n11\n10.0\n21\n10.0\n0\nENDSEC\n0\nEOF`;
     importDxfRows(dxf, null);
     const objects = useStore.getState().objects;
-    // LINE is imported, SPLINE is skipped
+    // LINE is imported, TEXT is skipped
     expect(objects).toHaveLength(1);
     // Console should have a line mentioning the skipped entity
     const consoleLines = useStore.getState().consoleLines;
     const hasWarning = consoleLines.some(
-      (l) => l.text.includes("SPLINE") || l.text.includes("skipped")
+      (l) => l.text.includes("TEXT") || l.text.includes("skipped")
     );
     expect(hasWarning).toBe(true);
   });
@@ -523,12 +523,12 @@ describe("DXF shapes facing down", () => {
       dxfFile([
         pairs([0, "CIRCLE"], [10, 0], [20, 0], [40, 5], ...tilted),
         line("a", 0, 10, tilted),
-        pairs([0, "SPLINE"]),
-        pairs([0, "SPLINE"]),
-        pairs([0, "SPLINE"]),
+        pairs([0, "TEXT"]),
+        pairs([0, "TEXT"]),
+        pairs([0, "TEXT"]),
       ])
     );
-    expect(leftOutText(read.leftOut)).toBe("Left out: 3 SPLINE, 1 tilted shape.");
+    expect(leftOutText(read.leftOut)).toBe("Left out: 3 TEXT, 1 tilted shape.");
     expect(read.build(null)).toHaveLength(1);
   });
 });

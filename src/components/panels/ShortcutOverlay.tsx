@@ -86,6 +86,10 @@ const SHORTCUT_GROUPS = [
       { keys: "S", action: "Toggle snap" },
     ],
   },
+  {
+    title: "Help",
+    shortcuts: [{ keys: "Ctrl+K", action: "Find a command" }],
+  },
 ];
 
 export function ShortcutOverlay() {

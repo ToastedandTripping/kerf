@@ -1,5 +1,4 @@
-import { useState, useRef, useMemo } from "react";
-import { useShallow } from "zustand/shallow";
+import { useState, useRef, useMemo, useEffect, useLayoutEffect } from "react";
 import { useStore } from "../../app/store";
 import type { Layer, CutMode, LineOverlay, MaterialPreset } from "../../app/types";
 import { LINE_OVERLAY_DEFAULTS, clampPowerMin } from "../../app/types";
@@ -7,7 +6,12 @@ import { PowerCurveEditor, PowerCurveThumbnail } from "./PowerCurveEditor";
 import type { CurvePoint } from "./PowerCurveEditor";
 import { SpeedInput } from "./SpeedInput";
 import { NumberField } from "../ui/NumberField";
-import { activePresetOf, presetLabel, presetPatch } from "../../lib/presets";
+import { releaseStartHold } from "../ui/startHold";
+import { activePresetOf, editsPresetSettings, presetLabel, presetPatch } from "../../lib/presets";
+import { shapesByLayer } from "../../lib/layerContents";
+import type { LayerShape } from "../../lib/layerContents";
+import { kerfOffsetFrom, kerfSide, kerfWidth } from "../../lib/kerfWidth";
+import type { KerfSide } from "../../lib/kerfWidth";
 import {
   editLayer,
   editOverlay,
@@ -71,8 +75,26 @@ const selectStyle: React.CSSProperties = {
   backgroundPosition: "right 4px center",
 };
 
+/** A header button big enough to hit. The header takes the extra width back out
+ *  of its gaps and ends, so a row needs no more of the 300px panel than before. */
+const targetStyle: React.CSSProperties = {
+  width: "24px",
+  height: "24px",
+  flexShrink: 0,
+  padding: 0,
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "center",
+  // Inside the button: the scrolling column would clip a ring drawn outside it.
+  outlineOffset: "-2px",
+};
+
+const NO_SHAPES: LayerShape[] = [];
+
 export function LayerPanel() {
   const layers = useStore((s) => s.layers);
+  const objects = useStore((s) => s.objects);
+  const shapes = useMemo(() => shapesByLayer(objects), [objects]);
   const activeLayerIndex = useStore((s) => s.activeLayerIndex);
   const setActiveLayerIndex = useStore((s) => s.setActiveLayerIndex);
   const reorderLayers = useStore((s) => s.reorderLayers);
@@ -111,15 +133,6 @@ export function LayerPanel() {
         {layers.map((layer, pos) => (
           <div
             key={layer.index}
-            draggable
-            onDragStart={(e) => {
-              const el = document.elementFromPoint(e.clientX, e.clientY);
-              if (el?.closest("input, select, textarea, label")) {
-                e.preventDefault();
-                return;
-              }
-              dragSourceRef.current = layer.index;
-            }}
             onDragOver={(e) => {
               e.preventDefault();
               setDragOverIndex(layer.index);
@@ -145,9 +158,13 @@ export function LayerPanel() {
           >
             <LayerRow
               layer={layer}
+              shapes={shapes.get(layer.index) ?? NO_SHAPES}
               position={pos + 1}
               active={layer.index === activeLayerIndex}
               onClick={() => setActiveLayerIndex(layer.index)}
+              onDragStart={() => {
+                dragSourceRef.current = layer.index;
+              }}
               onUpdate={(partial, token) => editLayer(layer.index, partial, token)}
             />
           </div>
@@ -159,30 +176,33 @@ export function LayerPanel() {
 
 function LayerRow({
   layer,
+  shapes,
   position,
   active,
   onClick,
+  onDragStart,
   onUpdate,
 }: {
   layer: Layer;
+  shapes: LayerShape[];
   position: number;
   active: boolean;
   onClick: () => void;
+  onDragStart: () => void;
   onUpdate: (partial: Partial<Layer>, token?: object) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [curveEditorOpen, setCurveEditorOpen] = useState(false);
   const slide = useSliderToken();
-  const layerObjects = useStore(
-    useShallow((s) => s.objects.filter((o) => o.layerIndex === layer.index))
-  );
-  const selectedSet = useStore((s) => s.selectedSet);
-  const setSelectedIds = useStore((s) => s.setSelectedIds);
-  const addToSelection = useStore((s) => s.addToSelection);
+  const holdsImage = shapes.some((s) => s.type === "image");
+  const projectEpoch = useStore((s) => s.projectEpoch);
+  // A reorder renumbers the layers and another project reuses the numbers, so
+  // the kerf settings are kept by name and colour.
+  const kerfKey = `${projectEpoch} ${layer.name} ${layer.color}`;
 
-  // Clear activePreset when user manually changes cut settings
+  // A hand edit clears activePreset only when it writes a setting presets hold
   const onManualUpdate = (partial: Partial<Layer>, token?: object) => {
-    if (!("activePreset" in partial)) {
+    if (!("activePreset" in partial) && editsPresetSettings(partial)) {
       onUpdate({ ...partial, activePreset: undefined }, token);
     } else {
       onUpdate(partial, token);
@@ -210,14 +230,18 @@ function LayerRow({
         background: hasSelectedObject && !active ? "rgba(74,144,226,0.06)" : undefined,
       }}
     >
-      {/* Header row */}
+      {/* Header row. Only this part drags: the settings below, and the curve
+          window drawn among them, use the same press for their own controls. */}
       <div
+        draggable
+        onDragStart={onDragStart}
         onClick={onClick}
         style={{
           display: "flex",
           alignItems: "center",
           gap: "6px",
-          padding: "5px 8px 5px 8px",
+          // The 24px buttons bring their own room at each end.
+          padding: "1px 2px 1px 0",
           background: active ? "var(--bg-active)" : "transparent",
           cursor: "pointer",
         }}
@@ -241,9 +265,9 @@ function LayerRow({
             border: "none",
             color: "var(--text-muted)",
             cursor: "pointer",
-            padding: "0",
             fontSize: "10px",
-            width: "12px",
+            ...targetStyle,
+            marginRight: "-6px",
           }}
         >
           {expanded ? "\u25BC" : "\u25B6"}
@@ -287,7 +311,7 @@ function LayerRow({
           {layer.name}
         </span>
 
-        {layerObjects.length > 0 && (
+        {shapes.length > 0 && (
           <span
             style={{
               fontSize: "9px",
@@ -297,7 +321,7 @@ function LayerRow({
               textAlign: "center",
             }}
           >
-            {layerObjects.length}
+            {shapes.length}
           </span>
         )}
 
@@ -342,63 +366,67 @@ function LayerRow({
           <span style={{ color: "var(--text-muted)" }}>mm/min</span>
         </span>
 
-        {/* Output toggle */}
-        <IconButton
-          onClick={() => onUpdate({ output: !layer.output })}
-          title={layer.output ? "Disable output (won't cut)" : "Enable output"}
-          active={layer.output}
-        >
-          <svg
-            width="12"
-            height="12"
-            viewBox="0 0 14 14"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.2"
+        <div style={{ display: "flex", flexShrink: 0, marginLeft: "-6px" }}>
+          {/* Output toggle */}
+          <IconButton
+            onClick={() => onUpdate({ output: !layer.output })}
+            label={`${layer.name} output`}
+            title={layer.output ? "Disable output (won't cut)" : "Enable output"}
+            active={layer.output}
           >
-            {layer.output ? (
-              <path d="M7 2v8M3 6l4 4 4-4" />
-            ) : (
-              <>
-                <path d="M7 2v8M3 6l4 4 4-4" opacity="0.3" />
-                <line x1="2" y1="2" x2="12" y2="12" />
-              </>
-            )}
-          </svg>
-        </IconButton>
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 14 14"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.2"
+            >
+              {layer.output ? (
+                <path d="M7 2v8M3 6l4 4 4-4" />
+              ) : (
+                <>
+                  <path d="M7 2v8M3 6l4 4 4-4" opacity="0.3" />
+                  <line x1="2" y1="2" x2="12" y2="12" />
+                </>
+              )}
+            </svg>
+          </IconButton>
 
-        {/* Visibility */}
-        <IconButton
-          onClick={() => onUpdate({ visible: !layer.visible })}
-          title={layer.visible ? "Hide" : "Show"}
-          active={layer.visible}
-        >
-          {layer.visible ? (
-            <svg
-              width="12"
-              height="12"
-              viewBox="0 0 14 14"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.2"
-            >
-              <path d="M1 7s2.5-4 6-4 6 4 6 4-2.5 4-6 4-6-4-6-4z" />
-              <circle cx="7" cy="7" r="2" />
-            </svg>
-          ) : (
-            <svg
-              width="12"
-              height="12"
-              viewBox="0 0 14 14"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.2"
-            >
-              <path d="M1 7s2.5-4 6-4 6 4 6 4-2.5 4-6 4-6-4-6-4z" />
-              <line x1="2" y1="2" x2="12" y2="12" />
-            </svg>
-          )}
-        </IconButton>
+          {/* Visibility */}
+          <IconButton
+            onClick={() => onUpdate({ visible: !layer.visible })}
+            label={`${layer.name} visible`}
+            title={layer.visible ? "Hide" : "Show"}
+            active={layer.visible}
+          >
+            {layer.visible ? (
+              <svg
+                width="12"
+                height="12"
+                viewBox="0 0 14 14"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.2"
+              >
+                <path d="M1 7s2.5-4 6-4 6 4 6 4-2.5 4-6 4-6-4-6-4z" />
+                <circle cx="7" cy="7" r="2" />
+              </svg>
+            ) : (
+              <svg
+                width="12"
+                height="12"
+                viewBox="0 0 14 14"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.2"
+              >
+                <path d="M1 7s2.5-4 6-4 6 4 6 4-2.5 4-6 4-6-4-6-4z" />
+                <line x1="2" y1="2" x2="12" y2="12" />
+              </svg>
+            )}
+          </IconButton>
+        </div>
       </div>
 
       {/* Expanded settings */}
@@ -406,80 +434,13 @@ function LayerRow({
         <div
           style={{
             padding: "6px 8px 12px 24px",
-            background: active ? "var(--bg-active)" : "rgba(0,0,0,0.15)",
+            // The same when active: small words are too faint on --bg-active.
+            background: "rgba(0,0,0,0.15)",
             display: "flex",
             flexDirection: "column",
             gap: "6px",
           }}
         >
-          {/* Objects on this layer */}
-          {layerObjects.length > 0 && (
-            <div style={{ marginBottom: "2px" }}>
-              <div
-                style={{
-                  fontSize: "9px",
-                  color: "var(--text-muted)",
-                  textTransform: "uppercase",
-                  letterSpacing: "0.3px",
-                  marginBottom: "4px",
-                }}
-              >
-                Objects ({layerObjects.length})
-              </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: "1px" }}>
-                {layerObjects.map((obj) => (
-                  <button
-                    key={obj.id}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (e.shiftKey) {
-                        addToSelection(obj.id);
-                      } else {
-                        setSelectedIds([obj.id]);
-                      }
-                    }}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: "6px",
-                      padding: "3px 6px",
-                      fontSize: "10px",
-                      background: selectedSet.has(obj.id) ? "rgba(74,144,226,0.15)" : "transparent",
-                      border: "none",
-                      color: selectedSet.has(obj.id)
-                        ? "var(--text-primary)"
-                        : "var(--text-secondary)",
-                      cursor: "pointer",
-                      borderRadius: "var(--radius-sm)",
-                      textAlign: "left",
-                      width: "100%",
-                    }}
-                  >
-                    <span
-                      style={{
-                        flex: 1,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {obj.name}
-                    </span>
-                    <span
-                      style={{
-                        fontSize: "8px",
-                        color: "var(--text-muted)",
-                        textTransform: "uppercase",
-                      }}
-                    >
-                      {obj.type}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
           {/* Material Preset Quick-Apply */}
           <PresetQuickApply layer={layer} onUpdate={onManualUpdate} />
 
@@ -513,7 +474,7 @@ function LayerRow({
                       slide.token()
                     )
                   }
-                  style={{ flex: 1, accentColor: "var(--accent-warm)" }}
+                  style={{ flex: 1, minWidth: 0, accentColor: "var(--accent)" }}
                 />
                 <NumberField
                   label={`${layer.name} power`}
@@ -529,39 +490,41 @@ function LayerRow({
               </div>
             </SettingRow>
 
-            {/* Min Power */}
-            <SettingRow label="Min Pwr">
-              <div
-                style={{ display: "flex", alignItems: "center", gap: "4px", width: "100%" }}
-                title={powerMinHint(layer.power)}
-              >
-                <input
-                  type="range"
-                  min="0"
-                  max={layer.power}
-                  value={Math.min(layer.powerMin, layer.power)}
-                  {...slide.ends}
-                  onChange={(e) =>
-                    onManualUpdate(
-                      { powerMin: clampPowerMin(layer.power, Number(e.target.value)) },
-                      slide.token()
-                    )
-                  }
-                  style={{ flex: 1, accentColor: "var(--accent-warm)" }}
-                />
-                <NumberField
-                  label={`${layer.name} minimum power`}
-                  min={0}
-                  max={layer.power}
-                  value={Math.min(layer.powerMin, layer.power)}
-                  limit={(n) => clampPowerMin(layer.power, n)}
-                  onCommit={(n) => onManualUpdate({ powerMin: n })}
-                  width={42}
-                  side="left"
-                />
-                <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>%</span>
-              </div>
-            </SettingRow>
+            {/* Min Power: only a picture burns with it */}
+            {holdsImage && (
+              <SettingRow label="Min Pwr">
+                <div
+                  style={{ display: "flex", alignItems: "center", gap: "4px", width: "100%" }}
+                  title={powerMinHint(layer.power)}
+                >
+                  <input
+                    type="range"
+                    min="0"
+                    max={layer.power}
+                    value={Math.min(layer.powerMin, layer.power)}
+                    {...slide.ends}
+                    onChange={(e) =>
+                      onManualUpdate(
+                        { powerMin: clampPowerMin(layer.power, Number(e.target.value)) },
+                        slide.token()
+                      )
+                    }
+                    style={{ flex: 1, minWidth: 0, accentColor: "var(--accent)" }}
+                  />
+                  <NumberField
+                    label={`${layer.name} minimum power`}
+                    min={0}
+                    max={layer.power}
+                    value={Math.min(layer.powerMin, layer.power)}
+                    limit={(n) => clampPowerMin(layer.power, n)}
+                    onCommit={(n) => onManualUpdate({ powerMin: n })}
+                    width={42}
+                    side="left"
+                  />
+                  <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>%</span>
+                </div>
+              </SettingRow>
+            )}
 
             {/* Speed */}
             <SettingRow label="Speed">
@@ -601,6 +564,21 @@ function LayerRow({
               </select>
             </SettingRow>
 
+            {/* Kerf */}
+            {layer.mode === "line" && (
+              <KerfSettings
+                key={kerfKey}
+                memory={kerfKey}
+                layer={layer}
+                onUpdate={onManualUpdate}
+              />
+            )}
+            {layer.mode === "fillLine" && (
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                Kerf isn&apos;t applied to this layer&apos;s outline.
+              </div>
+            )}
+
             {/* Fill-specific settings */}
             {(layer.mode === "fill" ||
               layer.mode === "offsetFill" ||
@@ -624,25 +602,29 @@ function LayerRow({
 
                 {(layer.mode === "fill" || layer.mode === "fillLine") && (
                   <>
-                    <SettingRow label="Dither">
-                      <select
-                        value={layer.dither}
-                        onChange={(e) =>
-                          onManualUpdate({ dither: e.target.value as Layer["dither"] })
-                        }
-                        style={selectStyle}
-                      >
-                        <option value="threshold">Threshold</option>
-                        <option value="ordered">Ordered</option>
-                        <option value="floydSteinberg">Floyd-Steinberg</option>
-                        <option value="jarvis">Jarvis</option>
-                        <option value="stucki">Stucki</option>
-                        <option value="grayscale">Grayscale</option>
-                        <option value="newsprint">Newsprint (Halftone)</option>
-                      </select>
-                    </SettingRow>
+                    {/* Dither, its two halftone settings and Curve: only the
+                        picture engine (image_gcode_gen.rs) reads them. */}
+                    {holdsImage && (
+                      <SettingRow label="Dither">
+                        <select
+                          value={layer.dither}
+                          onChange={(e) =>
+                            onManualUpdate({ dither: e.target.value as Layer["dither"] })
+                          }
+                          style={selectStyle}
+                        >
+                          <option value="threshold">Threshold</option>
+                          <option value="ordered">Ordered</option>
+                          <option value="floydSteinberg">Floyd-Steinberg</option>
+                          <option value="jarvis">Jarvis</option>
+                          <option value="stucki">Stucki</option>
+                          <option value="grayscale">Grayscale</option>
+                          <option value="newsprint">Newsprint (Halftone)</option>
+                        </select>
+                      </SettingRow>
+                    )}
 
-                    {layer.dither === "newsprint" && (
+                    {holdsImage && layer.dither === "newsprint" && (
                       <>
                         <SettingRow label="Cell Size">
                           <div
@@ -738,26 +720,30 @@ function LayerRow({
                     </SettingRow>
 
                     {/* Power Curve */}
-                    <SettingRow label="Curve">
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, width: "100%" }}>
-                        <PowerCurveThumbnail points={layer.powerCurve ?? defaultCurve} />
-                        <button
-                          onClick={() => setCurveEditorOpen(true)}
-                          style={{
-                            padding: "3px 8px",
-                            fontSize: 10,
-                            background: "var(--bg-input)",
-                            border: "1px solid var(--border)",
-                            borderRadius: "var(--radius-sm)",
-                            color: "var(--text-secondary)",
-                            cursor: "pointer",
-                            flexShrink: 0,
-                          }}
+                    {holdsImage && (
+                      <SettingRow label="Curve">
+                        <div
+                          style={{ display: "flex", alignItems: "center", gap: 6, width: "100%" }}
                         >
-                          Edit
-                        </button>
-                      </div>
-                    </SettingRow>
+                          <PowerCurveThumbnail points={layer.powerCurve ?? defaultCurve} />
+                          <button
+                            onClick={() => setCurveEditorOpen(true)}
+                            style={{
+                              padding: "3px 8px",
+                              fontSize: 10,
+                              background: "var(--bg-input)",
+                              border: "1px solid var(--border)",
+                              borderRadius: "var(--radius-sm)",
+                              color: "var(--text-secondary)",
+                              cursor: "pointer",
+                              flexShrink: 0,
+                            }}
+                          >
+                            Edit
+                          </button>
+                        </div>
+                      </SettingRow>
+                    )}
 
                     <SettingRow label="Scan Angle">
                       <NumberField
@@ -809,6 +795,7 @@ function LayerRow({
               <ToggleChip
                 label="Air Assist"
                 active={layer.airAssist}
+                unused
                 onClick={() => onManualUpdate({ airAssist: !layer.airAssist })}
               />
               <ToggleChip
@@ -819,6 +806,7 @@ function LayerRow({
               <ToggleChip
                 label="Lock"
                 active={layer.locked}
+                unused
                 onClick={() => onManualUpdate({ locked: !layer.locked })}
               />
               {(layer.mode === "fill" || layer.mode === "fillLine") && (
@@ -837,7 +825,7 @@ function LayerRow({
               )}
             </div>
             <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-              Kerf doesn&apos;t use Air Assist or Lock yet.
+              Air Assist and Lock do nothing yet. Kerf won&apos;t turn the air pump on.
             </div>
 
             {/* Advanced settings */}
@@ -853,6 +841,8 @@ function LayerRow({
               />
             )}
           </>
+
+          {shapes.length > 0 && <ObjectList shapes={shapes} />}
 
           {/* Power Curve Editor Modal */}
           <PowerCurveEditor
@@ -870,8 +860,97 @@ function LayerRow({
   );
 }
 
+/** The shapes on a layer, closed at first and last in the row, so that a long
+ *  list never pushes the settings away. A shape inside a group selects the
+ *  whole group, as a click on the canvas does. */
+function ObjectList({ shapes }: { shapes: LayerShape[] }) {
+  const [open, setOpen] = useState(false);
+  const selectedSet = useStore((s) => s.selectedSet);
+  const setSelectedIds = useStore((s) => s.setSelectedIds);
+  const addToSelection = useStore((s) => s.addToSelection);
+  return (
+    <div>
+      <button
+        onClick={() => setOpen(!open)}
+        aria-expanded={open}
+        style={{
+          background: "none",
+          border: "none",
+          color: "var(--text-secondary)",
+          fontSize: "var(--text-xs)",
+          cursor: "pointer",
+          minHeight: "24px",
+          padding: "2px 0",
+        }}
+      >
+        <span aria-hidden="true">{open ? "\u25BC" : "\u25B6"}</span> Objects ({shapes.length})
+      </button>
+      {open && (
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: "1px",
+            maxHeight: "160px",
+            overflowY: "auto",
+          }}
+        >
+          {shapes.map((shape) => {
+            const selected = selectedSet.has(shape.ownerId);
+            return (
+              <button
+                key={shape.key}
+                onClick={(e) => {
+                  if (e.shiftKey) addToSelection(shape.ownerId);
+                  else setSelectedIds([shape.ownerId]);
+                }}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "6px",
+                  padding: "3px 6px",
+                  // Full height each: without it a long list squeezes its rows.
+                  flexShrink: 0,
+                  fontSize: "10px",
+                  background: selected ? "rgba(74,144,226,0.15)" : "transparent",
+                  border: "none",
+                  color: selected ? "var(--text-primary)" : "var(--text-secondary)",
+                  cursor: "pointer",
+                  borderRadius: "var(--radius-sm)",
+                  textAlign: "left",
+                  width: "100%",
+                }}
+              >
+                <span
+                  style={{
+                    flex: 1,
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {shape.name}
+                </span>
+                <span
+                  style={{
+                    fontSize: "8px",
+                    color: "var(--text-muted)",
+                    textTransform: "uppercase",
+                  }}
+                >
+                  {shape.type}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** Line overlay settings for fillLine mode. Shows power/speed/passes for the
- *  perimeter cut pass. interval is intentionally absent (line mode ignores it). */
+ *  perimeter cut pass. Interval and Min Pwr are left out: an outline uses neither. */
 function LineOverlaySettings({
   name,
   overlay,
@@ -924,7 +1003,7 @@ function LineOverlaySettings({
             onChange={(e) =>
               onUpdate(withPowerClamp(Number(e.target.value), ov.powerMin), slide.token())
             }
-            style={{ flex: 1, accentColor: "var(--accent-warm)" }}
+            style={{ flex: 1, minWidth: 0, accentColor: "var(--accent)" }}
           />
           <NumberField
             label={`${name} line pass power`}
@@ -933,37 +1012,6 @@ function LineOverlaySettings({
             value={ov.power}
             limit={percent}
             onCommit={(n) => onUpdate(withPowerClamp(n, ov.powerMin))}
-            width={42}
-            side="left"
-          />
-          <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>%</span>
-        </div>
-      </SettingRow>
-
-      {/* Min Power */}
-      <SettingRow label="Min Pwr">
-        <div
-          style={{ display: "flex", alignItems: "center", gap: "4px", width: "100%" }}
-          title={powerMinHint(ov.power)}
-        >
-          <input
-            type="range"
-            min="0"
-            max={ov.power}
-            value={Math.min(ov.powerMin, ov.power)}
-            {...slide.ends}
-            onChange={(e) =>
-              onUpdate({ powerMin: clampPowerMin(ov.power, Number(e.target.value)) }, slide.token())
-            }
-            style={{ flex: 1, accentColor: "var(--accent-warm)" }}
-          />
-          <NumberField
-            label={`${name} line pass minimum power`}
-            min={0}
-            max={ov.power}
-            value={Math.min(ov.powerMin, ov.power)}
-            limit={(n) => clampPowerMin(ov.power, n)}
-            onCommit={(n) => onUpdate({ powerMin: n })}
             width={42}
             side="left"
           />
@@ -997,6 +1045,185 @@ function LineOverlaySettings({
   );
 }
 
+const KERF_SIDES: ReadonlyArray<[KerfSide, string]> = [
+  ["outside", "Outside"],
+  ["inside", "Inside"],
+  ["off", "Off"],
+];
+
+/** The last width each layer had while Kerf has been running. A layer stores 0
+ *  for Off, so this is how a side brings its width back. */
+const lastKerfWidth = new Map<string, number>();
+
+/** Which side the kerf goes, and the full width as measured. The layer keeps
+ *  one number, mm per edge, which says both. A side picked before there is a
+ *  width is kept on screen only and changes no cut. */
+function KerfSettings({
+  layer,
+  memory,
+  onUpdate,
+}: {
+  layer: Layer;
+  /** The layer's name in `lastKerfWidth`. */
+  memory: string;
+  onUpdate: (partial: Partial<Layer>, token?: object) => void;
+}) {
+  const stored = layer.kerfOffset ?? 0;
+  // Shown only while the stored number is 0. The ref is for handlers: a press
+  // with no pointer can store the box's number and reach a side button before
+  // the panel is drawn again.
+  const [picked, setPicked] = useState<KerfSide>("off");
+  const latest = useRef(picked);
+  const side = stored === 0 ? picked : kerfSide(stored);
+  // Tied to the number it was said about, like the box's own line.
+  const [note, setNote] = useState<{ text: string; at: number } | null>(null);
+  const trip = useRef<{ token: object; ends: [number, number] } | null>(null);
+  const offButton = useRef<HTMLButtonElement>(null);
+  const inBox = useRef(false);
+
+  useEffect(() => {
+    if (stored !== 0) lastKerfWidth.set(memory, kerfWidth(stored));
+  }, [stored, memory]);
+
+  // Off, by undo as well, turns the box off. A person who was in it goes to the
+  // Off button, not to nowhere.
+  useLayoutEffect(() => {
+    if (side !== "off" || !inBox.current) return;
+    inBox.current = false;
+    offButton.current?.focus();
+  }, [side]);
+
+  const now = () => {
+    const offset = useStore.getState().layers.find((l) => l.index === layer.index)?.kerfOffset ?? 0;
+    return { offset, side: offset === 0 ? latest.current : kerfSide(offset) };
+  };
+
+  const put = (next: KerfSide, from: number, to: number, said?: string, token?: object) => {
+    // Once a number is stored it speaks for itself, so an undo back to 0 shows Off.
+    latest.current = to === 0 ? next : "off";
+    setPicked(latest.current);
+    setNote(said ? { text: said, at: to } : null);
+    if (to !== from) onUpdate({ kerfOffset: to }, token);
+  };
+
+  const pickSide = (next: KerfSide) => {
+    const was = now();
+    if (next === was.side) return;
+    if (was.offset !== 0) lastKerfWidth.set(memory, kerfWidth(was.offset));
+    // The box goes away with whatever was in it, so START must not wait on it.
+    if (next === "off") releaseStartHold();
+    const width = lastKerfWidth.get(memory) ?? 0;
+    const to = kerfOffsetFrom(next, width);
+    // There and back is one undo step, and any other side is a new one.
+    if (!trip.current?.ends.includes(was.offset) || !trip.current.ends.includes(to)) {
+      trip.current = { token: {}, ends: [was.offset, to] };
+    }
+    const back =
+      was.offset === 0 && to !== 0
+        ? `The width is back at ${width} mm, the last one this layer had.`
+        : undefined;
+    put(next, was.offset, to, back, trip.current.token);
+  };
+
+  const enterWidth = (width: number) => {
+    const was = now();
+    put(was.side, was.offset, kerfOffsetFrom(was.side, width));
+  };
+
+  const edge = Math.abs(stored);
+  const effect =
+    side === "off"
+      ? "Shapes are cut on the line. Choose Outside or Inside to use a kerf."
+      : stored === 0
+        ? "Type the kerf width. Until then, shapes are cut on the line."
+        : side === "outside"
+          ? `Each edge moves out ${edge} mm. Holes in these shapes grow too.`
+          : `Each edge moves in ${edge} mm. For a layer that holds only holes or slots.`;
+
+  return (
+    <>
+      <SettingRow label="Kerf">
+        <div
+          role="group"
+          aria-label={`${layer.name} kerf side`}
+          style={{ display: "flex", gap: "4px" }}
+        >
+          {KERF_SIDES.map(([value, word]) => {
+            const chosen = value === side;
+            return (
+              <button
+                key={value}
+                ref={value === "off" ? offButton : undefined}
+                aria-pressed={chosen}
+                onClick={() => pickSide(value)}
+                style={{
+                  minHeight: "24px",
+                  padding: "2px 8px",
+                  fontSize: "var(--text-xs)",
+                  fontWeight: chosen ? 600 : 400,
+                  cursor: "pointer",
+                  borderRadius: "var(--radius-sm)",
+                  border: `1px solid ${chosen ? "var(--accent)" : "var(--border-control)"}`,
+                  background: chosen ? "var(--accent-bg)" : "transparent",
+                  color: chosen ? "var(--accent-text)" : "var(--text-secondary)",
+                }}
+              >
+                {word}
+              </button>
+            );
+          })}
+        </div>
+      </SettingRow>
+      <SettingRow label="Kerf width (measured)">
+        <div
+          onChange={() => setNote(null)}
+          onFocus={() => {
+            inBox.current = true;
+          }}
+          onBlur={() => {
+            inBox.current = false;
+          }}
+          style={{ display: "flex", alignItems: "center", gap: "4px" }}
+        >
+          {side === "off" ? (
+            <input
+              type="text"
+              disabled
+              value=""
+              aria-label={`${layer.name} kerf width (measured)`}
+              style={{ ...inputStyle, width: "50px", minHeight: "24px", background: "transparent" }}
+            />
+          ) : (
+            <NumberField
+              label={`${layer.name} kerf width (measured)`}
+              min={0}
+              max={4}
+              step={0.01}
+              value={kerfWidth(stored)}
+              refuse={(n) => {
+                if (n < 0) setNote({ text: "Pick Inside instead of a minus number.", at: stored });
+                return n < 0;
+              }}
+              limit={(n) => Math.min(4, n)}
+              onCommit={enterWidth}
+              width={50}
+              side="left"
+            />
+          )}
+          <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>mm</span>
+        </div>
+      </SettingRow>
+      <div
+        aria-live="polite"
+        style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}
+      >
+        {note?.at === stored && <div>{note.text}</div>}
+        <div>{effect}</div>
+      </div>
+    </>
+  );
+}
+
 function AdvancedSettings({
   layer,
   onUpdate,
@@ -1005,6 +1232,11 @@ function AdvancedSettings({
   onUpdate: (partial: Partial<Layer>) => void;
 }) {
   const [showAdv, setShowAdv] = useState(false);
+  // The engine's own rule (gcode_gen.rs): with both perforation lengths set, it
+  // perforates and leaves the tabs out.
+  const perforated = layer.perforationCut > 0 && layer.perforationSkip > 0;
+  const tabsStyle = { opacity: perforated ? 0.4 : 1 };
+  const tabsNote = perforated ? "Perforation is on, so tabs are ignored." : undefined;
   return (
     <div>
       <button
@@ -1025,21 +1257,6 @@ function AdvancedSettings({
         <div style={{ display: "flex", flexDirection: "column", gap: "4px", marginTop: "4px" }}>
           {layer.mode === "line" && (
             <>
-              <SettingRow label="Kerf">
-                <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
-                  <NumberField
-                    label={`${layer.name} kerf`}
-                    min={-2}
-                    max={2}
-                    step={0.01}
-                    value={layer.kerfOffset}
-                    limit={(n) => Math.max(-2, Math.min(2, n))}
-                    onCommit={(n) => onUpdate({ kerfOffset: n })}
-                    width={50}
-                  />
-                  <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>mm</span>
-                </div>
-              </SettingRow>
               <SettingRow label="Overcut">
                 <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
                   <NumberField
@@ -1092,6 +1309,8 @@ function AdvancedSettings({
                     limit={atLeastZero}
                     onCommit={(n) => onUpdate({ tabSpacing: n })}
                     width={40}
+                    style={tabsStyle}
+                    title={tabsNote}
                     lineAt={pastRow(76)}
                   />
                   <span style={{ fontSize: "9px", color: "var(--text-muted)" }}>gap</span>
@@ -1103,6 +1322,8 @@ function AdvancedSettings({
                     limit={(n) => Math.max(0.5, n)}
                     onCommit={(n) => onUpdate({ tabWidth: n })}
                     width={35}
+                    style={tabsStyle}
+                    title={tabsNote}
                     lineAt={pastRow(16)}
                   />
                   <span style={{ fontSize: "9px", color: "var(--text-muted)" }}>w</span>
@@ -1118,12 +1339,7 @@ function AdvancedSettings({
                     limit={atLeastZero}
                     onCommit={(n) => onUpdate({ perforationCut: n })}
                     width={40}
-                    style={{ opacity: layer.tabSpacing > 0 ? 0.4 : 1 }}
-                    title={
-                      layer.tabSpacing > 0
-                        ? "Perforation disabled when tabs are active"
-                        : "Cut length"
-                    }
+                    title="Cut length"
                     lineAt={pastRow(84)}
                   />
                   <span style={{ fontSize: "9px", color: "var(--text-muted)" }}>cut</span>
@@ -1136,12 +1352,7 @@ function AdvancedSettings({
                     onCommit={(n) => onUpdate({ perforationSkip: n })}
                     width={35}
                     lineAt={pastRow(28)}
-                    style={{ opacity: layer.tabSpacing > 0 ? 0.4 : 1 }}
-                    title={
-                      layer.tabSpacing > 0
-                        ? "Perforation disabled when tabs are active"
-                        : "Skip length"
-                    }
+                    title="Skip length"
                   />
                   <span style={{ fontSize: "9px", color: "var(--text-muted)" }}>skip</span>
                 </div>
@@ -1246,7 +1457,8 @@ function SettingRow({ label, children }: { label: string; children: React.ReactN
       >
         {label}
       </span>
-      <div style={{ flex: 1 }}>{children}</div>
+      {/* minWidth: a slider's own width would push the units off the panel. */}
+      <div style={{ flex: 1, minWidth: 0 }}>{children}</div>
     </div>
   );
 }
@@ -1254,14 +1466,19 @@ function SettingRow({ label, children }: { label: string; children: React.ReactN
 function ToggleChip({
   label,
   active,
+  unused = false,
   onClick,
 }: {
   label: string;
   active: boolean;
+  /** Stored, but Kerf acts on it nowhere yet, so it never shows the blue that means "on". */
+  unused?: boolean;
   onClick: () => void;
 }) {
+  const lit = active && !unused;
   return (
     <button
+      aria-pressed={active}
       onClick={(e) => {
         e.stopPropagation();
         onClick();
@@ -1273,9 +1490,9 @@ function ToggleChip({
         fontWeight: 600,
         textTransform: "uppercase",
         cursor: "pointer",
-        border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
-        background: active ? "rgba(74,144,226,0.15)" : "transparent",
-        color: active ? "var(--accent)" : "var(--text-muted)",
+        border: `1px solid ${lit ? "var(--accent)" : active ? "var(--border-control)" : "var(--border)"}`,
+        background: lit ? "var(--accent-bg)" : "transparent",
+        color: lit ? "var(--accent-text)" : active ? "var(--text-secondary)" : "var(--text-muted)",
       }}
     >
       {label}
@@ -1285,11 +1502,14 @@ function ToggleChip({
 
 function IconButton({
   onClick,
+  label,
   title,
   active,
   children,
 }: {
   onClick: () => void;
+  /** Stays the same in both states; aria-pressed says which one it is in. */
+  label: string;
   title: string;
   active: boolean;
   children: React.ReactNode;
@@ -1301,13 +1521,15 @@ function IconButton({
         onClick();
       }}
       title={title}
+      aria-label={label}
+      aria-pressed={active}
       style={{
         background: "none",
         border: "none",
         color: active ? "var(--text-secondary)" : "var(--text-muted)",
         cursor: "pointer",
-        padding: "1px",
         lineHeight: 1,
+        ...targetStyle,
       }}
     >
       {children}

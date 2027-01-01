@@ -250,3 +250,37 @@ describe("fix pass: palette row wiring, backdrop close, close-before-run", () =>
     expect(useStore.getState().openDialogs.has("shortcuts")).toBe(false);
   });
 });
+
+describe("the order rows move the whole selection in one undo step", () => {
+  const part = (id: string) => ({
+    id,
+    type: "rectangle" as const,
+    name: id,
+    transform: { x: 0, y: 0, width: 10, height: 10, rotation: 0, scaleX: 1, scaleY: 1 },
+    layerIndex: 0,
+    visible: true,
+    locked: false,
+    fill: null,
+    stroke: "#4a90e2",
+    strokeWidth: 1,
+    opacity: 1,
+  });
+  const order = () => useStore.getState().objects.map((o) => o.id);
+
+  it.each([
+    ["Bring Forward", ["a", "b"], ["c", "a", "b"]],
+    ["Send Backward", ["b", "c"], ["b", "c", "a"]],
+  ])("%s", (label, selected, after) => {
+    render(<MenuBar />);
+    for (const id of ["a", "b", "c"]) useStore.getState().addObject(part(id));
+    useStore.getState().setSelectedIds(selected);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Arrange" }));
+    const row = screen
+      .getAllByRole("menuitem")
+      .find((b) => b.querySelector("span")?.textContent === label)!;
+    fireEvent.click(row);
+    expect(order()).toEqual(after);
+    useStore.getState().undo();
+    expect(order()).toEqual(["a", "b", "c"]);
+  });
+});

@@ -118,6 +118,10 @@ export interface AppState {
   machinePosition: { x: number; y: number; z: number };
   grblSValueMax: number;
   grblLaserMode: boolean;
+  /** The machine last reported laser mode on ($32=1) but no power scale ($30)
+   *  above 0. `grblLaserMode` is then false because of `$30`, so nothing on
+   *  screen may say laser mode is off. Written only by the settings read-back. */
+  powerScaleUnread: boolean;
   grblAccelX: number;
   grblAccelY: number;
   grblMaxFeedRateX: number; // $110 — 0 = unknown (not yet connected/parsed)
@@ -127,6 +131,7 @@ export interface AppState {
   setMachinePosition: (pos: { x: number; y: number; z: number }) => void;
   setGrblSValueMax: (v: number) => void;
   setGrblLaserMode: (v: boolean) => void;
+  setPowerScaleUnread: (v: boolean) => void;
   setGrblAccel: (x: number, y: number) => void;
   setGrblMaxFeedRate: (x: number, y: number) => void;
 
@@ -151,11 +156,23 @@ export interface AppState {
   trustObserved: boolean; // native: a barrier observation is current (observedSeq present)
   basisSeq: number | null; // the observation's snapshot seq: a jog's `jogBasis`
   basisPosition: { x: number; y: number; z: number } | null; // the observation's MPos: the clip's position
+  /** Whether this machine homes (`$22`), as native read it on this connection.
+   *  "unread" is not "off". Unlike `grblHoming`, it never outlives a connection. */
+  homingSetting: "on" | "off" | "unread";
+  /** native: the machine is locked by Kerf's own reset and nothing else. */
+  resetLock: boolean;
   setTrust: (p: Partial<TrustScalars>) => void;
 
   // Work coordinate offset (WCO from GRBL status reports)
   workCoordOffset: { x: number; y: number };
   setWorkCoordOffset: (offset: { x: number; y: number }) => void;
+
+  // The work origin Kerf saw being set, and what is in doubt about it. Runtime
+  // only, never saved; written only by `lib/machine/workOrigin.ts`. The memory is
+  // a stored object, replaced on change.
+  originMemory: OriginMemory | null;
+  originQuestion: OriginQuestion;
+  setOriginState: (memory: OriginMemory | null, question: OriginQuestion) => void;
 
   // B2b: snapshot-derived fields
   positionKind: "machine" | "work" | null; // MPos vs WPos identity, never merged
@@ -168,6 +185,13 @@ export interface AppState {
   setAccessoryFlags: (v: string | null) => void;
   statusStale: boolean; // B2b: true when last valid status is older than 3s
   setStatusStale: (v: boolean) => void;
+  /** Display only: a job has ended and no status report has been accepted since,
+   *  so the stored state is the one from before it. The status displays read
+   *  this; no gate does (`statusStale` is theirs). Set by `setJobRunning`,
+   *  cleared by `setTrust` when it carries a report's `basisSeq`. */
+  statusAwaited: boolean;
+  /** For an ending that keeps `jobRunning` true (drain "unknown"). */
+  markStatusAwaited: () => void;
 
   // The last STOP's outcome, for the job bar. Runtime only, never saved;
   // written only by `lib/machine/stopOutcome.ts`.
@@ -177,6 +201,10 @@ export interface AppState {
   // Workspace verification — true only when $130/$131 were both > 0
   workspaceVerified: boolean;
   setWorkspaceVerified: (v: boolean) => void;
+  // An opened file changed the origin while connected. A settings read knows the
+  // bed size but not the origin, so only the operator's confirmation clears this.
+  originUnchecked: boolean;
+  setOriginUnchecked: (v: boolean) => void;
 
   // Derived: soft limits are actually active (must be checked outside selector)
   // softLimitsActive = grblSoftLimits && grblHoming && machineHomed
@@ -187,6 +215,10 @@ export interface AppState {
   consoleLines: Array<{ text: string; type: "sent" | "received" | "info" | "error" | "warning" }>;
   addConsoleLine: (text: string, type: "sent" | "received" | "info" | "error" | "warning") => void;
   clearConsole: () => void;
+  /** The newest console line when the machine was last connected, or null. The line itself, so
+   *  that the place is kept as older lines fall off. Written only by `markConnection`. */
+  connectMark: AppState["consoleLines"][number] | null;
+  markConnection: () => void;
 
   // G-code / Preview
   gcodeResult: {
@@ -231,6 +263,8 @@ export interface AppState {
   setSerialBusy: (busy: boolean) => void;
 
   // Z-Order
+  /** Move every selected object one place, keeping their own order, as one undo step. */
+  moveSelectionInOrder: (direction: "forward" | "backward") => void;
   moveObjectForward: (id: string) => void;
   moveObjectBackward: (id: string) => void;
   moveObjectToFront: (id: string) => void;
@@ -355,6 +389,29 @@ export function deepCloneObject(obj: DesignObject): DesignObject {
   return clone;
 }
 
+/** - `cleared`: a reset took the work origin, or may have.
+ *  - `beforeHome`: it was set before homing, which moves the zero it was measured
+ *    from. */
+export type OriginQuestion = "cleared" | "beforeHome" | null;
+
+export interface OriginMemory {
+  /** As the machine reported them; null until it has. */
+  x: number | null;
+  y: number | null;
+  /** What x and y are in. "unknown": native had not read `$13=0`. */
+  unit: "mm" | "unknown";
+  /** At least part of it was measured while the machine was not homed. */
+  setUnhomed: boolean;
+  /** What the last origin line did: see `originLine` in `workOrigin.ts`. After a
+   *  `clear`, known numbers are an origin stored in the controller. */
+  line: "set" | "part" | "clear" | "other";
+  /** That line was answered `ok` and no report has given the offset since. */
+  waiting: boolean;
+  /** Native's trust epoch before that line. While the value is not known, a report
+   *  from another one may come from after a reset. */
+  epoch: number | null;
+}
+
 /** The motion-trust scalars `setTrust` writes. */
 export interface TrustScalars {
   trustHomed: boolean;
@@ -363,4 +420,6 @@ export interface TrustScalars {
   trustObserved: boolean;
   basisSeq: number | null;
   basisPosition: { x: number; y: number; z: number } | null;
+  homingSetting: "on" | "off" | "unread";
+  resetLock: boolean;
 }

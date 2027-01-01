@@ -12,6 +12,9 @@
  * - A 30-second drain timeout enters "unknown" state, retains protection,
  *   and never returns "complete."
  * - STOP cancels drain waits and blocks new jobs until the old session settles.
+ * - PAUSE, Disconnect and an alarm event only clear jobRunning. A drain that
+ *   sees it cleared never returns "complete": it returns "alarm" when an alarm
+ *   event cleared it, and "cancelled" otherwise.
  *
  * Keep-awake: the inhibitor remains held through draining/unknown. Release
  * follows confirmed completion or explicit physical-stop acknowledgement,
@@ -20,8 +23,9 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { useStore } from "../../app/store";
-import { invokeMachine } from "./activityLedger";
+import { invokeMachine, stopsPosted } from "./activityLedger";
 import { machineConnection } from "./connection";
+import { jobAlarmEndings } from "./machineStatus";
 import { stopJobBegan } from "./stopOutcome";
 
 /** Outcome of a completed job session. */
@@ -55,6 +59,7 @@ export async function beginJobSession(label: string): Promise<JobSession | null>
   }
 
   // Acquire backend job ID.
+  const stopsAtPress = stopsPosted();
   let jobId: number;
   try {
     jobId = await invokeMachine<number>("serial_job_begin");
@@ -64,10 +69,11 @@ export async function beginJobSession(label: string): Promise<JobSession | null>
     return null;
   }
 
-  const session = new JobSession(jobId, label);
+  const session = new JobSession(jobId, label, stopsAtPress);
   activeSession = session;
-  // Native admitted the job, so an earlier stop's settled line is history.
-  stopJobBegan();
+  // Native admitted the job, so an earlier stop's settled line is history. One pressed while the
+  // job was being opened is this job's own, and its answer stays.
+  if (stopsPosted() === stopsAtPress) stopJobBegan();
   return session;
 }
 
@@ -96,13 +102,21 @@ export class JobSession {
   readonly label: string;
   /** Set to true when STOP cancels this session. */
   private _cancelled = false;
+  /** Jobs ended by an alarm before this one began. */
+  private readonly _alarmsBefore = jobAlarmEndings();
+  /** See `idleSeen`. */
+  private _idleSeen = false;
   /** Resolves when the session is fully settled (complete, unknown, or stopped). */
   private _settledResolve: (() => void) | null = null;
   private _settledPromise: Promise<void>;
 
-  constructor(jobId: number, label: string) {
+  /** STOPs dispatched before the press that asked for this job. Any since then is about it. */
+  readonly stopsAtPress: number;
+
+  constructor(jobId: number, label: string, stopsAtPress: number = stopsPosted()) {
     this.jobId = jobId;
     this.label = label;
+    this.stopsAtPress = stopsAtPress;
     this._settledPromise = new Promise((resolve) => {
       this._settledResolve = resolve;
     });
@@ -119,18 +133,39 @@ export class JobSession {
     return this._cancelled;
   }
 
+  /** The machine itself said Idle after the last line, in a whole report. The drain can
+   *  answer "complete" without one: `drain(false)` stops waiting after 5 s. */
+  get idleSeen(): boolean {
+    return this._idleSeen;
+  }
+
+  private noteIdle(report: string): void {
+    const frame = report.trim();
+    if (frame.endsWith(">") && frame.lastIndexOf("<") === 0) this._idleSeen = true;
+  }
+
+  /** How this job was ended from outside its own stream, or null while it
+   *  still runs. Whatever cleared jobRunning first is the cause: an Alarm the
+   *  controller reports after a PAUSE belongs to the reset. */
+  get endedAs(): "cancelled" | "alarm" | null {
+    if (this._cancelled) return "cancelled";
+    if (useStore.getState().jobRunning) return null;
+    return jobAlarmEndings() > this._alarmsBefore ? "alarm" : "cancelled";
+  }
+
   /**
    * Called by the streaming infrastructure when all lines have been sent/acked
    * but the controller may still be executing (head decelerating, buffered
    * commands in flight). Enters draining phase.
    *
-   * For waitForIdle=false paths (FRAME, material test), this still drains
+   * For waitForIdle=false paths (FRAME), this still drains
    * briefly to confirm the controller is idle, preventing premature "complete."
    *
    * Returns the final outcome after draining.
    */
   async drain(waitForIdle: boolean): Promise<SessionOutcome> {
-    if (this._cancelled) return "cancelled";
+    const endedBefore = this.endedAs;
+    if (endedBefore) return endedBefore;
 
     if (!waitForIdle) {
       // Non-idle-waiting paths: brief confirmation poll (one cycle).
@@ -143,33 +178,43 @@ export class JobSession {
         await new Promise((r) => setTimeout(r, DRAIN_POLL_MS));
         try {
           const report = await machineConnection.getStatusReport();
+          const ended = this.endedAs;
+          if (ended) return ended;
           if (report && /^<Idle/i.test(report)) {
+            this.noteIdle(report);
             return "complete";
           }
         } catch {
           break;
         }
       }
-      // If cancelled during drain, return cancelled.
-      if (this._cancelled) return "cancelled";
       // Brief timeout: still return complete for non-critical paths
-      // (FRAME/material FRAME don't fire the laser in these moves).
-      return "complete";
+      // (FRAME/material FRAME don't fire the laser in these moves), unless the
+      // job was ended during the drain.
+      return this.endedAs ?? "complete";
     }
 
     // Full drain for cutting jobs (waitForIdle=true).
     const deadline = Date.now() + DRAIN_TIMEOUT_MS;
     while (Date.now() < deadline && !this._cancelled) {
       await new Promise((r) => setTimeout(r, DRAIN_POLL_MS));
+      // Before the poll: a stop resets the controller, and the Idle or Alarm
+      // that follows is about the reset, not about this job.
+      const endedWaiting = this.endedAs;
+      if (endedWaiting) return endedWaiting;
       try {
         const report = await machineConnection.getStatusReport();
-        if (this._cancelled) return "cancelled";
-        if (!report) continue;
-        if (/^<Idle/i.test(report)) {
-          return "complete";
-        }
+        // Before the reply's own state, which may already describe a reset.
+        // An ALARM event can come with no status at all, so it decides here.
+        const ended = this.endedAs;
+        if (ended) return ended;
         if (/^<Alarm/i.test(report)) {
           return "alarm";
+        }
+        if (!report) continue;
+        if (/^<Idle/i.test(report)) {
+          this.noteIdle(report);
+          return "complete";
         }
         // Run or Hold — continue polling, controller is still working.
       } catch {
@@ -177,7 +222,8 @@ export class JobSession {
       }
     }
 
-    if (this._cancelled) return "cancelled";
+    const endedLast = this.endedAs;
+    if (endedLast) return endedLast;
 
     // 30s drain timeout: enter "unknown" state. Retain protection (jobRunning
     // stays true, keep-awake stays held). Offer STOP — never return "complete."

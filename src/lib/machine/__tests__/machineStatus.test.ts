@@ -262,6 +262,24 @@ describe("machineStatus.ts — B2b status consumer", () => {
       // WCO should be unchanged — absence means "not sent this time"
       expect(useStore.getState().workCoordOffset).toEqual({ x: 3, y: 4 });
     });
+
+    it("an offset stored before the unit was known to be mm is unknown until the next WCO", () => {
+      const next = (seq: number, wco: GrblSnapshot["wco"]) => {
+        consumeStatusOutcome(makeOutcome(makeSnapshot({ seq, wco, unitsMm: true })));
+        return useStore.getState().workCoordOffset;
+      };
+      useStore.setState({ workCoordOffset: { x: 7.874, y: 0 }, trustUnitsMm: false });
+      expect(next(1, null)).toEqual({ x: NaN, y: NaN });
+      expect(next(2, [200, 0, 0])).toEqual({ x: 200, y: 0 });
+      // Already in mm: a report without WCO keeps it.
+      expect(next(3, null)).toEqual({ x: 200, y: 0 });
+      // The report that settles the unit may carry the offset itself.
+      useStore.setState({ workCoordOffset: { x: 7.874, y: 0 }, trustUnitsMm: false });
+      expect(next(4, [200, 0, 0])).toEqual({ x: 200, y: 0 });
+      // Zero is zero in either unit.
+      useStore.setState({ workCoordOffset: { x: 0, y: 0 }, trustUnitsMm: false });
+      expect(next(5, null)).toEqual({ x: 0, y: 0 });
+    });
   });
 
   // ---- machineStateToStore mapping ----

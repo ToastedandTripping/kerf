@@ -61,6 +61,9 @@ const READY: Partial<AppState> = {
   grblLaserMode: true,
   statusStale: false,
   motionPending: false,
+  // Homing read as off: START refuses a machine whose homing is unread.
+  homingSetting: "off",
+  trustHomed: false,
   stopOutcome: null,
 };
 
@@ -122,6 +125,16 @@ describe.each(["START", "FRAME"])("%s", (label) => {
     fireEvent.mouseDown(button(label), { detail: 1 });
     set({ statusStale: true });
     set({ statusStale: false });
+    fireEvent.click(button(label), { detail: 1 });
+    expect(starts).not.toHaveBeenCalled();
+  });
+
+  it("is not armed again by a right press", () => {
+    render(<JobActionBar />);
+    fireEvent.mouseDown(button(label), { detail: 1 });
+    set({ statusStale: true });
+    set({ statusStale: false });
+    fireEvent.mouseDown(button(label), { button: 2, detail: 1 });
     fireEvent.click(button(label), { detail: 1 });
     expect(starts).not.toHaveBeenCalled();
   });

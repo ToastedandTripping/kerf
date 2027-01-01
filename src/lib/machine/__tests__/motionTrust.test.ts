@@ -66,7 +66,7 @@ function status(
 ) {
   seq++;
   const state = opts.state ?? "Idle";
-  const raw = `<${state}|MPos:${x.toFixed(3)},0.000,0.000|FS:0,0>`;
+  const raw = `<${state}|MPos:${x.toFixed(3)},0.000,0.000|FS:0,0|WCO:0.000,0.000,0.000>`;
   const observedSeq = opts.observedSeq === undefined ? seq : opts.observedSeq;
   return {
     status: raw,
@@ -79,7 +79,7 @@ function status(
       state: state.toLowerCase(),
       positionKind: "MPos",
       position: [x, 0, 0],
-      wco: null,
+      wco: [0, 0, 0],
       feed: 0,
       spindle: 0,
       accessory: "Unknown",
@@ -95,7 +95,7 @@ function status(
   };
 }
 
-const SETTINGS = ["$13=0", "$22=1", "$32=1", "$130=205", "$131=300", "ok"];
+const SETTINGS = ["$13=0", "$22=1", "$30=1000", "$32=1", "$130=205", "$131=300", "ok"];
 
 /** Handlers per command; the default machine answers everything. */
 let handlers: Record<string, (args: Record<string, unknown>) => unknown>;
@@ -372,6 +372,21 @@ describe("T-C4: native refusals", () => {
     );
     expect(consoleTexts().some((t) => t.startsWith("Send failed"))).toBe(false);
     // Provisional revoke: the arrows show HOME at once.
+    expect(jogBlockReason(useStore.getState(), "by")).toBe(JOG_REASON_HOME);
+  });
+
+  it("a jog refused behind a waiting alarm shows both, and reads as refused", async () => {
+    await machineConnection.pollStatus();
+    const refusal = "refused: not-homed: Home the machine ($H) before jogging.";
+    handlers.serial_send = (a) => ({
+      responses: [refusal],
+      drained: ["ALARM:1"],
+      connId: a.conn,
+    });
+    const said = "Not sent: Home the machine ($H) before jogging.";
+    expect(await machineConnection.jog("X", 1)).toBe(said);
+    expect(consoleTexts().slice(-2)).toEqual(["ALARM:1", said]);
+    expect(consoleTexts()).not.toContain(refusal);
     expect(jogBlockReason(useStore.getState(), "by")).toBe(JOG_REASON_HOME);
   });
 

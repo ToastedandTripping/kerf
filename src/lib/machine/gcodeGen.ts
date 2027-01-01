@@ -2,11 +2,21 @@ import { invoke } from "@tauri-apps/api/core";
 import { useStore } from "../../app/store";
 import type { DesignObject, Layer, InternalCutMode } from "../../app/types";
 import { LINE_OVERLAY_DEFAULTS } from "../../app/types";
-import { offsetRingByDistance, composeGroupChild, sampleBezierPath } from "../geometry";
+import {
+  CURVE_CHORD_TOLERANCE_MM,
+  offsetRingByDistance,
+  composeGroupChild,
+  pointsBBox,
+  rotatePathPoint,
+  sampleBezierPath,
+} from "../geometry";
 import { computeOverscan } from "./overscan";
 import { textObjectToPaths } from "../../app/store/geometryActions";
 import { selectGenerationInputs } from "../../app/store/generationInputs";
 import type { GenerationInputs } from "../../app/store/generationInputs";
+import { POWER_SCALE_TEXT } from "./canStartJob";
+import { kerfMiss, kerfWidth } from "../kerfWidth";
+import type { KerfMiss } from "../kerfWidth";
 
 /** Where generateGcode writes its own console lines. The Generate handler
  *  passes a buffer so a discarded generation's lines can be dropped. */
@@ -208,15 +218,22 @@ export { synthesizeFillContour as synthesizeFillContourForTest };
  *  children whose points[] are GROUP-LOCAL) lives in lib/geometry's
  *  composeGroupChild — the ONE function shared with the Viewport renderer, so
  *  the cut can never disagree with the screen. This recursion only owns the
- *  groupId stamping (nearest parent group, for cut-planner affinity). */
+ *  groupId stamping (nearest parent group, for cut-planner affinity) and the
+ *  group's Power Scale, multiplied into every child at every depth. A group's
+ *  scale only ever lowers power: a value over 1 in a damaged file counts as 1. */
 function flattenObjects(objects: DesignObject[], parentGroupId?: string): DesignObject[] {
   const result: DesignObject[] = [];
   for (const obj of objects) {
     if (obj.type === "group" && obj.children) {
+      const groupScale = Math.min(1, obj.powerScale ?? 1);
       for (const child of obj.children) {
-        const expanded = {
+        // An inner group is capped before the outer scale goes in, not after.
+        const ownScale = child.powerScale ?? 1;
+        const childScale = child.type === "group" ? Math.min(1, ownScale) : ownScale;
+        const expanded: DesignObject = {
           ...composeGroupChild(child, obj),
           groupId: obj.id,
+          ...(groupScale !== 1 && { powerScale: childScale * groupScale }),
         };
         result.push(...flattenObjects([expanded], obj.id));
       }
@@ -230,12 +247,277 @@ function flattenObjects(objects: DesignObject[], parentGroupId?: string): Design
 /** Exported for unit testing — do not use in production code outside this module. */
 export { flattenObjects as flattenObjectsForTest };
 
+interface Outline {
+  points: Array<{ x: number; y: number }>;
+  closed: boolean;
+  box: { x: number; y: number; width: number; height: number };
+}
+
+/** The outline of one flattened object as it lies on the bed, or null when it
+ *  has none. A picture's outline is its box. Only used to compare places. */
+function placedOutline(obj: DesignObject): Outline | null {
+  const { x, y, width, height, rotation } = obj.transform;
+  let points: Outline["points"];
+  let closed = true;
+  if (obj.points && obj.points.length >= 2) {
+    closed = obj.closed || false;
+    points = sampleBezierPath(obj.points, closed);
+  } else {
+    const synth = synthesizeFillContour(obj);
+    if (synth) {
+      points = synth.points;
+    } else if (obj.type === "rectangle" || obj.type === "image") {
+      points = [
+        { x, y },
+        { x: x + width, y },
+        { x: x + width, y: y + height },
+        { x, y: y + height },
+      ];
+    } else {
+      return null;
+    }
+  }
+  if (rotation) {
+    points = points.map((p) => rotatePathPoint(p, x + width / 2, y + height / 2, rotation));
+  }
+  return { points, closed, box: pointsBBox(points) };
+}
+
+/** True when `inner` lies inside the closed `outer`. Touching the edge is
+ *  allowed, so a fold line that runs from edge to edge counts, but lying on
+ *  the edge all the way round (the same shape twice) does not. */
+function liesInside(inner: Outline, outer: Outline): boolean {
+  const EDGE = CURVE_CHORD_TOLERANCE_MM;
+  if (!outer.closed || outer.points.length < 3) return false;
+  const a = inner.box;
+  const b = outer.box;
+  if (
+    a.x < b.x - EDGE ||
+    a.y < b.y - EDGE ||
+    a.x + a.width > b.x + b.width + EDGE ||
+    a.y + a.height > b.y + b.height + EDGE
+  ) {
+    return false;
+  }
+
+  let anyWithin = false;
+  const n = inner.points.length;
+  for (let i = 0; i < n; i++) {
+    const p = inner.points[i];
+    const next = i + 1 < n ? inner.points[i + 1] : inner.closed ? inner.points[0] : p;
+    // Each corner, and the middle of the line that leaves it.
+    for (const s of [p, { x: (p.x + next.x) / 2, y: (p.y + next.y) / 2 }]) {
+      let onEdge = false;
+      let within = false;
+      for (let j = 0, k = outer.points.length - 1; j < outer.points.length; k = j++) {
+        const u = outer.points[k];
+        const v = outer.points[j];
+        const dx = v.x - u.x;
+        const dy = v.y - u.y;
+        const len2 = dx * dx + dy * dy;
+        const t =
+          len2 > 0 ? Math.max(0, Math.min(1, ((s.x - u.x) * dx + (s.y - u.y) * dy) / len2)) : 0;
+        if (Math.hypot(s.x - u.x - t * dx, s.y - u.y - t * dy) <= EDGE) {
+          onEdge = true;
+          break;
+        }
+        if (u.y > s.y !== v.y > s.y && s.x < u.x + ((s.y - u.y) * dx) / dy) within = !within;
+      }
+      if (onEdge) continue;
+      if (!within) return false;
+      anyWithin = true;
+    }
+  }
+  return anyWithin;
+}
+
+/** Warnings about a layer order that may free a part before it is finished.
+ *  Words only: the order that is sent never changes.
+ *
+ *  - A line layer before a layer that engraves (fills, or holds a picture, in
+ *    a group or not) warns wherever the shapes lie.
+ *  - A line layer before another line layer, or a Fill + Line outline before
+ *    anything, warns only when a later shape lies inside an outline that is
+ *    already cut. Score before Cut is an ordinary job.
+ *  - It says to drag the later layer up only when some order clears the risk.
+ *    When none does (two layers that would warn either way round, or a longer
+ *    loop), it asks for a separate last layer instead. */
+function layerOrderWarnings(objects: DesignObject[], layers: Layer[]): string[] {
+  const leaves = flattenObjects(objects).filter(
+    (o) => o.visible && (o.type !== "image" || o.imageData)
+  );
+  const steps = layers
+    .filter((layer) => layer.visible && layer.output !== false)
+    .map((layer) => {
+      const own = leaves.filter((o) => o.layerIndex === layer.index);
+      let outlines: Array<{ image: boolean; outline: Outline }> | null = null;
+      return {
+        layer,
+        cuts:
+          (layer.mode === "line" || layer.mode === "fillLine") &&
+          own.some((o) => o.type !== "image"),
+        engraves: own.some((o) => o.type === "image" || layer.mode !== "line"),
+        // Built on first use: most jobs never compare places.
+        outlines: () =>
+          (outlines ??= own.flatMap((o) => {
+            const outline = placedOutline(o);
+            return outline ? [{ image: o.type === "image", outline }] : [];
+          })),
+      };
+    });
+
+  type Step = (typeof steps)[number];
+  const cutsBeforeEngraving = (first: Step, later: Step) =>
+    first.cuts && first.layer.mode === "line" && later.engraves;
+  const cutsAround = (first: Step, later: Step) =>
+    first.cuts &&
+    later
+      .outlines()
+      .some((inner) =>
+        first.outlines().some((outer) => !outer.image && liesInside(inner.outline, outer.outline))
+      );
+  const isRisky = (first: Step, later: Step) =>
+    cutsBeforeEngraving(first, later) || cutsAround(first, later);
+
+  const risky = steps.flatMap((first, i) =>
+    steps
+      .slice(i + 1)
+      .filter((later) => isRisky(first, later))
+      .map((later) => ({ first, later }))
+  );
+  if (risky.length === 0) return [];
+
+  // For each layer, the layers that must run before it, in whatever order they
+  // stand now. A pair on a loop of these cannot be cleared by any order.
+  const mustPrecede = new Map(
+    steps.map((step) => [step, steps.filter((other) => other !== step && isRisky(step, other))])
+  );
+  const allBefore = (step: Step): Set<Step> => {
+    const found = new Set<Step>();
+    const todo = [step];
+    for (const next of todo) {
+      for (const other of mustPrecede.get(next) ?? []) {
+        if (found.has(other)) continue;
+        found.add(other);
+        todo.push(other);
+      }
+    }
+    return found;
+  };
+
+  // The one place that picks the advice for a pair. One of each at most, so a
+  // pair no order can clear never hides one that dragging a layer does clear.
+  type Pair = (typeof risky)[number];
+  let dragEngraving: Pair | null = null;
+  let dragInner: Pair | null = null;
+  let noOrder: Pair | null = null;
+  for (const pair of risky) {
+    if (allBefore(pair.later).has(pair.first)) {
+      noOrder ??= pair;
+    } else if (cutsBeforeEngraving(pair.first, pair.later)) {
+      dragEngraving ??= pair;
+    } else {
+      dragInner ??= pair;
+    }
+  }
+
+  const drag = ({ first, later }: Pair) =>
+    `Drag "${later.layer.name}" above "${first.layer.name}" to prevent this.`;
+  const risk = ({ first, later }: Pair) =>
+    `Warning: layer "${first.layer.name}" runs before layer "${later.layer.name}", ` +
+    (cutsBeforeEngraving(first, later)
+      ? "which engraves. If an outline "
+      : `and a shape on "${later.layer.name}" lies inside an outline on "${first.layer.name}". ` +
+        "If that outline ") +
+    `cuts right through, the part may move before "${later.layer.name}" is done. `;
+
+  const warnings: string[] = [];
+  if (dragEngraving) {
+    warnings.push(
+      "Warning: a Cut/Line layer fires before an Engrave/Fill layer. " +
+        "The part may be freed before engraving completes. " +
+        drag(dragEngraving)
+    );
+  }
+  if (dragInner) warnings.push(risk(dragInner) + drag(dragInner));
+  if (noOrder) {
+    const { first } = noOrder;
+    const loop = steps.filter((s) => allBefore(first).has(s) && allBefore(s).has(first));
+    warnings.push(
+      risk(noOrder) +
+        `No order of these layers clears that: ${loop.map((s) => `"${s.layer.name}"`).join(", ")}. ` +
+        "Give the outline that cuts through a separate Line layer that runs after them." +
+        (loop.some((s) => s.layer.mode === "fillLine")
+          ? " If it is the outline of a Fill + Line layer, set that layer to Fill and put a copy " +
+            "of the shape on the new layer."
+          : "")
+    );
+  }
+  return warnings;
+}
+
+/** What Kerf does with `n` shapes that miss their drawn size, and what comes
+ *  out. No cure is offered: turning kerf off is worse for some of them, and for
+ *  every other shape on the layer. */
+function kerfMissWords(miss: KerfMiss, n: number, layer: Layer): string {
+  const mm = (value: number) => `${Number(value.toFixed(3))} mm`;
+  const one = n === 1;
+  const kerf = mm(kerfWidth(layer.kerfOffset));
+  const wide = miss.kind === "crossed" ? `${mm(miss.drawn)} wide, ` : "";
+  const start =
+    `${n} ${one ? "shape" : "shapes"} on ${layer.name} ${one ? "is" : "are"} ` +
+    `${wide}too small for the ${kerf} kerf set there. `;
+  if (miss.kind === "uncut") {
+    const little =
+      `${start}Almost nothing is left of ${one ? "its outline" : "their outlines"} once the ` +
+      `kerf is taken off, so Kerf won't cut `;
+    // The engine draws the lead lines from whatever is left of the outline. It
+    // leaves them out only when nothing at all is, hence "may".
+    const leads = [layer.leadIn > 0 && "lead-in", layer.leadOut > 0 && "lead-out"].filter(Boolean);
+    return leads.length === 0
+      ? `${little}${one ? "it" : "them"}.`
+      : `${little}${one ? "that outline" : "those outlines"}. ` +
+          `The ${leads.join(" and ")} set there may still burn beside ${one ? "it" : "them"}.`;
+  }
+  const crossed = `${start}${one ? "Its" : "Their"} edges crossed over, so `;
+  if (miss.kind === "wider") {
+    return `${crossed}${one ? "it comes" : "they come"} out wider than drawn.`;
+  }
+  return (
+    `${crossed}they will be cut ${mm(miss.apart)} apart. With a cut ${kerf} wide, ` +
+    `${one ? "it" : "each one"} comes out ${mm(miss.opening)} wide.`
+  );
+}
+
+/** Warnings about shapes an inward kerf cannot bring out at the size drawn, one
+ *  for each layer and each size. Words only: what is sent never changes,
+ *  because existing projects keep their cuts. */
+function kerfWarnings(objects: DesignObject[], layers: Layer[]): string[] {
+  const found = new Map<string, { miss: KerfMiss; layer: Layer; n: number }>();
+  for (const obj of flattenObjects(objects)) {
+    if (!obj.visible || obj.type === "image" || obj.type === "text") continue;
+    // An unknown layer falls back to the first one, as it does when cutting.
+    const layer = layers.find((l) => l.index === obj.layerIndex) || layers[0];
+    if (!layer.visible || layer.output === false) continue;
+    if (layer.mode !== "line" || !(layer.kerfOffset < 0)) continue;
+    const outline = placedOutline(obj);
+    if (!outline?.closed || outline.points.length < 3) continue;
+    const miss = kerfMiss(outline.points, layer.kerfOffset);
+    if (!miss) continue;
+    const key = `${layer.index} ${kerfMissWords(miss, 1, layer)}`;
+    const same = found.get(key);
+    if (same) same.n++;
+    else found.set(key, { miss, layer, n: 1 });
+  }
+  return [...found.values()].map(({ miss, layer, n }) => kerfMissWords(miss, n, layer));
+}
+
 /** Convert store objects to CutObjects for the Rust engine, sorted by layer order */
 function toCutObjects(
   objects: DesignObject[],
   layers: Layer[],
   scanMotion?: { accelerationMmS2: number; rapidMmMin: number } | null
-): { objects: CutObject[]; warnings: string[] } {
+): { objects: CutObject[]; warnings: string[]; mixedGroupPower: boolean } {
   const flat = flattenObjects(objects);
   // Sort by layer array position (cut sequence order).
   // Orphan objects (unknown layerIndex) are clamped to end (layers.length) rather than
@@ -275,6 +557,9 @@ function toCutObjects(
     layer: Layer;
   };
   const groupBuf = new Map<string, GroupEntry>();
+  // A filled group burns as one shape at its first child's power. Splitting it
+  // by power would part a letter from its hole and burn the hole solid.
+  let mixedGroupPower = false;
 
   // F11: locked objects are included in G-code. Locking protects position from
   // accidental edits — it is not an exclusion from the cut job. Use the layer
@@ -311,12 +596,18 @@ function toCutObjects(
       // has a different index.
       const key = `${layer.index}:${obj.groupId}`;
 
-      // Build this contour's sampled path.
-      // Bake child rotation into the points so each child's orientation is
-      // preserved — the coalesced CutObject emits rotation: 0.
+      // Build this contour's outline: sampled points, or the made-up one of an
+      // ellipse. Then bake the child's rotation into it, so each child's
+      // orientation is preserved — the coalesced CutObject emits rotation: 0.
       const contourPaths: CutObject["paths"] = [];
-      if (obj.points && obj.points.length >= 2) {
-        let sampled = sampleBezierPath(obj.points, obj.closed || false);
+      const outline =
+        obj.points && obj.points.length >= 2
+          ? {
+              points: sampleBezierPath(obj.points, obj.closed || false),
+              closed: obj.closed || false,
+            }
+          : synthesizeFillContour(obj);
+      if (outline) {
         const childRot = obj.transform.rotation || 0;
         if (childRot !== 0) {
           const ccx = obj.transform.x + obj.transform.width / 2;
@@ -324,21 +615,13 @@ function toCutObjects(
           const rad = (childRot * Math.PI) / 180;
           const cos = Math.cos(rad);
           const sin = Math.sin(rad);
-          sampled = sampled.map((p) => {
+          outline.points = outline.points.map((p) => {
             const dx = p.x - ccx;
             const dy = p.y - ccy;
             return { x: ccx + dx * cos - dy * sin, y: ccy + dx * sin + dy * cos };
           });
         }
-        contourPaths.push({
-          points: sampled,
-          closed: obj.closed || false,
-        });
-      } else {
-        const synth = synthesizeFillContour(obj);
-        if (synth) {
-          contourPaths.push(synth);
-        }
+        contourPaths.push(outline);
       }
 
       const { x, y, width, height } = obj.transform;
@@ -361,6 +644,7 @@ function toCutObjects(
 
       if (groupBuf.has(key)) {
         const entry = groupBuf.get(key)!;
+        if ((obj.powerScale ?? 1) !== (entry.firstObj.powerScale ?? 1)) mixedGroupPower = true;
         entry.paths.push(...contourPaths);
         entry.minX = Math.min(entry.minX, bx);
         entry.minY = Math.min(entry.minY, by);
@@ -446,10 +730,9 @@ function toCutObjects(
       effectiveMode = "maskFill";
     }
     // E1a: lower to maskFill only when the sharp-rectangle contour branch fired,
-    // matching the rounded-rectangle arm. Not "fill": the Rust fill arm scans
-    // R(+r)*AABB(R(-r)*rect), which burns outside a rotated rectangle; maskFill
-    // rasterizes the 4-point contour and rotates it once. A rectangle carrying
-    // its own points stays fillLine and trips the assertNoFillLine invariant.
+    // matching the rounded-rectangle arm: the fill and the outline cut over it
+    // then come from the same four corners. A rectangle carrying its own points
+    // stays fillLine and trips the assertNoFillLine invariant.
     if (sharpRectContour) {
       effectiveMode = "maskFill";
     }
@@ -630,7 +913,7 @@ function toCutObjects(
   }
 
   assertNoFillLine(result);
-  return { objects: result, warnings };
+  return { objects: result, warnings, mixedGroupPower };
 }
 
 /** Invariant: the Rust engine has no fillLine arm and skips such objects with
@@ -940,6 +1223,18 @@ export async function generateGcode(
           }
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err);
+          // Text that should burn is never left out quietly: the job is
+          // refused, as it is for a failed picture. Text on a hidden or
+          // output-off layer would not burn, so it does not block the job.
+          const layer = inputs.layers.find((l) => l.index === obj.layerIndex) || inputs.layers[0];
+          if (layer.visible && layer.output !== false) {
+            const refusal = new Error(
+              `Text "${obj.name}" would be missing from the job because its font failed to load. ` +
+                `Choose another font, or turn off output for its layer. (${detail})`
+            );
+            (refusal as Error & { cause?: unknown }).cause = err;
+            throw refusal;
+          }
           textConvertWarnings.push(
             `Text object "${obj.name}" could not be converted — font failed to load: ${detail}`
           );
@@ -977,7 +1272,11 @@ export async function generateGcode(
       ? { accelerationMmS2: scanAccel, rapidMmMin: scanRapid }
       : null;
 
-  const { objects: cutObjects, warnings } = toCutObjects(preprocessed, inputs.layers, scanMotion);
+  const {
+    objects: cutObjects,
+    warnings,
+    mixedGroupPower,
+  } = toCutObjects(preprocessed, inputs.layers, scanMotion);
   warnings.push(...textConvertWarnings);
   const layerOrder = new Map(inputs.layers.map((l, pos) => [l.index, pos]));
 
@@ -993,6 +1292,14 @@ export async function generateGcode(
   // Surface warnings for skipped objects in the console panel
   for (const w of warnings) {
     log(w, "info");
+  }
+  if (mixedGroupPower) {
+    log(
+      "Warning: shapes in one filled group have different Power Scale values. " +
+        "The whole group burns at the power of its first shape. " +
+        "Give them the same Power Scale, or put them in separate groups.",
+      "warning"
+    );
   }
 
   // M3 constant-power advisory
@@ -1022,7 +1329,12 @@ export async function generateGcode(
   // A job of only constant-power line layers still warns about NOTHING here,
   // and that is correct: M3 at $32=0 behaves as the operator asked, and the
   // separate constant-power advisory above already speaks to that case.
-  if (!inputs.grblLaserMode) {
+  //
+  // Laser mode on but no usable $30 is a different fault: none of the above is
+  // true then, and every job is affected, because every S value is scaled by it.
+  if (!inputs.grblLaserMode && inputs.powerScaleUnread) {
+    log(`${POWER_SCALE_TEXT} This job was made for $30=${inputs.grblSValueMax}.`, "warning");
+  } else if (!inputs.grblLaserMode) {
     const hasFillLayer = cutObjects.some((obj) => {
       const m = obj.layer.mode;
       return m === "fill" || m === "fillLine" || m === "maskFill" || m === "offsetFill";
@@ -1048,62 +1360,8 @@ export async function generateGcode(
     }
   }
 
-  // WS2: Risky-order warning — if any "line" mode layer position is less than
-  // a later "fill"/"fillLine"/image layer position, warn once. A line cut frees
-  // the part; engraving/filling a freed part usually misregisters.
-  // fillLine layers are internally fine (fill-before-line runs within the layer).
-  // The risk is strictly cross-layer: line-mode layer emitting BEFORE a fill/image layer.
-  {
-    // Collect positions of each output-producing layer by mode
-    const lineModePositions: number[] = [];
-    const engraveModePositions: number[] = [];
-
-    for (const layer of inputs.layers) {
-      if (!layer.visible || layer.output === false) continue;
-      const pos = layerOrder.get(layer.index);
-      if (pos === undefined) continue;
-
-      // Does this layer have any objects?
-      const hasVectorObjs = cutObjects.some((obj) => obj.layerIndex === layer.index);
-      const hasImageObjs = inputs.objects.some(
-        (obj) =>
-          obj.type === "image" &&
-          obj.visible &&
-          obj.imageData &&
-          (inputs.layers.find((l) => l.index === obj.layerIndex) || inputs.layers[0]).index ===
-            layer.index &&
-          (inputs.layers.find((l) => l.index === obj.layerIndex) || inputs.layers[0]).output !==
-            false
-      );
-
-      if (!hasVectorObjs && !hasImageObjs) continue;
-
-      if (layer.mode === "line") {
-        lineModePositions.push(pos);
-      } else {
-        // fill, fillLine, or image layer
-        engraveModePositions.push(pos);
-      }
-    }
-
-    // Also treat any layer position that has images as an engrave position
-    // (already covered by checking layer.mode above since image layers are usually fill/engrave)
-
-    // Warn if ANY line-mode position < ANY engrave/fill/image position
-    // i.e. a cut fires before an engrave that comes after it in layer order
-    const riskyOrder = lineModePositions.some((linePos) =>
-      engraveModePositions.some((engravePos) => linePos < engravePos)
-    );
-
-    if (riskyOrder) {
-      log(
-        "Warning: a Cut/Line layer fires before an Engrave/Fill layer. " +
-          "The part may be freed before engraving completes. " +
-          "Drag the Engrave layer above the Cut layer to prevent this.",
-        "warning"
-      );
-    }
-  }
+  for (const w of layerOrderWarnings(preprocessed, inputs.layers)) log(w, "warning");
+  for (const w of kerfWarnings(preprocessed, inputs.layers)) log(w, "warning");
 
   const sValueMax = inputs.grblSValueMax;
 

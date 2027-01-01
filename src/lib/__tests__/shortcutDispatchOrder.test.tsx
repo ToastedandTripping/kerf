@@ -151,3 +151,46 @@ describe("Ctrl+Shift+V dispatch (flip-vertical, not paste)", () => {
     expect(useStore.getState().undoStack[depth]?.type).toBe("flip");
   });
 });
+
+describe("Page Up and Page Down move every selected part one place", () => {
+  const order = () =>
+    useStore
+      .getState()
+      .objects.map((o) => o.id)
+      .join("");
+
+  function press(pageKey: string, parts: string, selected: string) {
+    render(<ShortcutHarness />);
+    for (const id of parts) useStore.getState().addObject(makeRect(id));
+    useStore.getState().setSelectedIds([...selected]);
+    useStore.setState({ isDirty: false });
+    key({ key: pageKey });
+  }
+
+  it.each([
+    ["neighbours rise past the part above them", "PageUp", "abc", "ab", "cab"],
+    ["however they were selected", "PageUp", "abc", "ba", "cab"],
+    ["three neighbours rise together", "PageUp", "abcde", "abc", "dabce"],
+    ["neighbours sink past the part below them", "PageDown", "abc", "bc", "bca"],
+    ["parts with a gap between them each move one place", "PageUp", "abcd", "ac", "badc"],
+    ["a part already in front stays, the other still rises", "PageUp", "abcd", "bd", "acbd"],
+  ])("%s, and one undo puts it back", (_what, pageKey, parts, selected, after) => {
+    press(pageKey, parts, selected);
+    expect(order()).toBe(after);
+    expect(useStore.getState().selectedIds).toEqual([...selected]);
+
+    useStore.getState().undo();
+    expect(order()).toBe(parts);
+    expect(useStore.getState().undoStack).toHaveLength(0);
+  });
+
+  it.each([
+    ["PageUp", "bc"],
+    ["PageDown", "ab"],
+  ])("%s with the selection already at that end changes nothing", (pageKey, selected) => {
+    press(pageKey, "abc", selected);
+    expect(order()).toBe("abc");
+    expect(useStore.getState().undoStack).toHaveLength(0);
+    expect(useStore.getState().isDirty).toBe(false);
+  });
+});

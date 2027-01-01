@@ -1,5 +1,5 @@
 use base64::Engine;
-use image::{GenericImageView, GrayImage, Luma};
+use image::{DynamicImage, GenericImageView, GrayImage, Luma};
 use imageproc::contrast::adaptive_threshold;
 use imageproc::distance_transform::Norm;
 use imageproc::morphology::{close, open};
@@ -40,6 +40,10 @@ pub struct TraceResult {
     pub path_count: usize,
     pub width_px: u32,
     pub height_px: u32,
+    /// "lightOnTransparent": the art is too light to tell from paper, but it
+    /// has a shape in its transparency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 pub fn trace_image(params: TraceParams) -> Result<TraceResult, String> {
@@ -58,6 +62,26 @@ pub fn trace_image(params: TraceParams) -> Result<TraceResult, String> {
     let (orig_w, orig_h) = img.dimensions();
 
     limits::check_trace_pixels(orig_w as usize, orig_h as usize).map_err(|e| e.to_string())?;
+
+    // Standard and Sketch read brightness, so the picture goes on white first.
+    // Color and "Trace transparency" keep the picture as it is.
+    let by_brightness = params.color_count.is_none() && !params.trace_transparency;
+    // Asked before flattening, which removes the evidence.
+    let hint_possible =
+        by_brightness && params.mode == "standard" && has_solid_and_see_through(&img);
+    let img = if by_brightness {
+        flatten_on_white(img)
+    } else {
+        img
+    };
+    // Light art has nothing dark once it is on white. Asked at full size,
+    // because a reduced preview can fade thin black strokes away. 128 is the
+    // cut a two-tone picture gets whatever the Threshold slider says.
+    let light_art = hint_possible && {
+        let cut = params.threshold.max(128);
+        img.to_luma8().pixels().all(|p| p[0] > cut)
+    };
+    let mut told_nothing_apart = false;
 
     let img = if params.preview_scale < 1.0 {
         let new_w = ((orig_w as f32) * params.preview_scale).max(1.0) as u32;
@@ -225,6 +249,11 @@ pub fn trace_image(params: TraceParams) -> Result<TraceResult, String> {
             }
         }; // closes else { match ... }
 
+        // Asked straight after the threshold, before anything that drops
+        // specks: no ink at all, or with Invert on, ink everywhere.
+        let other = if params.invert { 255 } else { 0 };
+        told_nothing_apart = !binary.pixels().any(|p| p[0] == other);
+
         // Step 4: Morphological cleanup
         let binary = if params.morph_radius > 0 {
             let opened = open(&binary, Norm::LInf, params.morph_radius);
@@ -329,7 +358,41 @@ pub fn trace_image(params: TraceParams) -> Result<TraceResult, String> {
         path_count,
         width_px: orig_w,
         height_px: orig_h,
+        hint: (light_art && told_nothing_apart).then(|| "lightOnTransparent".to_string()),
     })
+}
+
+/// True when some pixels would be traced by "Trace transparency" (alpha over
+/// 128) and some would not.
+fn has_solid_and_see_through(img: &DynamicImage) -> bool {
+    if !img.color().has_alpha() {
+        return false;
+    }
+    let (mut solid, mut see_through) = (false, false);
+    img.pixels().any(|(_, _, p)| {
+        solid |= p[3] > 128;
+        see_through |= p[3] <= 128;
+        solid && see_through
+    })
+}
+
+/// Lay the picture on white, as the engraver does, so a see-through pixel reads
+/// as paper and not as whatever colour is hidden under it. An opaque picture is
+/// handed back untouched; an RGBA one is changed in place.
+fn flatten_on_white(img: DynamicImage) -> DynamicImage {
+    if !img.color().has_alpha() || img.pixels().all(|(_, _, p)| p[3] == 255) {
+        return img;
+    }
+    let mut rgba = img.into_rgba8();
+    for p in rgba.pixels_mut() {
+        let alpha = u32::from(p[3]);
+        for channel in &mut p.0[..3] {
+            let laid = u32::from(*channel) * alpha + 255 * (255 - alpha);
+            *channel = ((laid + 127) / 255) as u8;
+        }
+        p[3] = 255;
+    }
+    DynamicImage::ImageRgba8(rgba)
 }
 
 /// Scale ignore_area to preview resolution, floored to 1 so heavy downscale never
@@ -1379,6 +1442,394 @@ mod tests {
             "Binary trace should produce at most 2 colors, got {:?}",
             colors
         );
+    }
+
+    // ─── Base recording: opaque and alpha-route traces must not move ─────────
+    //
+    // tests/trace/base_traces.json was recorded from the tracer as it stood
+    // before transparency was handled, and is not regenerated. With
+    // KERF_RECORD_TRACES set, `base_traces_unchanged` writes the file; without
+    // it, it compares the SVG text byte for byte.
+    //
+    // A pass says these six inputs trace exactly as they did then, on this
+    // platform. It says nothing about other pictures or settings (there is no
+    // Adaptive, Invert or Color case) or about G-code. Another platform's maths
+    // library could move a last digit, which would show here as a failure.
+
+    const BASE_TRACES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/trace/base_traces.json");
+
+    #[derive(Serialize, Deserialize)]
+    struct Recorded {
+        svg: String,
+        path_count: usize,
+        width_px: u32,
+        height_px: u32,
+    }
+
+    /// A ring, a dark square, a mid-grey block and a pale block on white.
+    /// Returns the region number and its colour.
+    fn scene(x: u32, y: u32) -> (usize, [u8; 3]) {
+        let (dx, dy) = (x as i32 - 24, y as i32 - 32);
+        let d2 = dx * dx + dy * dy;
+        if (81..=324).contains(&d2) {
+            (1, [200, 30, 40])
+        } else if (50..70).contains(&x) && (10..30).contains(&y) {
+            (2, [20, 40, 120])
+        } else if (50..70).contains(&x) && (36..56).contains(&y) {
+            (3, [110, 110, 110])
+        } else if (76..92).contains(&x) && (20..44).contains(&y) {
+            (4, [250, 240, 150])
+        } else {
+            (0, [255, 255, 255])
+        }
+    }
+
+    fn png_b64(img: image::DynamicImage) -> String {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(buf.into_inner())
+        )
+    }
+
+    /// The dialog's Auto preset.
+    fn auto_params(image_data: String) -> TraceParams {
+        TraceParams {
+            filter_speckle: 4,
+            blur_radius: 0.5,
+            smoothness: 0.8,
+            ignore_area: 15,
+            ..base_params(image_data)
+        }
+    }
+
+    fn base_cases() -> Vec<(&'static str, TraceParams)> {
+        let rgb = DynamicImage::ImageRgb8(image::RgbImage::from_fn(96, 64, |x, y| {
+            image::Rgb(scene(x, y).1)
+        }));
+        let gray = DynamicImage::ImageLuma8(rgb.to_luma8());
+        let rgba = DynamicImage::ImageRgba8(rgb.to_rgba8());
+        // See-through background hiding black, then solid and partly solid parts.
+        let see_through = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(96, 64, |x, y| {
+            let (region, [r, g, b]) = scene(x, y);
+            match region {
+                0 => image::Rgba([0, 0, 0, 0]),
+                _ => image::Rgba([r, g, b, [255, 160, 100, 200][region - 1]]),
+            }
+        }));
+        let rgb = png_b64(rgb);
+        vec![
+            ("rgb", auto_params(rgb.clone())),
+            ("gray", auto_params(png_b64(gray))),
+            ("rgba_opaque", auto_params(png_b64(rgba))),
+            (
+                "rgb_half_scale",
+                TraceParams {
+                    preview_scale: 0.5,
+                    ..auto_params(rgb.clone())
+                },
+            ),
+            (
+                "rgb_sketch",
+                TraceParams {
+                    mode: "sketch".to_string(),
+                    ..auto_params(rgb)
+                },
+            ),
+            (
+                "trace_transparency",
+                TraceParams {
+                    trace_transparency: true,
+                    ..auto_params(png_b64(see_through))
+                },
+            ),
+        ]
+    }
+
+    fn record(name: &str, params: TraceParams) -> Recorded {
+        let r = trace_image(params).expect("trace should succeed");
+        assert!(r.path_count > 0, "{name}: an empty trace proves nothing");
+        Recorded {
+            svg: r.svg,
+            path_count: r.path_count,
+            width_px: r.width_px,
+            height_px: r.height_px,
+        }
+    }
+
+    fn read_base() -> std::collections::BTreeMap<String, Recorded> {
+        let text = std::fs::read_to_string(BASE_TRACES).unwrap_or_else(|e| {
+            panic!("no base recording ({e}); see KERF_RECORD_TRACES above this test")
+        });
+        serde_json::from_str(&text).expect("base recording should parse")
+    }
+
+    fn assert_same_trace(name: &str, got: &Recorded, base: &Recorded) {
+        assert_eq!(
+            (got.path_count, got.width_px, got.height_px),
+            (base.path_count, base.width_px, base.height_px),
+            "{name}: contour count or size moved"
+        );
+        assert_eq!(got.svg, base.svg, "{name}: the traced paths moved");
+    }
+
+    #[test]
+    fn base_traces_unchanged() {
+        let got: std::collections::BTreeMap<String, Recorded> = base_cases()
+            .into_iter()
+            .map(|(name, params)| (name.to_string(), record(name, params)))
+            .collect();
+        if std::env::var_os("KERF_RECORD_TRACES").is_some() {
+            let path = std::path::Path::new(BASE_TRACES);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let json = serde_json::to_string_pretty(&got).unwrap();
+            std::fs::write(path, json + "\n").unwrap();
+            return;
+        }
+        let base = read_base();
+        assert!(got.keys().eq(base.keys()), "the recorded cases differ");
+        for (name, trace) in &got {
+            assert_same_trace(name, trace, &base[name]);
+        }
+    }
+
+    // ─── Transparency: the picture goes on white before the threshold ────────
+
+    fn rgba_b64(w: u32, h: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> String {
+        png_b64(DynamicImage::ImageRgba8(image::RgbaImage::from_fn(
+            w,
+            h,
+            |x, y| image::Rgba(pixel(x, y)),
+        )))
+    }
+
+    #[test]
+    fn see_through_letters_survive() {
+        // A black bar with two see-through letters on a see-through background.
+        // Every see-through pixel hides black.
+        let logo = rgba_b64(80, 48, |x, y| {
+            let bar = (8..72).contains(&x) && (8..40).contains(&y);
+            let letter = ((18..30).contains(&x) || (44..58).contains(&x)) && (16..32).contains(&y);
+            [0, 0, 0, if bar && !letter { 255 } else { 0 }]
+        });
+        for preview_scale in [1.0, 0.5] {
+            let r = trace_image(TraceParams {
+                preview_scale,
+                ..base_params(logo.clone())
+            })
+            .expect("trace should succeed");
+            assert_eq!(
+                r.path_count, 3,
+                "scale {preview_scale}: the bar and both letters"
+            );
+        }
+
+        // Thin black columns with see-through gaps that hide white. Laid on
+        // white and then reduced they stay one dark block; reduced first, the
+        // hidden white washes them into stripes.
+        let columns = rgba_b64(80, 48, |x, y| {
+            if (8..72).contains(&x) && (8..40).contains(&y) && (x - 8) % 4 < 3 {
+                [0, 0, 0, 255]
+            } else {
+                [255, 255, 255, 0]
+            }
+        });
+        let r = trace_image(TraceParams {
+            preview_scale: 0.5,
+            ..base_params(columns)
+        })
+        .expect("trace should succeed");
+        assert_eq!(r.path_count, 1, "flattened before the resize");
+    }
+
+    #[test]
+    fn opaque_input_not_flattened() {
+        let rgb =
+            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30])));
+        for img in [
+            rgb.clone(),
+            DynamicImage::ImageLuma8(rgb.to_luma8()),
+            DynamicImage::ImageRgba8(rgb.to_rgba8()),
+        ] {
+            let out = flatten_on_white(img.clone());
+            assert_eq!(out.color(), img.color());
+            assert_eq!(out.as_bytes(), img.as_bytes());
+        }
+    }
+
+    #[test]
+    fn half_transparent_edge() {
+        // Black at alpha 100 lies light on white (155), at alpha 160 dark (95).
+        let pixel = |x: u32, y: u32| match (x, y) {
+            (5..=24, 5..=24) => [0, 0, 0, 100],
+            (35..=54, 5..=24) => [0, 0, 0, 160],
+            (58, 28) => [200, 100, 0, 100],
+            (59, 29) => [7, 8, 9, 255],
+            _ => [0, 0, 0, 0],
+        };
+        let flat = flatten_on_white(DynamicImage::ImageRgba8(image::RgbaImage::from_fn(
+            60,
+            30,
+            |x, y| image::Rgba(pixel(x, y)),
+        )))
+        .into_rgba8();
+        assert_eq!(flat.get_pixel(10, 10).0, [155, 155, 155, 255]);
+        assert_eq!(flat.get_pixel(40, 10).0, [95, 95, 95, 255]);
+        assert_eq!(flat.get_pixel(58, 28).0, [233, 194, 155, 255]);
+        assert_eq!(flat.get_pixel(59, 29).0, [7, 8, 9, 255]);
+        assert_eq!(flat.get_pixel(0, 0).0, [255, 255, 255, 255]);
+
+        let blocks = rgba_b64(60, 30, |x, y| match (x, y) {
+            (58, 28) | (59, 29) => [0, 0, 0, 0],
+            _ => pixel(x, y),
+        });
+        let r = trace_image(base_params(blocks)).expect("trace should succeed");
+        assert_eq!(r.path_count, 1, "only the alpha 160 block falls below 128");
+    }
+
+    #[test]
+    fn trace_transparency_input_unchanged() {
+        let (name, params) = base_cases()
+            .into_iter()
+            .find(|(name, _)| *name == "trace_transparency")
+            .expect("the transparency case");
+        assert_same_trace(name, &record(name, params), &read_base()[name]);
+    }
+
+    #[test]
+    fn hint_only_for_light_art_on_transparency() {
+        let white_art = rgba_b64(40, 40, |x, y| {
+            if (10..30).contains(&x) && (10..30).contains(&y) {
+                [255, 255, 255, 255]
+            } else {
+                [0, 0, 0, 0]
+            }
+        });
+        let speck = rgba_b64(40, 40, |x, y| {
+            let dark = (10..12).contains(&x) && (10..12).contains(&y);
+            [0, 0, 0, if dark { 255 } else { 0 }]
+        });
+        let blank = rgba_b64(40, 40, |_, _| [255, 255, 255, 255]);
+        let nothing = rgba_b64(40, 40, |_, _| [0, 0, 0, 0]);
+        let hint = |params| trace_image(params).expect("trace should succeed").hint;
+
+        assert_eq!(
+            hint(base_params(white_art.clone())).as_deref(),
+            Some("lightOnTransparent")
+        );
+        let specks = trace_image(TraceParams {
+            ignore_area: 15,
+            ..base_params(speck)
+        })
+        .expect("trace should succeed");
+        assert_eq!((specks.path_count, specks.hint), (0, None));
+        assert_eq!(
+            hint(TraceParams {
+                trace_transparency: true,
+                ..base_params(white_art.clone())
+            }),
+            None
+        );
+        assert_eq!(
+            hint(TraceParams {
+                mode: "sketch".to_string(),
+                ..base_params(white_art)
+            }),
+            None
+        );
+        assert_eq!(hint(base_params(blank)), None);
+        assert_eq!(hint(base_params(nothing)), None);
+    }
+
+    /// A 20px square of one colour on a see-through background hiding black.
+    fn square_on_nothing([r, g, b]: [u8; 3]) -> String {
+        rgba_b64(40, 40, move |x, y| {
+            if (10..30).contains(&x) && (10..30).contains(&y) {
+                [r, g, b, 255]
+            } else {
+                [0, 0, 0, 0]
+            }
+        })
+    }
+
+    #[test]
+    fn thin_dark_art_is_never_called_light() {
+        // At a quarter size 1 and 2px black strokes fade above the cut, so the
+        // preview finds no ink. The art is still black.
+        for stroke in [1, 2] {
+            let art = rgba_b64(80, 48, move |x, y| {
+                let on = (8..72).contains(&x) && (8..40).contains(&y) && x % 8 < stroke;
+                [0, 0, 0, if on { 255 } else { 0 }]
+            });
+            let r = trace_image(TraceParams {
+                preview_scale: 0.25,
+                ..base_params(art)
+            })
+            .expect("trace should succeed");
+            assert_eq!((r.path_count, r.hint), (0, None), "{stroke}px strokes");
+        }
+
+        // Dark grey that the brightness range leaves out is dark all the same:
+        // below Low Cutoff, or above a Threshold set very low.
+        for (grey, threshold, threshold_low) in [(30, 128, 50), (60, 10, 0)] {
+            let art = rgba_b64(80, 48, move |x, y| {
+                let on = (8..72).contains(&x) && (8..40).contains(&y);
+                [grey, grey, grey, if on { 255 } else { 0 }]
+            });
+            let r = trace_image(TraceParams {
+                threshold,
+                threshold_low,
+                ..base_params(art)
+            })
+            .expect("trace should succeed");
+            assert_eq!((r.path_count, r.hint), (0, None), "grey {grey}");
+        }
+    }
+
+    #[test]
+    fn inverted_light_art_is_offered_its_shape_too() {
+        let inverted = |colour| {
+            trace_image(TraceParams {
+                invert: true,
+                ..base_params(square_on_nothing(colour))
+            })
+            .expect("trace should succeed")
+        };
+        // White on white, inverted, is one solid page.
+        let light = inverted([255, 255, 255]);
+        assert!(light.path_count > 0, "the solid page");
+        assert_eq!(light.hint.as_deref(), Some("lightOnTransparent"));
+        // Dark art inverts to a page with the art cut out of it.
+        assert_eq!(inverted([0, 0, 0]).hint, None);
+    }
+
+    #[test]
+    fn color_trace_is_not_laid_on_white() {
+        // Color leaves fully see-through pixels out. Laid on white, the
+        // background would be traced as a white shape instead.
+        let see_through = square_on_nothing([255, 0, 0]);
+        let laid_on_white = png_b64(DynamicImage::ImageRgb8(image::RgbImage::from_fn(
+            40,
+            40,
+            |x, y| {
+                if (10..30).contains(&x) && (10..30).contains(&y) {
+                    image::Rgb([255, 0, 0])
+                } else {
+                    image::Rgb([255, 255, 255])
+                }
+            },
+        )));
+        let color = |image_data| {
+            trace_image(TraceParams {
+                color_count: Some(6),
+                ..base_params(image_data)
+            })
+            .expect("trace should succeed")
+        };
+        let kept = color(see_through);
+        assert!(kept.path_count > 0, "the square");
+        assert_ne!(kept.svg, color(laid_on_white).svg);
     }
 
     /// D2: trace_image rejects images exceeding MAX_TRACE_PIXELS.

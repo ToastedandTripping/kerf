@@ -1,6 +1,7 @@
 /**
  * Canvas lane B1: what only the canvas element can show. Pointer capture,
- * pointer ids, the button state, macOS Ctrl+press, right-click and the wheel.
+ * pointer ids, the button state, macOS Ctrl+press, right-click, the wheel and
+ * the pinch.
  *
  * Pixi never finishes initialising here: none of the pointer paths need it.
  * jsdom reports an all-zero canvas rectangle, so with the camera at the origin
@@ -57,6 +58,8 @@ function rect(id: string, x: number, y: number): DesignObject {
     opacity: 1,
   };
 }
+
+const SCROLL_KEY = "kerf-canvas-scroll";
 
 let canvas: HTMLDivElement;
 let root: HTMLElement;
@@ -135,6 +138,7 @@ afterEach(() => {
   });
   cleanup();
   vi.restoreAllMocks();
+  localStorage.removeItem(SCROLL_KEY);
 });
 
 describe("pointer capture", () => {
@@ -352,51 +356,329 @@ describe("Escape removes the marquee box at once", () => {
   });
 });
 
-describe("wheel", () => {
-  function wheel(count: number, deltaX: number, deltaY: number) {
-    const events = Array.from(
-      { length: count },
-      () => new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaX, deltaY })
-    );
-    // One act: nothing re-renders between the events, as in a quick swipe.
+interface Scroll extends WheelEventInit {
+  /** When it happened, in ms. */
+  time?: number;
+}
+
+/** Wheel events in one act: nothing re-renders between them, as in a quick swipe. */
+function wheels(...inits: Scroll[]) {
+  const events = inits.map(({ time = 1000, ...init }) => {
+    const e = new WheelEvent("wheel", { bubbles: true, cancelable: true, ...init });
+    Object.defineProperty(e, "timeStamp", { value: time });
+    return e;
+  });
+  act(() => {
+    for (const e of events) canvas.dispatchEvent(e);
+  });
+  return events;
+}
+
+const times = (count: number, init: Scroll) => Array.from({ length: count }, () => init);
+
+/** One of WebKit's own pinch events. */
+function pinch(phase: "start" | "change" | "end", scale: number, target: Element = canvas) {
+  const e = new MouseEvent(`gesture${phase}`, {
+    bubbles: true,
+    cancelable: true,
+    clientX: 120,
+    clientY: 80,
+  });
+  Object.defineProperty(e, "scale", { value: scale });
+  act(() => {
+    target.dispatchEvent(e);
+  });
+  return e;
+}
+
+/** The Ctrl key itself, which a pinch never presses. */
+function ctrlKey(type: "keydown" | "keyup") {
+  act(() => {
+    document.body.dispatchEvent(new KeyboardEvent(type, { key: "Control", bubbles: true }));
+  });
+}
+
+/** The point of the bed under a client position, in world pixels. */
+function bedPoint(x: number, y: number) {
+  const c = camera();
+  return [(x - c.x) / c.zoom, (y - c.y) / c.zoom];
+}
+
+describe("scrolling moves the view", () => {
+  it("both ways, by exactly the distance, and never zooms", () => {
+    const events = wheels(...times(10, { deltaX: 12, deltaY: 12 }));
+    expect(camera()).toEqual({ x: -120, y: -120, zoom: 1 });
+    expect(events.every((e) => e.defaultPrevented)).toBe(true);
+  });
+
+  it("a plain mouse wheel moves it, and zooms alike with Cmd or Ctrl held", () => {
+    wheels({ deltaY: 100 });
+    expect(camera()).toEqual({ x: 0, y: -100, zoom: 1 });
+    wheels({ deltaY: -40, metaKey: true, time: 2000 });
+    expect(camera().zoom).toBeCloseTo(1.1, 9);
+    ctrlKey("keydown");
+    wheels({ deltaY: -40, ctrlKey: true, time: 3000 });
+    expect(camera().zoom).toBeCloseTo(1.1 ** 2, 9);
+  });
+
+  it("Cmd pressed while a swipe coasts does not turn it into a zoom", () => {
+    wheels({ deltaY: 40 }, { deltaY: 20, metaKey: true, time: 1050 });
+    expect(camera()).toEqual({ x: 0, y: -60, zoom: 1 });
+  });
+
+  it("nor does Ctrl, but a pinch as a Ctrl wheel straight after a swipe zooms", () => {
+    wheels({ deltaY: 40 });
+    ctrlKey("keydown");
+    wheels({ deltaY: 20, ctrlKey: true, time: 1050 });
+    expect(camera()).toEqual({ x: 0, y: -60, zoom: 1 });
+    ctrlKey("keyup");
+    wheels({ deltaY: -10, ctrlKey: true, time: 1100 });
+    expect(camera().zoom).toBeCloseTo(Math.exp(0.1), 9);
+  });
+
+  it("a Ctrl key let go in another window is not taken as still held", () => {
+    ctrlKey("keydown");
     act(() => {
-      for (const e of events) canvas.dispatchEvent(e);
+      window.dispatchEvent(new Event("blur"));
     });
-    return events;
+    wheels({ deltaY: 40 }, { deltaY: -10, ctrlKey: true, time: 1050 });
+    expect(camera().zoom).toBeCloseTo(Math.exp(0.1), 9);
+  });
+
+  it("Cmd let go while a zoom coasts does not turn it into a move", () => {
+    wheels({ deltaY: -25, metaKey: true }, { deltaY: -15, time: 1050 });
+    expect(camera().zoom).toBeCloseTo(1.1, 9);
+    expect(camera().y).toBeCloseTo(0, 9);
+  });
+
+  it("a damaged setting moves it too", () => {
+    localStorage.setItem(SCROLL_KEY, "{zoo");
+    wheels({ deltaY: 30 });
+    expect(camera()).toEqual({ x: 0, y: -30, zoom: 1 });
+  });
+
+  it("the setting flips it at once", () => {
+    localStorage.setItem(SCROLL_KEY, "zoom");
+    wheels({ deltaY: -40 });
+    expect(camera().zoom).toBeCloseTo(1.1, 9);
+    localStorage.setItem(SCROLL_KEY, "move");
+    const { y, zoom } = camera();
+    wheels({ deltaY: 30, time: 2000 });
+    expect(camera().zoom).toBe(zoom);
+    expect(camera().y).toBeCloseTo(y - 30, 9);
+  });
+
+  it("only over the canvas, not over what lies on or beside it", () => {
+    const beside = document.body.appendChild(document.createElement("div"));
+    const over = canvas.parentElement!.appendChild(document.createElement("div"));
+    for (const place of [beside, over]) {
+      const e = new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: 50 });
+      act(() => {
+        place.dispatchEvent(e);
+      });
+      expect(e.defaultPrevented).toBe(false);
+      pinch("start", 1, place);
+      pinch("change", 1.2, place);
+      pinch("end", 1.2, place);
+      place.remove();
+    }
+    expect(camera()).toEqual({ x: 0, y: 0, zoom: 1 });
+  });
+});
+
+describe("a pinch zooms, whatever scrolling does", () => {
+  const TWENTY_UNITS = Math.exp(0.2); // 1.22
+
+  it.each(["move", "zoom"])("as a Ctrl wheel, with scrolling set to %s", (setting) => {
+    localStorage.setItem(SCROLL_KEY, setting);
+    wheels(...times(10, { deltaY: -2, ctrlKey: true }));
+    expect(camera().zoom).toBeCloseTo(TWENTY_UNITS, 9);
+  });
+
+  it.each(["move", "zoom"])("as WebKit's own events, with scrolling set to %s", (setting) => {
+    localStorage.setItem(SCROLL_KEY, setting);
+    pinch("start", 1);
+    pinch("change", 1.1);
+    pinch("change", TWENTY_UNITS);
+    pinch("end", TWENTY_UNITS);
+    expect(camera().zoom).toBeCloseTo(TWENTY_UNITS, 9);
+  });
+
+  it("counts once when both arrive", () => {
+    pinch("start", 1);
+    const [e] = wheels({ deltaY: -10, ctrlKey: true });
+    pinch("change", 1.1);
+    wheels({ deltaY: -10, ctrlKey: true });
+    pinch("change", TWENTY_UNITS);
+    pinch("end", TWENTY_UNITS);
+    expect(e.defaultPrevented).toBe(true);
+    expect(camera().zoom).toBeCloseTo(TWENTY_UNITS, 9);
+  });
+
+  it("a second pinch starts from its own scale, and a Ctrl wheel works again after", () => {
+    pinch("start", 1);
+    pinch("change", 1.2);
+    pinch("end", 1.2, document.body);
+    pinch("start", 1);
+    pinch("change", 1.1);
+    pinch("end", 1.1);
+    expect(camera().zoom).toBeCloseTo(1.2 * 1.1, 9);
+    wheels({ deltaY: -10, ctrlKey: true });
+    expect(camera().zoom).toBeCloseTo(1.2 * 1.1 * Math.exp(0.1), 9);
+  });
+
+  it("never zooms the page, on the canvas or off it", () => {
+    expect(pinch("start", 1).defaultPrevented).toBe(true);
+    expect(pinch("change", 1.1).defaultPrevented).toBe(true);
+    pinch("end", 1.1);
+    expect(pinch("start", 1, document.body).defaultPrevented).toBe(true);
+  });
+
+  it("a scale that is no number changes nothing", () => {
+    pinch("start", 1);
+    for (const bad of [NaN, 0, -1, Infinity]) pinch("change", bad);
+    expect(camera()).toEqual({ x: 0, y: 0, zoom: 1 });
+    pinch("change", 1.1);
+    expect(camera().zoom).toBeCloseTo(1.1, 9);
+  });
+});
+
+it("a pinch that does not say where it is zooms about the middle of the canvas", () => {
+  vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(30, 10, 800, 600));
+  const [x, y] = bedPoint(400, 300);
+  for (const [type, scale] of [
+    ["gesturestart", 1],
+    ["gesturechange", 1.2],
+  ] as const) {
+    const e = Object.assign(new Event(type, { bubbles: true, cancelable: true }), { scale });
+    act(() => {
+      canvas.dispatchEvent(e);
+    });
+  }
+  expect(camera().zoom).toBeCloseTo(1.2, 9);
+  expect(bedPoint(400, 300)[0]).toBeCloseTo(x, 9);
+  expect(bedPoint(400, 300)[1]).toBeCloseTo(y, 9);
+});
+
+describe("a zoom holds the bed point under the pointer", () => {
+  beforeEach(() => {
+    act(() => useStore.setState({ camera: { x: 40, y: -25, zoom: 2 } }));
+  });
+
+  it.each<[string, () => void]>([
+    ["a wheel", () => wheels({ deltaY: -100, metaKey: true, clientX: 120, clientY: 80 })],
+    ["a Ctrl wheel", () => wheels({ deltaY: 15, ctrlKey: true, clientX: 120, clientY: 80 })],
+    [
+      "WebKit's own pinch",
+      () => {
+        pinch("start", 1);
+        pinch("change", 1.2);
+      },
+    ],
+  ])("by %s", (_name, zoom) => {
+    const [x, y] = bedPoint(120, 80);
+    zoom();
+    expect(camera().zoom).not.toBe(2);
+    expect(bedPoint(120, 80)[0]).toBeCloseTo(x, 9);
+    expect(bedPoint(120, 80)[1]).toBeCloseTo(y, 9);
+  });
+});
+
+describe("scroll and pinch during a drag", () => {
+  function scrollAndPinch() {
+    const [e] = wheels(
+      { deltaX: 30, deltaY: 40 },
+      { deltaY: -100, metaKey: true, time: 2000 },
+      { deltaY: -10, ctrlKey: true, time: 3000 }
+    );
+    expect(e.defaultPrevented).toBe(true);
+    pinch("start", 1);
+    pinch("change", 1.2);
   }
 
-  it("a sideways swipe leaves the camera alone and still prevents the default", () => {
-    const events = wheel(10, 12, 0);
+  it("leave the bed where it is under a shape being dragged", () => {
+    load([rect("r", 10, 10)]);
+    press([20, 20]);
+    move([60, 20]);
+    scrollAndPinch();
     expect(camera()).toEqual({ x: 0, y: 0, zoom: 1 });
+    release([60, 20]);
+    expect(get("r").transform.x).toBeCloseTo(50, 9);
+    // The part of the pinch the drag swallowed does not come out afterwards.
+    pinch("change", 1.32);
+    pinch("end", 1.32);
+    expect(camera().zoom).toBeCloseTo(1.1, 9);
+  });
+
+  it.each([
+    "select",
+    "rectangle",
+    "ellipse",
+    "line",
+    "pen",
+    "text",
+    "node",
+    "positionLaser",
+    "measure",
+    "pan",
+  ] as const)("do nothing while a button is held with the %s tool", (tool) => {
+    useTool(tool);
+    press([20, 20]);
+    scrollAndPinch();
+    expect(camera()).toEqual({ x: 0, y: 0, zoom: 1 });
+  });
+
+  it("work again once a text press is let go over its new text box", () => {
+    useTool("text");
+    press([20, 20]);
+    const e = new MouseEvent("pointerup", { bubbles: true });
+    Object.defineProperty(e, "pointerId", { value: 1 });
+    act(() => {
+      root.querySelector("textarea")!.dispatchEvent(e);
+    });
+    wheels({ deltaY: 40 });
+    expect(camera()).toEqual({ x: 0, y: -40, zoom: 1 });
+  });
+
+  it("do nothing during a pan, whose end would overwrite them", () => {
+    useTool("pan");
+    press([20, 20]);
+    scrollAndPinch();
+    expect(camera()).toEqual({ x: 0, y: 0, zoom: 1 });
+  });
+});
+
+describe("wheel, with scrolling set to zoom", () => {
+  beforeEach(() => localStorage.setItem(SCROLL_KEY, "zoom"));
+
+  /** The zoom after this much vertical scrolling. */
+  const zoomOf = (deltaY: number) => 1.1 ** (-deltaY / 40);
+
+  it("a sideways swipe moves the view and never zooms", () => {
+    const events = wheels(...times(10, { deltaX: 12 }));
+    expect(camera()).toEqual({ x: -120, y: 0, zoom: 1 });
     expect(events.every((e) => e.defaultPrevented)).toBe(true);
   });
 
   it("mostly sideways is sideways", () => {
-    wheel(1, 12, -4);
-    expect(camera().zoom).toBe(1);
+    wheels({ deltaX: 12, deltaY: -4 });
+    expect(camera()).toEqual({ x: -12, y: 0, zoom: 1 });
   });
 
   it("20 upward events in one tick are all counted", () => {
-    const events = wheel(20, 0, -4);
-    expect(camera().zoom).toBeCloseTo(1.1 ** 20, 9);
+    const events = wheels(...times(20, { deltaY: -4 }));
+    expect(camera().zoom).toBeCloseTo(zoomOf(-80), 9);
     expect(events.every((e) => e.defaultPrevented)).toBe(true);
   });
 
-  it("mostly vertical still zooms, by the same steps", () => {
-    wheel(1, 3, 12);
-    expect(camera().zoom).toBeCloseTo(0.9, 12);
+  it("mostly vertical still zooms, by its vertical part", () => {
+    wheels({ deltaX: 3, deltaY: 12 });
+    expect(camera().zoom).toBeCloseTo(zoomOf(12), 12);
   });
 
   /** Each step is [deltaX, deltaY, time in ms], delivered in one tick. */
-  function stream(...steps: number[][]) {
-    act(() => {
-      for (const [deltaX, deltaY, at = 1000] of steps) {
-        const e = new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaX, deltaY });
-        Object.defineProperty(e, "timeStamp", { value: at });
-        canvas.dispatchEvent(e);
-      }
-    });
-  }
+  const stream = (...steps: number[][]) =>
+    wheels(...steps.map(([deltaX, deltaY, time]) => ({ deltaX, deltaY, time })));
 
   it.each([
     [
@@ -434,31 +716,24 @@ describe("wheel", () => {
   it("a swipe keeps the axis it settled on", () => {
     // settled as vertical: a sideways drift later on does not stop the zoom
     stream([0, -10], [30, -1]);
-    expect(camera().zoom).toBeCloseTo(1.1 ** 2, 9);
+    expect(camera().zoom).toBeCloseTo(zoomOf(-11), 9);
   });
 
   it("a tie does not settle the axis, so the swipe can still turn out vertical", () => {
     stream([8, 8], [0, -10]);
-    expect(camera().zoom).toBeCloseTo(1.1, 12);
+    expect(camera().zoom).toBeCloseTo(zoomOf(-10), 12);
   });
 
   it("an event with no vertical part never zooms", () => {
     stream([0, -50], [12, 0], [0, 0]);
-    expect(camera().zoom).toBeCloseTo(1.1, 12);
+    expect(camera().zoom).toBeCloseTo(zoomOf(-50), 12);
   });
 
   it("after a pause the next swipe picks its own axis", () => {
     stream([40, 0, 1000], [0, -100, 1100]);
     expect(camera().zoom).toBe(1);
-    stream([0, -100, 1400]);
+    stream([0, -40, 1400]);
     expect(camera().zoom).toBeCloseTo(1.1, 12);
-  });
-
-  it("does nothing during a pan, whose end would overwrite it", () => {
-    useTool("pan");
-    press([20, 20]);
-    stream([0, -100]);
-    expect(camera().zoom).toBe(1);
   });
 });
 

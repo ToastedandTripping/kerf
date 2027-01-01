@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 
 // Must mock before importing modules that use it
 vi.mock("@tauri-apps/api/core", () => {
@@ -14,15 +16,16 @@ vi.mock("@tauri-apps/api/core", () => {
 import { invoke } from "@tauri-apps/api/core";
 import { useStore } from "../../../app/store";
 import { DEFAULT_LAYERS } from "../../../app/types";
-import { getStreamingMode, streamJob } from "../jobStream";
+import { getStreamingMode, pauseJob, streamJob } from "../jobStream";
 import {
   beginJobSession,
+  jobSessionBusy,
   stopActiveSession,
   JobSession,
   _testResetJobSession,
 } from "../jobSession";
 import { machineConnection } from "../connection";
-import { resetStatusConsumer } from "../machineStatus";
+import { consumeStatusOutcome, resetStatusConsumer } from "../machineStatus";
 import { _testResetJobEvidence, bufferedJobLines } from "../lastSentLine";
 import { SerialTraceRecorder } from "../../../lib/machine/__tests__/serialTraceHarness";
 
@@ -921,4 +924,468 @@ describe("spindle-drop evidence during jobs (E3)", () => {
     expect(dropLines()[0]).toContain('Last job line sent: #2 "G1 X1 S500" (the controller');
     expect(dropLines()[0]).not.toContain("approximate");
   });
+});
+
+// ---------------------------------------------------------------------------
+// The end of a job: every line is sent and the head is still cutting what the
+// controller holds. PAUSE and Disconnect reset it there, so the reply that
+// follows is about the reset and must never read as a finished job.
+// ---------------------------------------------------------------------------
+describe("a job ended while its last moves run", () => {
+  const reply = (state: string, events: string[] = []) => ({
+    status: `<${state}|MPos:0.000,0.000,0.000|FS:0,0>`,
+    events,
+  });
+  const ALARM_WORDS =
+    "Job stopped: the controller reported an alarm. Check that the laser is off, then Home or Unlock.";
+
+  /** Answers each status poll of the drain; the argument counts from 1. */
+  let onPoll: (n: number) => unknown;
+  let polls: number;
+  let posted: string[];
+
+  const texts = () => useStore.getState().consoleLines.map((l) => l.text);
+  const stops = () => posted.filter((c) => c === "serial_stop").length;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    mockInvoke.mockReset();
+    localStorage.clear();
+    _testResetJobSession();
+    seedStore();
+    onPoll = () => reply("Run");
+    polls = 0;
+    posted = [];
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      posted.push(cmd);
+      if (cmd === "serial_job_begin") return 1;
+      if (cmd === "serial_send") return { responses: ["ok"], drained: [] };
+      if (cmd === "serial_stream_job") return "complete";
+      if (cmd === "serial_get_status") return onPoll(++polls);
+      if (cmd === "serial_stop") {
+        return { outcome: "confirmed", epochBefore: 1, epochAfter: 2, messages: [] };
+      }
+      return undefined;
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Runs a short job into its drain and returns how it ended, or null
+   *  while it is still going a second later. */
+  async function run(mode: string, waitForIdle = true, gcode = "G1 X1"): Promise<string | null> {
+    localStorage.setItem("streamingMode", mode);
+    const session = (await beginJobSession("Job"))!;
+    let endState: string | null = null;
+    void streamJob(gcode, { label: "Job", session, waitForIdle }).then((r) => {
+      endState = r.endState;
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    return endState;
+  }
+
+  const ENDINGS: [string, () => Promise<void>][] = [
+    ["PAUSE", () => pauseJob()],
+    ["Disconnect", () => machineConnection.disconnect()],
+  ];
+  const CASES = ENDINGS.flatMap(([name, end]) =>
+    ["perLine", "buffered"].map((mode) => [name, mode, end] as const)
+  );
+
+  it.each(CASES)("%s during a poll answered Idle is not complete (%s)", async (_n, mode, end) => {
+    onPoll = () => {
+      void end();
+      return reply("Idle");
+    };
+    expect(await run(mode)).toBe("cancelled");
+    expect(texts()).not.toContain("Job complete");
+    expect(texts().filter((t) => t === "Job cancelled")).toHaveLength(1);
+    expect(stops()).toBe(1);
+  });
+
+  it.each(CASES)("%s between polls is not blamed on an alarm (%s)", async (_n, mode, end) => {
+    // The reset loses position, so the controller answers Alarm from then on.
+    onPoll = (n) => {
+      if (n > 1) return reply("Alarm");
+      setTimeout(() => void end(), 20);
+      return reply("Run");
+    };
+    expect(await run(mode)).toBe("cancelled");
+    expect(texts().some((t) => /reported an alarm|machine alarm/.test(t))).toBe(false);
+    expect(stops()).toBe(1);
+  });
+
+  it.each(ENDINGS)("FRAME: %s during a poll answered Idle is not complete", async (_n, end) => {
+    onPoll = () => {
+      void end();
+      return reply("Idle");
+    };
+    expect(await run("perLine", false)).toBe("cancelled");
+    expect(texts()).not.toContain("Job complete");
+    expect(stops()).toBe(1);
+  });
+
+  it.each(ENDINGS)("FRAME: %s between polls is not complete", async (_n, end) => {
+    onPoll = (n) => {
+      if (n > 1) return reply("Idle");
+      setTimeout(() => void end(), 20);
+      return reply("Run");
+    };
+    expect(await run("perLine", false)).toBe("cancelled");
+    expect(texts()).not.toContain("Job complete");
+  });
+
+  it("Disconnect releases the job at once, so the next START is not refused", async () => {
+    // A request on the closed link is refused, so the drain must not ask again.
+    onPoll = (n) => {
+      if (n > 1) throw new Error("refused: stale-connection: closed");
+      setTimeout(() => void machineConnection.disconnect(), 20);
+      return reply("Run");
+    };
+    await run("perLine");
+    expect(jobSessionBusy()).toBe(false);
+  });
+
+  it("an untouched job still waits through Run and completes on Idle", async () => {
+    onPoll = (n) => reply(n < 3 ? "Run" : "Idle");
+    expect(await run("perLine")).toBe("complete");
+    expect(polls).toBe(3);
+    expect(texts()).toContain("Job complete");
+    expect(stops()).toBe(0);
+  });
+
+  it.each(["perLine", "buffered"])(
+    "an alarm read with the reply ends as an alarm and claims nothing about the beam (%s)",
+    async (mode) => {
+      // The ALARM event clears jobRunning just before the drain sees the reply.
+      onPoll = () => reply("Alarm", ["ALARM:1"]);
+      expect(await run(mode)).toBe("alarm");
+      expect(texts()).toContain(ALARM_WORDS);
+      expect(stops()).toBe(0);
+    }
+  );
+
+  it("an Alarm status with no event ends as an alarm", async () => {
+    onPoll = () => reply("Alarm");
+    expect(await run("perLine")).toBe("alarm");
+    expect(texts()).toContain(ALARM_WORDS);
+    expect(stops()).toBe(0);
+  });
+
+  it("FRAME: a poll refused after Disconnect is not complete", async () => {
+    onPoll = (n) => {
+      if (n > 1) throw new Error("refused: stale-connection: closed");
+      setTimeout(() => void machineConnection.disconnect(), 20);
+      return reply("Run");
+    };
+    expect(await run("perLine", false)).toBe("cancelled");
+    expect(texts()).not.toContain("Job complete");
+  });
+
+  // GRBL can print ALARM and then answer nothing until it is reset, so the
+  // event arrives with no status frame.
+  const ALARM_ONLY = { status: "", events: ["ALARM:1"] };
+
+  it.each(["perLine", "buffered"])(
+    "an alarm event with no status ends as an alarm, not as cancelled (%s)",
+    async (mode) => {
+      onPoll = (n) => (n === 1 ? ALARM_ONLY : { status: "", events: [] });
+      expect(await run(mode)).toBe("alarm");
+      expect(texts()).toContain(ALARM_WORDS);
+      expect(texts()).not.toContain("Job cancelled");
+      expect(stops()).toBe(0);
+    }
+  );
+
+  it("FRAME: an alarm event with no status ends as an alarm", async () => {
+    onPoll = (n) => (n === 1 ? ALARM_ONLY : { status: "", events: [] });
+    expect(await run("perLine", false)).toBe("alarm");
+    expect(texts()).toContain(ALARM_WORDS);
+    expect(stops()).toBe(0);
+  });
+
+  it("an alarm event taken by an older status poll ends as an alarm", async () => {
+    onPoll = () => {
+      consumeStatusOutcome({ ...ALARM_ONLY, kind: "noResponse", snapshot: null });
+      return { status: "", events: [] };
+    };
+    expect(await run("perLine")).toBe("alarm");
+    expect(texts()).not.toContain("Job cancelled");
+  });
+
+  it.each([
+    ["the last line", "G1 X1"],
+    ["an earlier line", "G1 X1\nG1 X2\nG1 X3"],
+  ])("an alarm read ahead of the reply to %s ends as an alarm", async (_n, gcode) => {
+    const usual = mockInvoke.getMockImplementation() as (c: string) => Promise<unknown>;
+    let sent = 0;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd !== "serial_send") return usual(cmd);
+      sent++;
+      return { responses: ["ok"], drained: ["ALARM:1"] };
+    });
+    expect(await run("perLine", true, gcode)).toBe("alarm");
+    expect(sent).toBe(1);
+    expect(texts()).toContain(ALARM_WORDS);
+    expect(texts().some((t) => /^Job (cancelled|aborted)/.test(t))).toBe(false);
+    expect(stops()).toBe(0);
+  });
+
+  it.each(CASES)("%s during a poll answered Alarm is cancelled (%s)", async (_n, mode, end) => {
+    // The operator ended the job first; the alarm is about the reset.
+    onPoll = () => {
+      void end();
+      return reply("Alarm", ["ALARM:3"]);
+    };
+    expect(await run(mode)).toBe("cancelled");
+    expect(texts().some((t) => /reported an alarm/.test(t))).toBe(false);
+    expect(stops()).toBe(1);
+  });
+
+  it("an alarm that ended one job is not the cause of the next one's PAUSE", async () => {
+    onPoll = () => ALARM_ONLY;
+    expect(await run("perLine")).toBe("alarm");
+    useStore.setState({ jobRunning: true, consoleLines: [] });
+    onPoll = () => {
+      void pauseJob();
+      return reply("Idle");
+    };
+    expect(await run("perLine")).toBe("cancelled");
+    expect(texts()).not.toContain(ALARM_WORDS);
+  });
+
+  it("an alarm in the buffered pump uses the same words", async () => {
+    const usual = mockInvoke.getMockImplementation() as (c: string) => Promise<unknown>;
+    mockInvoke.mockImplementation(async (cmd: string) =>
+      cmd === "serial_stream_job" ? "alarm: ALARM:1" : usual(cmd)
+    );
+    expect(await run("buffered")).toBe("alarm");
+    expect(texts()).toContain(ALARM_WORDS);
+  });
+
+  it("a stop between two lines says cancelled, and not aborted as well", async () => {
+    useStore.setState({ jobRunning: false });
+    expect(await run("perLine")).toBe("cancelled");
+    expect(texts().filter((t) => /^Job (cancelled|aborted)/.test(t))).toEqual(["Job cancelled"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B1a: a door that passes no `homeFirst` sends exactly what it always sent, on a
+// machine that is not homed too. No status is read first and nothing is awaited
+// before the first line.
+// ---------------------------------------------------------------------------
+describe("a job with no homeFirst", () => {
+  const PROGRAM = "M5\nG0 X1 Y1\nM5";
+  const conn = expect.any(Number);
+  const send = (command: string) => ["serial_send", { command, conn, jobEpoch: 1 }];
+  const TAIL = [
+    ["serial_get_status", { conn }],
+    ["serial_job_end", { jobId: 1 }],
+  ];
+  const STREAM = {
+    gcode: PROGRAM,
+    jobEpoch: 1,
+    laserModeVerified: true,
+    channel: expect.anything(),
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    mockInvoke.mockReset();
+    localStorage.clear();
+    _testResetJobSession();
+    seedStore();
+    useStore.setState({ trustHomed: false, grblHoming: true });
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "serial_send") return { responses: ["ok"], drained: [] };
+      if (cmd === "serial_stream_job") return "complete";
+      if (cmd === "serial_get_status") {
+        return { status: "<Idle|MPos:0.000,0.000,0.000|FS:0,0>", events: [] };
+      }
+      return undefined;
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each([
+    ["perLine", send("M5"), [send("M5"), send("G0 X1 Y1"), send("M5"), ...TAIL]],
+    ["buffered", ["serial_stream_job", STREAM], [["serial_stream_job", STREAM], ...TAIL]],
+  ])("posts the same requests as before (%s)", async (mode, first, all) => {
+    localStorage.setItem("streamingMode", mode);
+    const job = streamJob(PROGRAM, { label: "Test", session: detachedSession() });
+    // Before anything was awaited.
+    expect(mockInvoke.mock.calls).toEqual([first]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await job).toEqual({ endState: "complete", portDisconnected: false });
+    expect(mockInvoke.mock.calls).toEqual(all);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B1c: native refuses a job line from a machine that is not homed. Unlike
+// `not-admitted`, the job is still Kerf's own, so it gets the one shared stop.
+// ---------------------------------------------------------------------------
+describe("a line refused for the machine's home position", () => {
+  // The exact strings native builds (`refusal` in serial_session.rs).
+  const NOT_HOMED =
+    "refused: job-not-homed: the machine is not homed, so this job line was not sent.";
+  const UNREAD =
+    "refused: job-homing-unread: Kerf hasn't read if this machine homes, so this job line was not sent.";
+  const NOT_ADMITTED = "refused: not-admitted: session not active (phase=stopping)";
+  const LOST =
+    "The machine lost its home position, so Kerf stopped the job. Check it, then press Home.";
+  const PROGRAM = "G21\nG90\nG0 X1\nG1 X2\nG1 X3";
+  const MODES = ["perLine", "buffered"];
+
+  beforeEach(() => {
+    mockInvoke.mockReset();
+    localStorage.clear();
+    _testResetJobSession();
+    seedStore();
+  });
+
+  /** Native refuses the `at`th line; `meanwhile` runs while it does. */
+  function refuseLine(at: number, refusal: string, meanwhile: () => void = () => {}) {
+    let sends = 0;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "serial_send") {
+        sends += 1;
+        if (sends !== at) return { responses: ["ok"], drained: [] };
+        meanwhile();
+        return Promise.reject(refusal);
+      }
+      if (cmd === "serial_stream_job") {
+        meanwhile();
+        return refusal;
+      }
+      if (cmd === "serial_stop") {
+        return { outcome: "confirmed", epochBefore: 1, epochAfter: 2, messages: [] };
+      }
+      return undefined;
+    });
+  }
+
+  const run = (mode: string) => {
+    localStorage.setItem("streamingMode", mode);
+    return streamJob(PROGRAM, { label: "Job", session: detachedSession("Job") });
+  };
+  const posted = () => mockInvoke.mock.calls.map(([cmd]) => cmd as string);
+  const count = (cmd: string) => posted().filter((c) => c === cmd).length;
+  const texts = () => useStore.getState().consoleLines.map((l) => l.text);
+
+  it.each(MODES)("A2: between two lines, the page sends one stop and ends (%s)", async (mode) => {
+    refuseLine(4, NOT_HOMED);
+    expect(await run(mode)).toEqual({ endState: "aborted", portDisconnected: false });
+    const sent = mode === "perLine" ? Array(4).fill("serial_send") : ["serial_stream_job"];
+    expect(posted()).toEqual([...sent, "serial_stop", "serial_job_end"]);
+    expect(texts().filter((t) => t === LOST)).toHaveLength(1);
+    expect(texts().some((t) => t.includes("no longer accepting"))).toBe(false);
+    expect(useStore.getState().jobRunning).toBe(false);
+    expect(useStore.getState().machineConnected).toBe(true);
+  });
+
+  it.each(MODES)("A1: at the first line it ends the same way (%s)", async (mode) => {
+    refuseLine(1, NOT_HOMED);
+    expect((await run(mode)).endState).toBe("aborted");
+    expect(count("serial_stop")).toBe(1);
+    expect(texts()).toContain(LOST);
+  });
+
+  it.each(MODES)("A3: unread gives the gate's own reason (%s)", async (mode) => {
+    refuseLine(1, UNREAD);
+    expect((await run(mode)).endState).toBe("aborted");
+    expect(count("serial_stop")).toBe(1);
+    expect(texts()).toContain(
+      "Kerf hasn't read if this machine homes. Press Home in the Machine panel, or reconnect."
+    );
+    expect(texts()).not.toContain(LOST);
+  });
+
+  it.each(MODES)("no second stop when the job was already ended (%s)", async (mode) => {
+    refuseLine(4, NOT_HOMED, () => useStore.getState().setJobRunning(false));
+    await run(mode);
+    expect(count("serial_stop")).toBe(0);
+  });
+
+  it.each(MODES)("A8: not-admitted still sends no stop (%s)", async (mode) => {
+    refuseLine(4, NOT_ADMITTED);
+    expect((await run(mode)).endState).toBe("cancelled");
+    expect(count("serial_stop")).toBe(0);
+    expect(texts()).not.toContain(LOST);
+  });
+
+  /** Native refuses the 4th line and hands over what it had read just before. */
+  function refuseBeside(refusal: string, drained: string[], meanwhile: () => void = () => {}) {
+    refuseLine(0, refusal);
+    const others = mockInvoke.getMockImplementation() as (
+      c: string,
+      a?: unknown
+    ) => Promise<unknown>;
+    let sends = 0;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd !== "serial_send" || ++sends !== 4) return others(cmd);
+      meanwhile();
+      return { responses: [refusal], drained };
+    });
+  }
+
+  it("W1: an alarm that came with the refusal ends the job as that alarm, with no stop", async () => {
+    // An older alarm: the Machine panel names the newest one in the console.
+    useStore.getState().addConsoleLine("ALARM:9", "error");
+    refuseBeside(NOT_HOMED, ["ALARM:1"]);
+    expect(await run("perLine")).toEqual({ endState: "alarm", portDisconnected: false });
+    expect(posted()).toEqual([...Array(4).fill("serial_send"), "serial_job_end"]);
+    expect(texts().filter((t) => t.includes("ALARM:"))).toEqual(["ALARM:9", "ALARM:1"]);
+    expect(texts().filter((t) => t.startsWith("Job "))).toEqual([
+      "Job stopped: the controller reported an alarm. Check that the laser is off, then Home or Unlock.",
+    ]);
+    expect(texts()).not.toContain(LOST);
+    expect(texts().some((t) => t.includes("refused:") || t.startsWith("Not sent"))).toBe(false);
+    expect(useStore.getState().jobRunning).toBe(false);
+  });
+
+  it("W1: a message that is no alarm leaves the one shared stop", async () => {
+    refuseBeside(NOT_HOMED, ["[MSG:'$H'|'$X' to unlock]"]);
+    expect((await run("perLine")).endState).toBe("aborted");
+    expect(count("serial_stop")).toBe(1);
+    expect(texts()).toContain("[MSG:'$H'|'$X' to unlock]");
+    expect(texts()).toContain(LOST);
+    expect(texts().some((t) => t.includes("refused:"))).toBe(false);
+  });
+
+  it("W1: an alarm that comes after the person's stop starts no second one", async () => {
+    refuseBeside(NOT_ADMITTED, ["ALARM:3"], () => useStore.getState().setJobRunning(false));
+    expect((await run("perLine")).endState).toBe("cancelled");
+    expect(count("serial_stop")).toBe(0);
+    expect(texts()).toContain("ALARM:3");
+  });
+
+  it.each([NOT_HOMED, UNREAD])("per line, the console says why once: %s", async (refusal) => {
+    refuseLine(4, refusal);
+    await run("perLine");
+    const why = texts().filter((t) => /^Not sent|^Job aborted|homes?\b|home position/.test(t));
+    expect(why).toHaveLength(1);
+  });
+});
+
+it("no shipped text says the laser is off", () => {
+  const sources = readdirSync(join(process.cwd(), "src"), { recursive: true, encoding: "utf8" })
+    .filter((f) => /\.tsx?$/.test(f) && !f.includes("__tests__"))
+    .map((f) => ({ f, text: readFileSync(join(process.cwd(), "src", f), "utf8") }));
+  expect(sources.length).toBeGreaterThan(50);
+  const claims = sources.flatMap(({ f, text }) =>
+    text
+      .split("\n")
+      .filter((line) => !/^\s*(\/\/|\/?\*)/.test(line))
+      // "Check that the laser is off" asks. Anything else claims.
+      .filter((line) => /already off|(?<!check that )the (laser|beam) is off/i.test(line))
+      .map((line) => `${f}: ${line.trim()}`)
+  );
+  expect(claims).toEqual([]);
 });

@@ -5,6 +5,8 @@
  * may write to an object: the file colour is what SVG export sends out.
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn().mockRejectedValue(new Error("Rust backend not available")),
@@ -22,15 +24,19 @@ import {
   canvasLineWidth,
   colourNumber,
   contrastRatio,
+  MAX_CROSSING_ANCHORS,
+  MAX_CROSSING_PAIRS,
   SHARED_BURN_NOTE,
   burnGroupKey,
   burnGrouping,
   burnLayer,
   burnsAsOneArea,
-  curveLeavesAnchorBox,
+  clearCrossingMemo,
+  crossingWork,
   layerDisplayColor,
   layerDisplayTextColor,
   layersByIndex,
+  pathCrossing,
   sharedFillLeaves,
   solidBurn,
 } from "../layerDisplayColor";
@@ -205,41 +211,13 @@ describe("solidBurn: what will burn solid", () => {
       }
     });
 
-    it("sharp and turned burns as drawn on Fill and Line and on offset fill", () => {
-      const turned = rect({ transform: { ...shape().transform, rotation: 30 } });
-      expect(solidBurn(turned, FILL_LINE, "alone")).toEqual(SHAPE);
-      expect(solidBurn(turned, OFFSET, "alone")).toEqual(SHAPE);
-    });
-
-    it("sharp and turned a quarter on Fill burns the box of the unturned rectangle", () => {
-      // 30 x 40 at (10, 20), centre (25, 40). Turned 90 degrees the engine
-      // scans a 40 x 30 box about that centre and then turns it by 90.
-      const turned = rect({ transform: { ...shape().transform, rotation: 90 } });
-      const burn = solidBurn(turned, FILL, "alone");
-      expect(burn.kind).toBe("box");
-      if (burn.kind !== "box") return;
-      expect(burn.x).toBeCloseTo(5, 9);
-      expect(burn.y).toBeCloseTo(25, 9);
-      expect(burn.width).toBeCloseTo(40, 9);
-      expect(burn.height).toBeCloseTo(30, 9);
-    });
-
-    it("sharp and turned 45 degrees on Fill burns a box larger than the rectangle", () => {
-      const turned = rect({ transform: { ...shape().transform, rotation: 45 } });
-      const burn = solidBurn(turned, FILL, "alone");
-      expect(burn.kind).toBe("box");
-      if (burn.kind !== "box") return;
-      // (30 + 40) / sqrt(2) on each side, about the same centre.
-      const side = 70 / Math.SQRT2;
-      expect(burn.width).toBeCloseTo(side, 9);
-      expect(burn.height).toBeCloseTo(side, 9);
-      expect(burn.x + burn.width / 2).toBeCloseTo(25, 9);
-      expect(burn.y + burn.height / 2).toBeCloseTo(40, 9);
-    });
-
-    it("a turn the engine ignores (under 0.001 degrees) is level", () => {
-      const barely = rect({ transform: { ...shape().transform, rotation: 0.0005 } });
-      expect(solidBurn(barely, FILL, "alone")).toEqual(SHAPE);
+    it("sharp and turned burns as drawn in every filling mode, at any angle", () => {
+      for (const rotation of [30, 45, 90, 200]) {
+        const turned = rect({ transform: { ...shape().transform, rotation } });
+        for (const mode of [FILL, FILL_LINE, OFFSET]) {
+          expect(solidBurn(turned, mode, "alone")).toEqual(SHAPE);
+        }
+      }
     });
 
     it("in a group it still burns as its own area", () => {
@@ -261,9 +239,11 @@ describe("solidBurn: what will burn solid", () => {
       expect(solidBurn(ellipse(), FILL, "apart")).toEqual(SHAPE);
     });
 
-    it("turned inside a group is burned unturned, so it is not tinted; a circle is", () => {
+    it("turned inside a group burns turned, as drawn; so does a circle", () => {
       const turned = ellipse({ transform: { ...shape().transform, rotation: 30 } });
-      expect(solidBurn(turned, FILL, "apart")).toEqual(NONE);
+      for (const mode of [FILL, FILL_LINE, OFFSET]) {
+        expect(solidBurn(turned, mode, "apart")).toEqual(SHAPE);
+      }
       const circle = ellipse({
         transform: { ...shape().transform, width: 30, height: 30, rotation: 30 },
       });
@@ -536,56 +516,31 @@ describe("solidBurn: what will burn solid", () => {
       expect(burnsAsOneArea(onLine, groupLayers)).toBe(false);
       const off = groupLayers.map((l) => (l.index === 0 ? { ...l, output: false } : l));
       expect(burnsAsOneArea(letterO, off)).toBe(false);
-      // With a scan angle the burn is turned, so the plain sentence is not claimed.
+      // A scan angle slants the lines only, so the sentence still holds.
       const angled = groupLayers.map((l) => (l.index === 0 ? { ...l, scanAngle: 45 } : l));
-      expect(burnsAsOneArea(letterO, angled)).toBe(false);
+      expect(burnsAsOneArea(letterO, angled)).toBe(true);
     });
   });
 
-  describe("a curve that leaves its anchor box", () => {
-    // A pill: 30 x 40 box, the right end rounded out past x = 40.
-    const pill = (bulge: number) =>
-      triangle({
-        points: [
-          { x: 10, y: 20 },
-          { x: 40, y: 20, handleOut: { x: 40 + bulge, y: 30 } },
-          { x: 40, y: 60, handleIn: { x: 40 + bulge, y: 50 } },
-          { x: 10, y: 60 },
-        ],
-      });
-
-    it("is found from the curve itself, not from its handles", () => {
-      // Both handles 8 mm out: the curve peaks 0.75 * 8 = 6 mm outside.
-      expect(curveLeavesAnchorBox(pill(8))).toBe(true);
-      // Handles 0.12 mm out: the curve peaks 0.09 mm outside, within tolerance.
-      expect(curveLeavesAnchorBox(pill(0.12))).toBe(false);
-      expect(curveLeavesAnchorBox(pill(0))).toBe(false);
-      expect(curveLeavesAnchorBox(triangle())).toBe(false);
+  describe("a curve that leaves its anchor box burns whole, and is tinted whole", () => {
+    // A pill: 30 x 40 box, the right end rounded out 6 mm past x = 40.
+    const pill = triangle({
+      points: [
+        { x: 10, y: 20 },
+        { x: 40, y: 20, handleOut: { x: 48, y: 30 } },
+        { x: 40, y: 60, handleIn: { x: 48, y: 50 } },
+        { x: 10, y: 60 },
+      ],
     });
 
-    it("counts the closing curve of a closed path", () => {
-      const closing = triangle({
-        points: [
-          { x: 10, y: 20, handleIn: { x: 2, y: 30 } },
-          { x: 40, y: 20 },
-          { x: 40, y: 60 },
-          { x: 10, y: 60, handleOut: { x: 2, y: 50 } },
-        ],
-      });
-      expect(curveLeavesAnchorBox(closing)).toBe(true);
-      expect(curveLeavesAnchorBox({ ...closing, closed: false })).toBe(false);
+    it("alone or in a group, in every filling mode", () => {
+      for (const mode of [FILL, FILL_LINE, OFFSET]) {
+        expect(solidBurn(pill, mode, "alone")).toEqual(SHAPE);
+        expect(solidBurn(pill, mode, "apart")).toEqual(SHAPE);
+      }
     });
 
-    it("is not tinted on a scanned fill, alone or in a group; offset fill alone follows it", () => {
-      expect(solidBurn(pill(8), FILL, "alone")).toEqual(NONE);
-      expect(solidBurn(pill(8), FILL_LINE, "alone")).toEqual(NONE);
-      expect(solidBurn(pill(8), FILL, "apart")).toEqual(NONE);
-      expect(solidBurn(pill(8), OFFSET, "apart")).toEqual(NONE);
-      expect(solidBurn(pill(8), OFFSET, "alone")).toEqual(SHAPE);
-      expect(solidBurn(pill(0.12), FILL, "alone")).toEqual(SHAPE);
-    });
-
-    it("two level points joined by a curve have a box of no height, and are not tinted", () => {
+    it("two level points joined by a curve, whose box has no height", () => {
       const level = shape({
         type: "path",
         transform: { x: 10, y: 20, width: 30, height: 0, rotation: 0, scaleX: 1, scaleY: 1 },
@@ -595,35 +550,25 @@ describe("solidBurn: what will burn solid", () => {
         ],
         closed: false,
       });
-      expect(solidBurn(level, FILL, "alone")).toEqual(NONE);
+      expect(solidBurn(level, FILL, "alone")).toEqual(SHAPE);
     });
   });
 
-  describe("a turned scan", () => {
-    const ANGLED = layer("fill", { scanAngle: 45 });
-    const STEPPED = layer("fill", { angleIncrement: 30, passes: 2 });
-
-    it("turns what a scanned fill burns, so nothing scanned is tinted", () => {
-      for (const mode of [ANGLED, STEPPED, layer("fillLine", { scanAngle: 45 })]) {
-        expect(solidBurn(rect(), mode, "alone")).toEqual(NONE);
-        expect(solidBurn(rect({ cornerRadius: 2 }), mode, "alone")).toEqual(NONE);
-        expect(solidBurn(ellipse(), mode, "alone")).toEqual(NONE);
-        expect(solidBurn(triangle(), mode, "alone")).toEqual(NONE);
-        expect(solidBurn(triangle(), mode, "apart")).toEqual(NONE);
+  describe("a scan angle or an angle per pass", () => {
+    it("changes nothing: the lines slant and the burn stays the outline", () => {
+      for (const mode of [
+        layer("fill", { scanAngle: 45 }),
+        layer("fill", { angleIncrement: 30, passes: 2 }),
+        layer("fillLine", { scanAngle: 45 }),
+        layer("offsetFill", { scanAngle: 45 }),
+      ]) {
+        expect(solidBurn(rect(), mode, "alone")).toEqual(SHAPE);
+        expect(solidBurn(rect({ cornerRadius: 2 }), mode, "alone")).toEqual(SHAPE);
+        expect(solidBurn(ellipse(), mode, "alone")).toEqual(SHAPE);
+        expect(solidBurn(triangle(), mode, "alone")).toEqual(SHAPE);
+        expect(solidBurn(triangle(), mode, "apart")).toEqual(SHAPE);
+        expect(solidBurn(triangle(), mode, "shared")).toEqual(SHARED);
       }
-    });
-
-    it("a step per pass does nothing with one pass", () => {
-      const onePass = layer("fill", { angleIncrement: 30, passes: 1 });
-      expect(solidBurn(triangle(), onePass, "alone")).toEqual(SHAPE);
-    });
-
-    it("offset fill does not scan: a shape on its own is still tinted", () => {
-      const offset = layer("offsetFill", { scanAngle: 45 });
-      expect(solidBurn(triangle(), offset, "alone")).toEqual(SHAPE);
-      expect(solidBurn(rect(), offset, "alone")).toEqual(SHAPE);
-      // In a group it is rastered, and the scan angle applies again.
-      expect(solidBurn(triangle(), offset, "apart")).toEqual(NONE);
     });
   });
 
@@ -829,6 +774,18 @@ describe("the tint agrees with what the generator is asked to fill", () => {
         ],
         closed: false,
       }),
+    "two level points, curved": (id: string) =>
+      shape({
+        id,
+        type: "path",
+        layerIndex: 0,
+        transform: { ...T, height: 0 },
+        points: [
+          { x: 10, y: 20, handleOut: { x: 20, y: 40 } },
+          { x: 40, y: 20, handleIn: { x: 30, y: 40 } },
+        ],
+        closed: false,
+      }),
     line: (id: string) =>
       shape({
         id,
@@ -842,10 +799,6 @@ describe("the tint agrees with what the generator is asked to fill", () => {
     text: (id: string) => shape({ id, type: "text", layerIndex: 0, text: "Hi", fontSize: 10 }),
     image: (id: string) => shape({ id, type: "image", layerIndex: 0 }),
   };
-  /** Kinds whose burn the canvas knowingly does not draw, though the generator
-   *  asks for a fill: the engine burns something other than the drawn shape. */
-  const KNOWN_UNTINTED = new Set(["grouped|ellipse, turned"]);
-
   function layersWith(mode: Layer["mode"], over: Partial<Layer> = {}): Layer[] {
     return [{ ...DEFAULT_LAYERS[0], index: 0, mode, visible: true, output: true, ...over }];
   }
@@ -861,8 +814,9 @@ describe("the tint agrees with what the generator is asked to fill", () => {
       if (c.layer.mode === "offsetFill" && c.paths.length === 0) {
         return c.objType === "rectangle" || c.objType === "ellipse";
       }
-      const area = c.paths.some((path) => path.points.length >= 3);
-      return c.layer.mode === "maskFill" ? area && c.width > 0 && c.height > 0 : area;
+      // A box of no width or height does not rule a fill out: since the
+      // turned-fill fix the engine grows the mask to hold a curve that leaves it.
+      return c.paths.some((path) => path.points.length >= 3);
     });
   }
 
@@ -894,13 +848,8 @@ describe("the tint agrees with what the generator is asked to fill", () => {
         const cuts = toCutObjectsForTest([group], layers).objects;
         // A rectangle stays itself; any other outline is sent under its group's id.
         const asked = askedToFill(cuts, "one") || askedToFill(cuts, "grp");
-        const tinted = tintOf(group, layers).get("one");
-        if (KNOWN_UNTINTED.has(`grouped|${name}`) && mode !== "line") {
-          expect(asked, "the generator still asks for it").toBe(true);
-          expect(tinted, "and the canvas knowingly leaves it untinted").toBe(false);
-        } else {
-          expect(tinted, "tinted").toBe(asked);
-        }
+        // TF-34: no kind is left out. Whatever is asked for is tinted.
+        expect(tintOf(group, layers).get("one"), "tinted").toBe(asked);
       });
     }
 
@@ -986,5 +935,563 @@ describe("the tint agrees with what the generator is asked to fill", () => {
     expect(cuts.find((c) => c.id === "r")?.layer.mode).toBe("fill");
     expect(cuts.find((c) => c.id === "grp")?.paths).toHaveLength(1);
     expect(burnGroupKey("grp/r", kinds["sharp rectangle"]("r"), layers[0])).toBeNull();
+  });
+});
+
+/**
+ * TF-30: the tint against the burn itself.
+ *
+ * `17_turned_fills.json` holds one design and the engine requests made from it
+ * (`turnedFill.test.ts` checks that `toCutObjects` still makes exactly those).
+ * `17_turned_fills.gcode` is what the real engine wrote for those requests.
+ * Here the design goes through the canvas's own rule, and the area it tints is
+ * laid over the powered moves of that program, object by object, both ways.
+ * A change in what the engine burns re-records the program, and this goes red
+ * until the tint shows the same area. Nothing of the engine is copied here:
+ * the outlines are sampled and turned by this file's own arithmetic.
+ */
+describe("TF-30: the tint is the area golden 17 burns", () => {
+  type Pt = { x: number; y: number };
+  const GOLDEN = resolve(__dirname, "../../../../src-tauri/tests/golden");
+  const spec = JSON.parse(readFileSync(resolve(GOLDEN, "17_turned_fills.json"), "utf8")) as {
+    design: { layers: Layer[]; objects: DesignObject[] };
+    workspaceHeight: number;
+  };
+  const program = readFileSync(resolve(GOLDEN, "17_turned_fills.gcode"), "utf8");
+
+  /** Powered moves by object id, in canvas mm (y down). */
+  function poweredMoves(): Map<string, Array<[Pt, Pt]>> {
+    const out = new Map<string, Array<[Pt, Pt]>>();
+    let id: string | null = null;
+    let at: Pt = { x: 0, y: spec.workspaceHeight };
+    for (const line of program.split("\n")) {
+      const section = /^; (?:Engrave|Mask Fill|Offset Fill): (\S+) \(/.exec(line);
+      if (section) {
+        id = section[1];
+        continue;
+      }
+      if (line.startsWith("; KERF:FOOTER_BEGIN")) id = null;
+      if (!/^G[01]\b/.test(line)) continue;
+      const code = line.split(";")[0];
+      const x = /X(-?[\d.]+)/.exec(code);
+      const y = /Y(-?[\d.]+)/.exec(code);
+      if (!x && !y) continue;
+      const to: Pt = {
+        x: x ? Number(x[1]) : at.x,
+        y: y ? spec.workspaceHeight - Number(y[1]) : at.y,
+      };
+      const power = /S(-?[\d.]+)/.exec(code);
+      if (id && code.startsWith("G1") && power && Number(power[1]) > 0) {
+        const list = out.get(id) ?? [];
+        list.push([at, to]);
+        out.set(id, list);
+      }
+      at = to;
+    }
+    return out;
+  }
+
+  function turn(p: Pt, cx: number, cy: number, degrees: number): Pt {
+    const rad = (degrees * Math.PI) / 180;
+    const dx = p.x - cx;
+    const dy = p.y - cy;
+    return {
+      x: cx + dx * Math.cos(rad) - dy * Math.sin(rad),
+      y: cy + dx * Math.sin(rad) + dy * Math.cos(rad),
+    };
+  }
+
+  /** The outline the canvas fills for a leaf drawn as "shape", in canvas mm. */
+  function tintedOutline(leaf: DesignObject): Pt[] {
+    const t = leaf.transform;
+    const cx = t.x + t.width / 2;
+    const cy = t.y + t.height / 2;
+    let pts: Pt[] = [];
+    if (leaf.type === "rectangle") {
+      pts = [
+        { x: t.x, y: t.y },
+        { x: t.x + t.width, y: t.y },
+        { x: t.x + t.width, y: t.y + t.height },
+        { x: t.x, y: t.y + t.height },
+      ];
+    } else if (leaf.type === "ellipse") {
+      for (let i = 0; i < 180; i++) {
+        const a = (2 * Math.PI * i) / 180;
+        pts.push({ x: cx + (t.width / 2) * Math.cos(a), y: cy + (t.height / 2) * Math.sin(a) });
+      }
+    } else if (leaf.type === "path" && leaf.points) {
+      const p = leaf.points;
+      const count = leaf.closed ? p.length : p.length - 1;
+      for (let i = 0; i < count; i++) {
+        const from = p[i];
+        const to = p[(i + 1) % p.length];
+        pts.push({ x: from.x, y: from.y });
+        if (!from.handleOut || !to.handleIn) continue;
+        for (let k = 1; k < 48; k++) {
+          const u = k / 48;
+          const v = 1 - u;
+          const b = (a0: number, a1: number, a2: number, a3: number) =>
+            v * v * v * a0 + 3 * v * v * u * a1 + 3 * v * u * u * a2 + u * u * u * a3;
+          pts.push({
+            x: b(from.x, from.handleOut.x, to.handleIn.x, to.x),
+            y: b(from.y, from.handleOut.y, to.handleIn.y, to.y),
+          });
+        }
+      }
+      if (!leaf.closed) pts.push({ x: p[p.length - 1].x, y: p[p.length - 1].y });
+    }
+    return pts.map((q) => turn(q, cx, cy, t.rotation || 0));
+  }
+
+  function inside(q: Pt, poly: Pt[]): boolean {
+    let odd = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const a = poly[i];
+      const b = poly[j];
+      if (a.y > q.y !== b.y > q.y && q.x < ((b.x - a.x) * (q.y - a.y)) / (b.y - a.y) + a.x) {
+        odd = !odd;
+      }
+    }
+    return odd;
+  }
+
+  function toSegment(q: Pt, a: Pt, b: Pt): number {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len2 = dx * dx + dy * dy;
+    const u =
+      len2 === 0 ? 0 : Math.max(0, Math.min(1, ((q.x - a.x) * dx + (q.y - a.y) * dy) / len2));
+    return Math.hypot(q.x - (a.x + u * dx), q.y - (a.y + u * dy));
+  }
+
+  /** How far outside the outline a point lies; 0 inside. */
+  function outsideBy(q: Pt, poly: Pt[]): number {
+    if (inside(q, poly)) return 0;
+    let best = Infinity;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      best = Math.min(best, toSegment(q, poly[i], poly[j]));
+    }
+    return best;
+  }
+
+  const moves = poweredMoves();
+  const byIndex = layersByIndex(spec.design.layers);
+
+  it("the program holds powered moves for all six objects of the design", () => {
+    expect([...moves.keys()].sort()).toEqual(spec.design.objects.map((o) => o.id).sort());
+    for (const list of moves.values()) expect(list.length).toBeGreaterThan(5);
+  });
+
+  for (const top of spec.design.objects) {
+    it(`${top.id}: every powered move lies in the tint, and the tint is burned all over`, () => {
+      const leaves = composedLeaves(top);
+      const shared = sharedFillLeaves(leaves, byIndex, spec.design.layers);
+      // Each object of this design is one outline.
+      expect(leaves).toHaveLength(1);
+      const leaf = leaves[0];
+      const layer = burnLayer(leaf.obj, byIndex, spec.design.layers);
+      const burn = solidBurn(leaf.obj, layer, burnGrouping(leaf.key, leaf.obj, layer, shared));
+      // Tinted, and as the outline itself: that is all the canvas can draw.
+      expect(burn).toEqual({ kind: "shape" });
+
+      const tint = tintedOutline(leaf.obj);
+      expect(tint.length).toBeGreaterThanOrEqual(3);
+      const burned = moves.get(top.id) ?? [];
+
+      // Inside: no powered move leaves the tint by more than 1 mm.
+      let worst = 0;
+      for (const [a, b] of burned) {
+        const steps = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / 0.25));
+        for (let k = 0; k <= steps; k++) {
+          const q = { x: a.x + ((b.x - a.x) * k) / steps, y: a.y + ((b.y - a.y) * k) / steps };
+          worst = Math.max(worst, outsideBy(q, tint));
+        }
+      }
+      expect(worst, "furthest a powered move goes outside the tint, mm").toBeLessThanOrEqual(1);
+
+      // Covered: every point of the tint is within 1.5 mm of a powered move.
+      const xs = tint.map((q) => q.x);
+      const ys = tint.map((q) => q.y);
+      let gap = 0;
+      let points = 0;
+      for (let x = Math.min(...xs); x <= Math.max(...xs); x += 1) {
+        for (let y = Math.min(...ys); y <= Math.max(...ys); y += 1) {
+          const q = { x, y };
+          if (!inside(q, tint)) continue;
+          points++;
+          let near = Infinity;
+          for (const [a, b] of burned) near = Math.min(near, toSegment(q, a, b));
+          gap = Math.max(gap, near);
+        }
+      }
+      expect(points, "grid points inside the tint").toBeGreaterThan(50);
+      expect(gap, "furthest a tinted point lies from any powered move, mm").toBeLessThanOrEqual(
+        1.5
+      );
+    });
+  }
+});
+
+describe("TF-31: turned ovals in a group are compared where they burn", () => {
+  const fillLayers: Layer[] = [{ ...DEFAULT_LAYERS[0], index: 0, mode: "fill", output: true }];
+  const oval = (id: string, cy: number): DesignObject =>
+    shape({
+      id,
+      type: "ellipse",
+      layerIndex: 0,
+      transform: { x: 0, y: cy - 10, width: 40, height: 20, rotation: 90, scaleX: 1, scaleY: 1 },
+    });
+  function tints(apart: number) {
+    const group = buildGroupObject([oval("a", 50), oval("b", 50 + apart)], "ovals", "Ovals", 0);
+    const byIndex = layersByIndex(fillLayers);
+    const leaves = composedLeaves(group);
+    const shared = sharedFillLeaves(leaves, byIndex, fillLayers);
+    return {
+      group,
+      shared: [...shared].sort(),
+      burns: leaves.map((leaf) =>
+        solidBurn(leaf.obj, fillLayers[0], burnGrouping(leaf.key, leaf.obj, fillLayers[0], shared))
+      ),
+    };
+  }
+
+  it("21 mm apart their unturned boxes clear each other, but turned they cross: neither is tinted", () => {
+    const { group, shared, burns } = tints(21);
+    expect(shared).toEqual(["ovals/a", "ovals/b"]);
+    expect(burns).toEqual([
+      { kind: "none", why: "shared" },
+      { kind: "none", why: "shared" },
+    ]);
+    expect(burnsAsOneArea(group, fillLayers)).toBe(true);
+  });
+
+  it("41 mm apart they stand clear, and both are tinted", () => {
+    const { group, shared, burns } = tints(41);
+    expect(shared).toEqual([]);
+    expect(burns).toEqual([{ kind: "shape" }, { kind: "shape" }]);
+    expect(burnsAsOneArea(group, fillLayers)).toBe(false);
+  });
+
+  it("an oval turned 45 degrees is boxed as it leans, not as its unturned box", () => {
+    // 40 x 20 about (20, 50) turned 45: half extents sqrt(250) = 15.81 both ways.
+    const leaning = (id: string, cx: number): DesignObject =>
+      shape({
+        id,
+        type: "ellipse",
+        layerIndex: 0,
+        transform: { x: cx - 20, y: 40, width: 40, height: 20, rotation: 45, scaleX: 1, scaleY: 1 },
+      });
+    const byIndex = layersByIndex(fillLayers);
+    const sharedAt = (gap: number) => {
+      const group = buildGroupObject([leaning("a", 20), leaning("b", 20 + gap)], "g", "G", 0);
+      return sharedFillLeaves(composedLeaves(group), byIndex, fillLayers).size;
+    };
+    // Unturned boxes 40 wide would touch at 40 and under; the leaning ones at 31.6.
+    expect(sharedAt(36)).toBe(0);
+    expect(sharedAt(31)).toBe(2);
+  });
+});
+
+describe("TF-32: a scan angle slants the lines and leaves the tint alone", () => {
+  const angled: Layer[] = [
+    { ...DEFAULT_LAYERS[0], index: 0, mode: "fill", output: true, scanAngle: 45 },
+  ];
+  const stepped: Layer[] = [
+    { ...DEFAULT_LAYERS[0], index: 0, mode: "fill", output: true, angleIncrement: 30, passes: 3 },
+  ];
+  const square = (id: string, x: number, y: number, size: number): DesignObject =>
+    shape({
+      id,
+      type: "path",
+      layerIndex: 0,
+      transform: { x, y, width: size, height: size, rotation: 0, scaleX: 1, scaleY: 1 },
+      points: [
+        { x, y },
+        { x: x + size, y },
+        { x: x + size, y: y + size },
+        { x, y: y + size },
+      ],
+      closed: true,
+    });
+
+  for (const [name, layers] of [
+    ["a scan angle", angled],
+    ["an angle per pass", stepped],
+  ] as const) {
+    it(`with ${name}, shapes on their own and apart in a group are tinted`, () => {
+      expect(solidBurn(square("s", 0, 0, 10), layers[0], "alone")).toEqual({ kind: "shape" });
+      expect(solidBurn(square("s", 0, 0, 10), layers[0], "apart")).toEqual({ kind: "shape" });
+      expect(solidBurn(shape({ type: "ellipse" }), layers[0], "alone")).toEqual({ kind: "shape" });
+      expect(solidBurn(shape({ type: "rectangle" }), layers[0], "alone")).toEqual({
+        kind: "shape",
+      });
+      expect(solidBurn(shape({ type: "rectangle", cornerRadius: 3 }), layers[0], "alone")).toEqual({
+        kind: "shape",
+      });
+    });
+
+    it(`with ${name}, a letter with a hole reads shared and gets the note`, () => {
+      const letterO = buildGroupObject(
+        [square("o", 20, 0, 10), square("hole", 23, 3, 4)],
+        "O",
+        "O",
+        0
+      );
+      const leaves = composedLeaves(letterO);
+      const shared = sharedFillLeaves(leaves, layersByIndex(layers), layers);
+      expect(shared.size).toBe(2);
+      for (const leaf of leaves) {
+        expect(
+          solidBurn(leaf.obj, layers[0], burnGrouping(leaf.key, leaf.obj, layers[0], shared))
+        ).toEqual({ kind: "none", why: "shared" });
+      }
+      expect(burnsAsOneArea(letterO, layers)).toBe(true);
+    });
+  }
+});
+
+/**
+ * A path whose outline crosses itself burns by the even-odd rule: the overlap
+ * stays clear. Pixi would fill it, so it gets no tint and the Properties note.
+ */
+describe("a path that crosses itself", () => {
+  const fill: Layer[] = [{ ...DEFAULT_LAYERS[0], index: 0, mode: "fill", output: true }];
+  const NOTED = { kind: "none", why: "shared" };
+  const TINTED = { kind: "shape" };
+
+  function pathOf(id: string, points: DesignObject["points"], closed = true): DesignObject {
+    const xs = (points ?? []).map((p) => p.x);
+    const ys = (points ?? []).map((p) => p.y);
+    const x = Math.min(...xs);
+    const y = Math.min(...ys);
+    return shape({
+      id,
+      type: "path",
+      layerIndex: 0,
+      transform: {
+        x,
+        y,
+        width: Math.max(...xs) - x,
+        height: Math.max(...ys) - y,
+        rotation: 0,
+        scaleX: 1,
+        scaleY: 1,
+      },
+      points,
+      closed,
+    });
+  }
+  /** A five-pointed star drawn in one stroke, 20 mm across: every side crosses two others. */
+  const star = pathOf(
+    "star",
+    [0, 2, 4, 1, 3].map((k) => {
+      const a = (-90 + 72 * k) * (Math.PI / 180);
+      return { x: 50 + 10 * Math.cos(a), y: 50 + 10 * Math.sin(a) };
+    })
+  );
+  /** The same five points taken in order round the ring: a plain pentagon. */
+  const pentagon = pathOf(
+    "pentagon",
+    [0, 1, 2, 3, 4].map((k) => {
+      const a = (-90 + 72 * k) * (Math.PI / 180);
+      return { x: 50 + 10 * Math.cos(a), y: 50 + 10 * Math.sin(a) };
+    })
+  );
+  /** A bow tie: four corners joined crosswise. */
+  const bowTie = pathOf("bow", [
+    { x: 0, y: 0 },
+    { x: 20, y: 10 },
+    { x: 20, y: 0 },
+    { x: 0, y: 10 },
+  ]);
+  /** A figure eight in two curves, crossing at its waist. */
+  const eight = pathOf("eight", [
+    { x: 10, y: 0, handleIn: { x: -10, y: 0 }, handleOut: { x: 30, y: 0 } },
+    { x: 10, y: 40, handleIn: { x: -10, y: 40 }, handleOut: { x: 30, y: 40 } },
+  ]);
+  /** A circle in four curves. */
+  const K = 5.5228;
+  const circle = pathOf("circle", [
+    { x: 10, y: 0, handleIn: { x: 10 - K, y: 0 }, handleOut: { x: 10 + K, y: 0 } },
+    { x: 20, y: 10, handleIn: { x: 20, y: 10 - K }, handleOut: { x: 20, y: 10 + K } },
+    { x: 10, y: 20, handleIn: { x: 10 + K, y: 20 }, handleOut: { x: 10 - K, y: 20 } },
+    { x: 0, y: 10, handleIn: { x: 0, y: 10 + K }, handleOut: { x: 0, y: 10 - K } },
+  ]);
+  /** An open S: one curve that does not cross the straight line closing it... */
+  const arch = pathOf(
+    "arch",
+    [
+      { x: 0, y: 0, handleOut: { x: 0, y: 20 } },
+      { x: 30, y: 0, handleIn: { x: 30, y: 20 } },
+    ],
+    false
+  );
+  /** ...and one that does: it swings to both sides of that line. */
+  const ess = pathOf(
+    "ess",
+    [
+      { x: 0, y: 0, handleOut: { x: 10, y: 30 } },
+      { x: 30, y: 0, handleIn: { x: 20, y: -30 } },
+    ],
+    false
+  );
+
+  beforeEach(() => {
+    clearCrossingMemo();
+  });
+
+  it("finds the star, the bow tie, the figure eight and the S", () => {
+    expect(pathCrossing(star)).toBe("crosses");
+    expect(pathCrossing(bowTie)).toBe("crosses");
+    expect(pathCrossing(eight)).toBe("crosses");
+    expect(pathCrossing(ess)).toBe("crosses");
+  });
+
+  it("passes a pentagon, a circle of curves, an arch and a plain triangle", () => {
+    expect(pathCrossing(pentagon)).toBe("clear");
+    expect(pathCrossing(circle)).toBe("clear");
+    expect(pathCrossing(arch)).toBe("clear");
+    expect(
+      pathCrossing(
+        pathOf("tri", [
+          { x: 0, y: 0 },
+          { x: 10, y: 0 },
+          { x: 0, y: 10 },
+        ])
+      )
+    ).toBe("clear");
+  });
+
+  it("a file that repeats its first point as its last has not crossed itself", () => {
+    const repeated = pathOf("rep", [
+      { x: 0, y: 0 },
+      { x: 10, y: 0 },
+      { x: 10, y: 10 },
+      { x: 0, y: 10 },
+      { x: 0, y: 0 },
+    ]);
+    expect(pathCrossing(repeated)).toBe("clear");
+  });
+
+  it("nor has an open outline that ends where it began", () => {
+    // The sampler drops the repeated point of a closed path only.
+    const ring = [
+      { x: 0, y: 0 },
+      { x: 10, y: 0 },
+      { x: 10, y: 10 },
+      { x: 0, y: 10 },
+      { x: 0, y: 0 },
+    ];
+    expect(pathCrossing(pathOf("ring", ring, false))).toBe("clear");
+  });
+
+  it("the crossing ones get no tint and the note; the plain ones are tinted", () => {
+    for (const mode of ["fill", "fillLine", "offsetFill"] as const) {
+      const layer = { ...fill[0], mode };
+      for (const crossed of [star, bowTie, eight, ess]) {
+        expect(solidBurn(crossed, layer, "alone"), crossed.id).toEqual(NOTED);
+        expect(solidBurn(crossed, layer, "apart"), crossed.id).toEqual(NOTED);
+      }
+      for (const plain of [pentagon, circle, arch]) {
+        expect(solidBurn(plain, layer, "alone"), plain.id).toEqual(TINTED);
+      }
+    }
+    expect(burnsAsOneArea(star, fill)).toBe(true);
+    expect(burnsAsOneArea(pentagon, fill)).toBe(false);
+    expect(burnsAsOneArea({ ...star, visible: false }, fill)).toBe(false);
+    // In a group too, and on a line layer there is nothing to say.
+    expect(burnsAsOneArea(buildGroupObject([star], "g", "G", 0), fill)).toBe(true);
+    expect(burnsAsOneArea(star, [{ ...fill[0], mode: "line" }])).toBe(false);
+  });
+
+  it("a line layer never pays for the search", () => {
+    solidBurn(star, { ...fill[0], mode: "line" }, "alone", "star");
+    solidBurn(star, { ...fill[0], output: false }, "alone", "star");
+    expect(crossingWork).toEqual({ searches: 0, pairs: 0 });
+  });
+
+  describe("cost, by count", () => {
+    /** A comb: n teeth along x, closed underneath. It does not cross itself. */
+    function comb(teeth: number, dx = 0, dy = 0): DesignObject {
+      const points: Array<{ x: number; y: number }> = [];
+      for (let k = 0; k <= teeth; k++) points.push({ x: dx + k, y: dy + (k % 2 === 0 ? 5 : 10) });
+      points.push({ x: dx + teeth, y: dy }, { x: dx, y: dy });
+      return pathOf("comb", points);
+    }
+
+    it("1,500 sides are searched in a few pairs each, not all against all", () => {
+      const big = comb(1500);
+      expect(pathCrossing(big)).toBe("clear");
+      expect(crossingWork.searches).toBe(1);
+      // All against all would be over a million pairs.
+      expect(crossingWork.pairs).toBeLessThan(5 * 1503);
+    });
+
+    it("a tall comb costs the same as a flat one", () => {
+      const flat = comb(1500);
+      const tall = pathOf(
+        "tall",
+        (flat.points ?? []).map((p) => ({ x: p.y, y: p.x }))
+      );
+      expect(pathCrossing(tall)).toBe("clear");
+      expect(crossingWork.pairs).toBeLessThan(5 * 1503);
+    });
+
+    it("is searched once per shape: redrawing or moving it searches nothing", () => {
+      expect(solidBurn(comb(300), fill[0], "alone", "k")).toEqual(TINTED);
+      expect(crossingWork.searches).toBe(1);
+      const pairs = crossingWork.pairs;
+      // Drawn again, then dragged about, as on every move of a drag.
+      for (let step = 0; step < 50; step++) {
+        expect(solidBurn(comb(300, step * 0.37, step * 1.13), fill[0], "alone", "k")).toEqual(
+          TINTED
+        );
+      }
+      expect(crossingWork).toEqual({ searches: 1, pairs });
+      // A change of shape searches once more, and a different leaf has its own answer.
+      const bent = comb(300);
+      bent.points![4] = { x: 4, y: 30 };
+      solidBurn(bent, fill[0], "alone", "k");
+      expect(crossingWork.searches).toBe(2);
+      solidBurn(star, fill[0], "alone", "other");
+      expect(crossingWork.searches).toBe(3);
+      expect(solidBurn(comb(300), fill[0], "alone", "k")).toEqual(TINTED);
+      expect(crossingWork.searches).toBe(4);
+    });
+
+    it("a kept answer is not handed to a shape that only looks alike", () => {
+      expect(solidBurn(pentagon, fill[0], "alone", "same-key")).toEqual(TINTED);
+      // Same key, same five points, another order.
+      expect(solidBurn({ ...star, id: "pentagon" }, fill[0], "alone", "same-key")).toEqual(NOTED);
+    });
+
+    it(`above ${MAX_CROSSING_ANCHORS} points nothing is searched: no tint, and the note`, () => {
+      const huge = comb(MAX_CROSSING_ANCHORS);
+      expect(huge.points!.length).toBeGreaterThan(MAX_CROSSING_ANCHORS);
+      expect(pathCrossing(huge)).toBe("unknown");
+      expect(crossingWork).toEqual({ searches: 0, pairs: 0 });
+      expect(solidBurn(huge, fill[0], "alone")).toEqual(NOTED);
+      expect(burnsAsOneArea(huge, fill)).toBe(true);
+      // One point under the limit is searched and tinted.
+      const under = comb(MAX_CROSSING_ANCHORS - 3);
+      expect(under.points!.length).toBe(MAX_CROSSING_ANCHORS);
+      expect(solidBurn(under, fill[0], "alone")).toEqual(TINTED);
+    });
+
+    it("a search that runs past its pair limit stops and answers unknown, never a guess", () => {
+      // A tight slanted hatch: 1,500 long strokes zigzagging between two
+      // lines, closed round the outside. No stroke crosses another, but nearly
+      // every one overlaps nearly every other whichever way the sweep runs.
+      const points: Array<{ x: number; y: number }> = [];
+      for (let k = 0; k < 750; k++) {
+        points.push({ x: 0.2 * k, y: 0 }, { x: 100.1 + 0.2 * k, y: 100 });
+      }
+      points.push({ x: 300, y: 100 }, { x: 300, y: -10 }, { x: -1, y: -10 });
+      const hatch = pathOf("hatch", points);
+      expect(pathCrossing(hatch)).toBe("unknown");
+      expect(crossingWork).toEqual({ searches: 1, pairs: MAX_CROSSING_PAIRS + 1 });
+      expect(solidBurn(hatch, fill[0], "alone")).toEqual(NOTED);
+      expect(burnsAsOneArea(hatch, fill)).toBe(true);
+    });
   });
 });

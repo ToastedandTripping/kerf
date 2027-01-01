@@ -164,6 +164,72 @@ struct ScanLineParams {
     rotation_rad: f64,
     center_x: f64,
     center_y: f64,
+    /// Set when the scan is turned away from the rectangle's own sides.
+    clip: Option<RectClip>,
+}
+
+/// The rectangle of a `fill` object as a scan turned by the layer angle sees
+/// it. Scan lines are laid in a frame that angle away from the rectangle's own,
+/// and each is cut to the stretch that lies inside.
+struct RectClip {
+    cos: f64,
+    sin: f64,
+    half_w: f64,
+    half_h: f64,
+}
+
+impl RectClip {
+    /// The part of one scan line between `low` and `high` that lies inside the
+    /// rectangle, or None when under two motor steps of it does. `pos` is the
+    /// line's fixed coordinate: y on a horizontal pass, x on a vertical one.
+    fn cut_line(
+        &self,
+        center: (f64, f64),
+        pos: f64,
+        low: f64,
+        high: f64,
+        vertical: bool,
+    ) -> Option<(f64, f64)> {
+        let (mid, across) = if vertical {
+            (center.1, pos - center.0)
+        } else {
+            (center.0, pos - center.1)
+        };
+        // A point `t` along the line from the centre is inside while
+        // |a * t + b| <= half, for both pairs of sides.
+        let sides = if vertical {
+            [
+                (-self.sin, across * self.cos, self.half_w),
+                (self.cos, across * self.sin, self.half_h),
+            ]
+        } else {
+            [
+                (self.cos, -across * self.sin, self.half_w),
+                (self.sin, across * self.cos, self.half_h),
+            ]
+        };
+        let mut from = low - mid;
+        let mut to = high - mid;
+        for (a, b, half) in sides {
+            if a.abs() < 1e-9 {
+                // The line runs along this pair of sides (a right angle). Only
+                // ask whether it lies between them; never divide by `a`.
+                if b.abs() > half + 1e-6 {
+                    return None;
+                }
+            } else {
+                let p = (-half - b) / a;
+                let q = (half - b) / a;
+                from = from.max(p.min(q));
+                to = to.min(p.max(q));
+            }
+        }
+        // An end that is the box end takes the box end exactly.
+        let snap = |v: f64, end: f64| if (v - end).abs() < 1e-6 { end } else { v };
+        let from = snap(mid + from, low);
+        let to = snap(mid + to, high);
+        (to - from >= 2.0 * MIN_G1_AXIS_MM).then_some((from, to))
+    }
 }
 
 /// A single scan segment in design space (before transform to GRBL coords).
@@ -198,34 +264,51 @@ fn collect_scan_segments(
     scan_max: f64,
     line_min: f64,
     line_max: f64,
+    vertical: bool,
 ) -> Vec<ScanSegment> {
     let mut segments = Vec::new();
     let mut pos = line_min;
     let mut forward = true;
 
     while pos <= line_max {
-        let offset = if !forward {
-            params.scanning_offset
-        } else {
-            0.0
-        };
-        let (start, end) = if forward {
-            (scan_min, scan_max)
-        } else {
-            (scan_max + offset, scan_min + offset)
+        let stretch = match &params.clip {
+            Some(clip) => clip.cut_line(
+                (params.center_x, params.center_y),
+                pos,
+                scan_min,
+                scan_max,
+                vertical,
+            ),
+            None => Some((scan_min, scan_max)),
         };
 
-        segments.push(ScanSegment {
-            y: pos,
-            x_start: start,
-            x_end: end,
-            forward,
-        });
+        // A line that misses the rectangle burns nothing and does not turn the
+        // head round.
+        if let Some((low, high)) = stretch {
+            let offset = if !forward {
+                params.scanning_offset
+            } else {
+                0.0
+            };
+            let (start, end) = if forward {
+                (low, high)
+            } else {
+                (high + offset, low + offset)
+            };
+
+            segments.push(ScanSegment {
+                y: pos,
+                x_start: start,
+                x_end: end,
+                forward,
+            });
+
+            if params.bidirectional {
+                forward = !forward;
+            }
+        }
 
         pos += params.interval;
-        if params.bidirectional {
-            forward = !forward;
-        }
     }
 
     segments
@@ -470,7 +553,7 @@ fn generate_scan_lines(
     vertical: bool,
     fill_order: Option<&str>,
 ) {
-    let segments = collect_scan_segments(params, scan_min, scan_max, line_min, line_max);
+    let segments = collect_scan_segments(params, scan_min, scan_max, line_min, line_max, vertical);
 
     let segments = if fill_order == Some("flood") {
         // Convert to (y, x_start, x_end) tuples for flood reorder
@@ -938,20 +1021,28 @@ pub fn generate_gcode(
                     let center_x = obj.x + obj.width / 2.0;
                     let center_y = obj.y + obj.height / 2.0;
 
-                    // F10: compute scan boundaries in the ROTATED coordinate frame so
-                    // scan lines cover the full object area at any scan angle.
-                    // Rotate the 4 AABB corners by -rotation_rad around the object center,
-                    // then take the AABB of those rotated points. transform_to_grbl rotates
-                    // back by +rotation_rad, giving full corner coverage.
-                    let (x_min, x_max, y_min, y_max) = if rotation_rad.abs() > 1e-6 {
+                    // Scan lines are laid in a frame that transform_to_grbl turns by
+                    // +rotation_rad. The rectangle turned by the object's rotation
+                    // lies in that frame at -layer_angle: with no scan angle it is
+                    // the object's own box, whatever the rotation. With one, the box
+                    // round the turned-back corners bounds the lines and each line
+                    // is then cut to the rectangle, so only the lines turn.
+                    let angled = layer_angle.abs() > 1e-6;
+                    let clip = angled.then(|| RectClip {
+                        cos: layer_angle.cos(),
+                        sin: layer_angle.sin(),
+                        half_w: obj.width / 2.0,
+                        half_h: obj.height / 2.0,
+                    });
+                    let (x_min, x_max, y_min, y_max) = if angled {
                         let corners = [
                             (obj.x, obj.y),
                             (obj.x + obj.width, obj.y),
                             (obj.x + obj.width, obj.y + obj.height),
                             (obj.x, obj.y + obj.height),
                         ];
-                        let cos_r = (-rotation_rad).cos();
-                        let sin_r = (-rotation_rad).sin();
+                        let cos_r = (-layer_angle).cos();
+                        let sin_r = (-layer_angle).sin();
                         let rotated: Vec<(f64, f64)> = corners
                             .iter()
                             .map(|&(px, py)| {
@@ -983,8 +1074,6 @@ pub fn generate_gcode(
                     } else {
                         (obj.x, obj.x + obj.width, obj.y, obj.y + obj.height)
                     };
-                    // Scan lines are generated in the rotated frame; transform_to_grbl
-                    // applies +rotation_rad to map back to machine coordinates.
 
                     let scan_params = ScanLineParams {
                         overscan,
@@ -999,6 +1088,7 @@ pub fn generate_gcode(
                         rotation_rad,
                         center_x,
                         center_y,
+                        clip,
                     };
 
                     let fill_order = layer.fill_order.as_deref();
@@ -1175,15 +1265,15 @@ pub fn generate_gcode(
                     let rotation_rad = obj_rot + layer_angle;
 
                     // Rasterize the compound shape to an even-odd binary mask.
-                    // fill_compound_mask uses obj.x/y/width/height as the axis-aligned
-                    // union bbox in design space. Paths are rasterized in local (un-rotated)
-                    // coordinates — obj.paths are NOT pre-rotated (toCutObjects is TS-only
-                    // and does not transform path points; rotate_segment is the vector arm).
+                    // obj.paths are NOT pre-rotated (rotate_segment is the vector arm):
                     // obj.rotation is carried via rotation_rad into scan_mask_to_gcode,
-                    // which rotates each output coordinate about the bbox center.
-                    // The mask origin and the CutObject bbox share one source of truth —
-                    // no drift to the optimizer.
-                    let mask_result = super::mask_fill::fill_compound_mask(obj, interval);
+                    // which rotates each output coordinate about the box centre.
+                    // shape_for_scan turns the points back by the layer angle first, so
+                    // that angle turns the lines and not the shape, and grows the box
+                    // about the same centre where a curve reaches past it.
+                    let reshaped = super::mask_fill::shape_for_scan(obj, interval, layer_angle);
+                    let shape = reshaped.as_ref().unwrap_or(obj);
+                    let mask_result = super::mask_fill::fill_compound_mask(shape, interval);
 
                     match mask_result {
                         Err(e) if e.contains("limit exceeded") => {
@@ -1215,8 +1305,8 @@ pub fn generate_gcode(
                                 let scan_params = super::mask_fill::MaskScanParams {
                                     origin_x,
                                     origin_y,
-                                    width_mm: obj.width,
-                                    height_mm: obj.height,
+                                    width_mm: shape.width,
+                                    height_mm: shape.height,
                                     interval,
                                     overscan: layer.overscan.max(0.0),
                                     bidirectional: layer.bidirectional,
@@ -1254,6 +1344,11 @@ pub fn generate_gcode(
                                         // The raster scanner leaves the laser enabled (no M5, by
                                         // design); the next object must not inherit it.
                                         lines.push("M5".to_string()); // seal the mask fill
+                                    }
+                                    Err(e) if e.contains("limit exceeded") => {
+                                        // As for the mask above: never a job with
+                                        // this shape quietly missing from it.
+                                        return Err(e);
                                     }
                                     Err(e) => {
                                         eprintln!(
@@ -1741,59 +1836,43 @@ mod tests {
         }
     }
 
-    // F10 — fill mode scan angle: 45° scan on a 10×10 square must produce
-    // Y coordinates outside the unrotated AABB (demonstrating corner coverage).
-    // At 45° the rotated AABB is ~14.14mm wide/tall, so scan line Y values in
-    // rotated space extend beyond the original 0..10 range before transform_to_grbl
-    // rotates them back.
+    // F10 / TF-11: a scan angle turns the lines, never the shape. A 10 x 10
+    // square at 45 degrees burns inside itself and reaches all four sides.
     #[test]
-    fn f10_fill_scan_angle_covers_full_area() {
+    fn f10_fill_scan_angle_turns_lines_inside_the_square() {
         let mut layer = make_layer_line();
         layer.mode = "fill".to_string();
         layer.scan_angle = 45.0;
         layer.interval = 0.5;
-        // 10×10 square at (0,0)
+        // 10x10 square at (0,0); in a 100 mm workspace it sits at machine Y 90..100.
         let obj = make_rect_obj("sq", 0.0, 0.0, 10.0, 10.0, layer);
         let result = generate_gcode(&[obj], 100.0, 1000.0, false).expect("generate_gcode");
-        let gcode = &result.gcode;
 
-        // Extract all X values from G0/G1 moves
-        let mut xs: Vec<f64> = Vec::new();
-        let mut ys: Vec<f64> = Vec::new();
-        for line in gcode.lines() {
-            if line.starts_with("G0 X") || line.starts_with("G1 X") {
-                if let (Some(xi), Some(yi)) = (line.find('X'), line.find('Y')) {
-                    let x_str = &line[xi + 1..].split_whitespace().next().unwrap_or("0");
-                    let y_str = &line[yi + 1..].split_whitespace().next().unwrap_or("0");
-                    if let (Ok(x), Ok(y)) = (x_str.parse::<f64>(), y_str.parse::<f64>()) {
-                        xs.push(x);
-                        ys.push(y);
-                    }
-                }
+        // Both ends of every burning move.
+        let mut ends: Vec<(f64, f64)> = Vec::new();
+        let mut from = (0.0, 0.0);
+        for m in &result.moves {
+            if m.power > 0.0 {
+                ends.push(from);
+                ends.push((m.x, m.y));
             }
+            from = (m.x, m.y);
         }
-
-        // Under the old (unrotated-AABB) code, X and Y in rotated space would
-        // span exactly 0..10 in design coords — the corners at 45° would be missed.
-        // With the fix, the rotated AABB is wider (~-2.07..12.07 in rotated space),
-        // so after transform_to_grbl the machine coordinates extend beyond a 10×10 box.
-        // The bounding box of all moves should be larger than 10mm in at least one axis.
-        let x_min = xs.iter().cloned().fold(f64::INFINITY, f64::min);
-        let x_max = xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let y_min = ys.iter().cloned().fold(f64::INFINITY, f64::min);
-        let y_max = ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let x_span = x_max - x_min;
-        // Y span in workspace coords (after Y-flip) covers the full 100mm-mapped extent
-        let y_span = y_max - y_min;
-        // With rotated AABB the coverage span should be > 10mm (the original square side)
+        assert!(!ends.is_empty(), "nothing burns:\n{}", result.gcode);
+        for &(x, y) in &ends {
+            assert!(
+                (-0.001..=10.001).contains(&x) && (89.999..=100.001).contains(&y),
+                "burns outside the square at ({x:.3}, {y:.3})\n{}",
+                result.gcode
+            );
+        }
+        let x_min = ends.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let x_max = ends.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        let y_min = ends.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let y_max = ends.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
         assert!(
-            x_span > 10.0 || y_span > 10.0,
-            "Expected scan coverage span > 10mm at 45° (rotated AABB fix); x_span={x_span:.3} y_span={y_span:.3}\nG-code:\n{gcode}"
-        );
-        // Also verify there are actual scan moves (not an empty result)
-        assert!(
-            !xs.is_empty(),
-            "Expected scan moves to be generated; got:\n{gcode}"
+            x_min <= 0.5 && x_max >= 9.5 && y_min <= 90.5 && y_max >= 99.5,
+            "does not reach all four sides: x {x_min:.3}..{x_max:.3} y {y_min:.3}..{y_max:.3}"
         );
     }
 
@@ -1996,6 +2075,7 @@ mod tests {
             rotation_rad,
             center_x,
             center_y,
+            clip: None,
         }
     }
 
@@ -2056,7 +2136,7 @@ mod tests {
         params.bidirectional = true;
         params.scanning_offset = 1.0;
 
-        let segments = collect_scan_segments(&params, 0.0, 10.0, 0.0, 6.0);
+        let segments = collect_scan_segments(&params, 0.0, 10.0, 0.0, 6.0, false);
         // pos steps 0,2,4,6 (all <= line_max=6.0) -> 4 scan lines
         assert_eq!(
             segments.len(),
@@ -2665,6 +2745,37 @@ mod tests {
             "Legit multi-mode job must pass under caps: {:?}",
             result.err()
         );
+    }
+
+    /// A vector fill the scanner refuses for size must fail the whole job. If it
+    /// were skipped, the line around it would still cut and the count at the end
+    /// of `generate_gcode` would see only that small job.
+    #[test]
+    fn b45_vector_fill_over_the_move_cap_fails_the_whole_job() {
+        let line = make_rect_obj("line", 40.0, 0.0, 10.0, 10.0, make_layer_line());
+        let mut layer = make_layer_line();
+        layer.mode = "maskFill".to_string();
+        layer.interval = 1.0;
+        let mut fill = make_rect_obj("fill", 0.0, 0.0, 10.0, 30.0, layer);
+        fill.paths = vec![PathSegment {
+            points: vec![
+                Point { x: 0.0, y: 0.0 },
+                Point { x: 10.0, y: 0.0 },
+                Point { x: 10.0, y: 30.0 },
+                Point { x: 0.0, y: 30.0 },
+            ],
+            closed: true,
+        }];
+        let job = [line.clone(), fill];
+
+        let whole = generate_gcode(&job, 100.0, 1000.0, false).expect("fits the shipped cap");
+        let line_only = generate_gcode(&[line], 100.0, 1000.0, false).expect("line alone");
+        assert!(line_only.moves.len() < 30 && whole.moves.len() > 30);
+
+        match limits::with_max_moves(30, || generate_gcode(&job, 100.0, 1000.0, false)) {
+            Ok(r) => panic!("the job was accepted without its fill:\n{}", r.gcode),
+            Err(e) => assert!(e.contains("limit exceeded"), "got: {e}"),
+        }
     }
 
     /// E1b T10: an unknown layer mode fails the whole job, naming the mode and

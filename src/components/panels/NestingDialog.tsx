@@ -1,7 +1,9 @@
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useFocusTrap } from "../../lib/hooks/useFocusTrap";
 import { useStore } from "../../app/store";
 import type { NestRotation, NestResult } from "../../app/types";
+import { NumberField } from "../ui/NumberField";
+import { releaseStartHold, takeStartHold } from "../ui/startHold";
 
 interface Props {
   open: boolean;
@@ -54,9 +56,23 @@ export function NestingDialog({ open, onClose }: Props) {
   const spacingFieldRef = useRef<HTMLInputElement>(null);
   useFocusTrap(trapRef, open, spacingFieldRef);
 
+  // A hold made by the Spacing box goes with the window, or it would stop START.
+  // With nothing edited in here, a hold still pending belongs to a box outside.
+  const edited = useRef(false);
+  useLayoutEffect(() => {
+    if (!open) return;
+    edited.current = false;
+    return () => {
+      if (edited.current) releaseStartHold();
+    };
+  }, [open]);
+
   if (!open) return null;
 
-  async function handleNest() {
+  async function handleNest(e: React.MouseEvent) {
+    // A Spacing entry thrown away on this press holds it back once. Nothing
+    // moves, and the reason shows beside the box.
+    if (takeStartHold(e.detail, "Nest")) return;
     setNesting(true);
     setError(null);
     try {
@@ -87,6 +103,9 @@ export function NestingDialog({ open, onClose }: Props) {
       />
       <div
         ref={trapRef}
+        onChange={() => {
+          edited.current = true;
+        }}
         role="dialog"
         aria-modal="true"
         aria-labelledby="nesting-dialog-title"
@@ -118,7 +137,7 @@ export function NestingDialog({ open, onClose }: Props) {
 
         {/* Scope display */}
         <div style={{ fontSize: "11px", color: "var(--text-muted)", marginBottom: "16px" }}>
-          {scope.label}
+          {scope.count === 0 ? "There is nothing to arrange yet." : scope.label}
         </div>
 
         {/* Spacing control */}
@@ -144,24 +163,20 @@ export function NestingDialog({ open, onClose }: Props) {
               onChange={(e) => setSpacing(Number(e.target.value))}
               style={{ flex: 1 }}
             />
-            <input
+            {/* Below zero is refused, not raised to 0: at 0 the parts can touch. */}
+            <NumberField
               ref={spacingFieldRef}
-              type="number"
+              label="Spacing in mm"
               min={0}
               max={20}
               step={0.5}
               value={spacing}
-              onChange={(e) => setSpacing(Math.max(0, Math.min(20, Number(e.target.value) || 0)))}
-              style={{
-                width: "56px",
-                background: "var(--bg-input)",
-                border: "1px solid var(--border)",
-                borderRadius: "var(--radius-sm)",
-                fontSize: "11px",
-                padding: "3px 6px",
-                color: "var(--text-primary)",
-                textAlign: "center",
-              }}
+              refuse={(n) => n < 0}
+              limit={(n) => Math.min(20, n)}
+              onCommit={setSpacing}
+              width={56}
+              side="left"
+              sends
             />
           </div>
         </div>
@@ -183,13 +198,14 @@ export function NestingDialog({ open, onClose }: Props) {
             {rotationOptions.map((opt) => (
               <button
                 key={opt.value}
+                aria-pressed={rotation === opt.value}
                 onClick={() => setRotation(opt.value)}
                 style={{
                   padding: "5px 14px",
                   fontSize: "11px",
                   borderRadius: "var(--radius-sm)",
                   border: rotation === opt.value ? "none" : "1px solid var(--border)",
-                  background: rotation === opt.value ? "var(--accent, #4a90e2)" : "transparent",
+                  background: rotation === opt.value ? "var(--accent-strong)" : "transparent",
                   color: rotation === opt.value ? "#fff" : "var(--text-secondary)",
                   fontWeight: rotation === opt.value ? 600 : 400,
                   cursor: "pointer",
@@ -229,8 +245,7 @@ export function NestingDialog({ open, onClose }: Props) {
               border: `1px solid ${result.unplaced.length > 0 ? "rgba(230, 150, 50, 0.3)" : "rgba(80, 180, 100, 0.3)"}`,
               borderRadius: "var(--radius-sm)",
               fontSize: "12px",
-              color:
-                result.unplaced.length > 0 ? "var(--accent-warm, #e69632)" : "var(--text-primary)",
+              color: result.unplaced.length > 0 ? "var(--warning)" : "var(--text-primary)",
             }}
           >
             {result.unplaced.length > 0
@@ -253,13 +268,16 @@ export function NestingDialog({ open, onClose }: Props) {
               fontSize: "13px",
             }}
           >
-            Cancel
+            {/* The parts have already moved, so there is nothing left to cancel. */}
+            {result ? "Close" : "Cancel"}
           </button>
+          {/* data-start-job: a number box holds back a press on this button too. */}
           <button
+            data-start-job
             onClick={handleNest}
             disabled={scope.count === 0 || nesting}
             style={{
-              background: scope.count > 0 ? "var(--accent, #4a90e2)" : "var(--bg-input)",
+              background: scope.count > 0 ? "var(--accent-strong)" : "var(--bg-input)",
               border: "none",
               color: scope.count > 0 ? "#fff" : "var(--text-muted)",
               padding: "6px 16px",
@@ -269,7 +287,7 @@ export function NestingDialog({ open, onClose }: Props) {
               fontWeight: 600,
             }}
           >
-            {nesting ? "Nesting..." : "Nest"}
+            {nesting ? "Nesting..." : result ? "Nest again" : "Nest"}
           </button>
         </div>
       </div>

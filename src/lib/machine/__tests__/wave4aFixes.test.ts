@@ -3,7 +3,6 @@
  *
  * Fix 1: originTop survives toProject/loadProject round-trip
  * Fix 3: Locked images included in generateImageGcode output
- * Fix 4: MaterialTestDialog S-value from grblSValueMax; error → abort
  * Fix 5: powerScale per-object applied to image engraving power
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
@@ -228,18 +227,5 @@ describe("Fix 5 — powerScale applied to images", () => {
     expect(imageCalls).toHaveLength(1);
     const request = imageCalls[0][1].request as Record<string, unknown>;
     expect(request.powerMin).toBeCloseTo(20 * 0.5);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Fix 4 — MaterialTestDialog S-value reads from grblSValueMax
-// ---------------------------------------------------------------------------
-
-describe("Fix 4 — MaterialTestDialog S-value from store", () => {
-  it("grblSValueMax is accessible in the store and can be set", () => {
-    useStore.setState({ grblSValueMax: 500 });
-    expect(useStore.getState().grblSValueMax).toBe(500);
-    useStore.getState().setGrblSValueMax(255);
-    expect(useStore.getState().grblSValueMax).toBe(255);
   });
 });

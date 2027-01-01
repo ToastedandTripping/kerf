@@ -12,9 +12,13 @@ import { useStore } from "../../../app/store";
 import type { AppState } from "../../../app/store";
 import type { DesignObject } from "../../../app/types";
 import { DEFAULT_LAYERS } from "../../../app/types";
-import { canStartJob } from "../../../lib/machine/canStartJob";
+import { canStartJob, jobChanged } from "../../../lib/machine/canStartJob";
+import type { LastHoming } from "../../../lib/machine/homeBeforeJob";
 import { JobActionBar } from "../JobActionBar";
 import {
+  HOMES_FIRST_LINE,
+  homingLine,
+  notStartedWords,
   stopPresentation,
   refusalLine,
   progressText,
@@ -70,6 +74,9 @@ function seed(patch: Partial<AppState> = {}) {
     grblLaserMode: true,
     statusStale: false,
     motionPending: false,
+    // Homing read as off: START refuses a machine whose homing is unread.
+    homingSetting: "off",
+    trustHomed: false,
     stopOutcome: null,
     ...patch,
   });
@@ -175,6 +182,113 @@ describe("stopPresentation over connected x job x state x stale x motion x stop"
       minWidth: "104px",
       height: "40px",
     });
+  });
+});
+
+describe("homingLine: why the last job was not started, and what holds now", () => {
+  const SHORT = "START and FRAME home first.";
+  const LOCKED = "The machine is locked. Check it, then press Home in the Machine panel.";
+  const last = (outcome: LastHoming["outcome"], patch: Partial<LastHoming> = {}): LastHoming => ({
+    label: "Job",
+    outcome,
+    stoppedBy: null,
+    ...patch,
+  });
+  const HAPPENED: [string, LastHoming][] = [
+    ["alarm", last("alarm")],
+    ["refused", last("refused")],
+    ["not ready", last("notReady")],
+    ["no answer", last("noAnswer")],
+    ["restart", last("stopped", { stoppedBy: "restart" })],
+    ["cut off", last("stopped", { stoppedBy: "other" })],
+    ["changed", last("gate", { reason: jobChanged("START").reason, changed: true })],
+    ["a gate that threw", last("gate")],
+  ];
+  const REFUSALS = [
+    LOCKED,
+    "The machine is locked. Check it, then press Unlock in the Machine panel.",
+    "Machine not connected",
+    "Machine status stale — waiting for a fresh status report",
+    "Design changed -- regenerate G-code",
+    "Kerf hasn't read if this machine homes. Press Home in the Machine panel, or reconnect.",
+    "Your work origin was set before homing. In the Machine panel, press Home, then set it again.",
+  ];
+
+  it.each(HAPPENED)("%s: with what follows it is under 95 characters", (_n, was) => {
+    for (const reason of REFUSALS) {
+      const line = homingLine({ ok: false, reason }, false, was);
+      // Null leaves the line to the refusal alone, whole.
+      if (line === null) continue;
+      expect(line.length).toBeLessThan(95);
+      const namesTheWayOut =
+        was.outcome === "noAnswer" || (was.outcome === "alarm" && reason === LOCKED);
+      if (!namesTheWayOut) expect(line.endsWith(` ${reason}`)).toBe(true);
+    }
+    const homes = homingLine({ ok: true, homesFirst: true }, false, was)!;
+    expect(homes.length).toBeLessThan(95);
+    expect(homes.endsWith(` ${SHORT}`)).toBe(true);
+    // Alone, it is the whole sentence.
+    expect(homingLine({ ok: true }, false, was)).toBe(notStartedWords(was));
+  });
+
+  it("a restart leaves room for the lock and its way out", () => {
+    const was = last("stopped", { stoppedBy: "restart" });
+    expect(homingLine({ ok: false, reason: LOCKED }, false, was)).toBe(
+      `The machine restarted. ${LOCKED}`
+    );
+  });
+
+  const FAILED: [LastHoming, string, string][] = [
+    [
+      last("refused"),
+      "The machine refused to home, so nothing was started.",
+      "Homing was refused.",
+    ],
+    [
+      last("notReady"),
+      "The machine didn't report ready, so nothing was started.",
+      "The machine didn't report ready.",
+    ],
+    [
+      last("stopped", { stoppedBy: "restart" }),
+      "The machine restarted while homing, so nothing was started.",
+      "The machine restarted.",
+    ],
+  ];
+  const HOME_AGAIN = "Press Home in the Machine panel.";
+
+  it.each(FAILED)("%#: a failed homing says what to do, before a homing press too", (was, a, b) => {
+    expect(notStartedWords(was)).toBe(`${a} ${HOME_AGAIN}`);
+    const homes = homingLine({ ok: true, homesFirst: true }, false, was)!;
+    expect(homes).toBe(`${b} ${HOME_AGAIN} ${SHORT}`);
+    expect(homes.length).toBeLessThan(95);
+  });
+
+  it.each(FAILED)("%#: where the gate gives a reason, that is what says what to do", (was, a) => {
+    const reason = "Generate G-code first";
+    const line = homingLine({ ok: false, reason }, false, was)!;
+    expect(line.endsWith(` ${reason}`)).toBe(true);
+    expect(line).not.toContain(HOME_AGAIN);
+    // The longer words, where there is room for them.
+    if (`${a} ${reason}`.length < 95) expect(line).toBe(`${a} ${reason}`);
+  });
+
+  it("a gate that gave no reason leaves a true sentence", () => {
+    expect(homingLine({ ok: true }, false, last("gate"))).toBe(
+      "Kerf couldn't check the job, so nothing was started."
+    );
+  });
+
+  it.each([
+    ["gate", last("gate", { reason: "Machine is running — wait for Ready" })],
+    ["locked", last("locked")],
+    ["unread", last("unread")],
+  ])("%s: the gate's reason shows only while the gate gives it", (_n, was) => {
+    const reason = notStartedWords(was)!;
+    expect(homingLine({ ok: false, reason }, false, was)).toBe(reason);
+    expect(homingLine({ ok: false, reason: "Generate G-code first" }, false, was)).toBeNull();
+    expect(homingLine({ ok: true }, false, was)).toBeNull();
+    expect(homingLine({ ok: true, homesFirst: true }, false, was)).toBe(HOMES_FIRST_LINE);
   });
 });
 

@@ -93,6 +93,20 @@ pub enum UnitsValidity {
     Inches,
 }
 
+/// Whether this machine homes (`$22`), as read on the current connection.
+/// `Unread` is never "homed" and never "no homing here".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HomingSetting {
+    /// No clear `$22` since the connect or the last settings write.
+    #[default]
+    Unread,
+    /// `$22=0` was read.
+    Off,
+    /// `$22` was read as another number.
+    On,
+}
+
 /// A parsed, validated GRBL status snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,6 +165,13 @@ pub struct GrblSnapshot {
     /// The current barrier observation's MPos, else `None`.
     #[serde(default)]
     pub observed_pos: Option<[f64; 3]>,
+    /// `$22` as native read it on this connection.
+    #[serde(default)]
+    pub homing: HomingSetting,
+    /// The controller is locked, the lock came from Kerf's own reset, and no
+    /// other alarm has been seen since the last completed home.
+    #[serde(default)]
+    pub reset_lock: bool,
 }
 
 impl GrblSnapshot {
@@ -251,6 +272,8 @@ pub fn parse_status_frame(raw: &str, epoch: u64, seq: u64) -> Option<GrblSnapsho
         motion_pending: false,
         observed_seq: None,
         observed_pos: None,
+        homing: HomingSetting::Unread,
+        reset_lock: false,
     })
 }
 

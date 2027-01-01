@@ -42,6 +42,18 @@ function buildRecentFilesItems(): MenuItem[] {
 const MENU_COUNT = 6; // File, Edit, View, Arrange, Tools, Help
 const HELP_MENU = MENU_COUNT - 1;
 const GUIDE_REFUSAL = "Disconnect the laser first, then open the Welcome Guide.";
+const TRACE_REFUSAL = "Select one picture first, then choose Trace Image.";
+
+/**
+ * Open the command palette by its own key. The palette clears the last search when it
+ * hears the key, not when it opens, so opening it through the store would bring back
+ * old words with Enter ready to run them.
+ */
+function pressFindKey() {
+  document.body.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true })
+  );
+}
 
 export function MenuBar() {
   const projectName = useStore((s) => s.projectName);
@@ -93,6 +105,18 @@ export function MenuBar() {
     [openIndex, focusTrigger]
   );
 
+  // A press anywhere but on the open menu or its title closes it. Capture, so nothing
+  // under the pointer can keep the press to itself.
+  useEffect(() => {
+    if (openIndex === null) return;
+    function closeOnOutsidePress(e: PointerEvent) {
+      const menu = triggerRefs.current[openIndex!]?.parentElement;
+      if (!menu?.contains(e.target as Node)) setOpenIndex(null);
+    }
+    document.addEventListener("pointerdown", closeOnOutsidePress, true);
+    return () => document.removeEventListener("pointerdown", closeOnOutsidePress, true);
+  }, [openIndex]);
+
   const makeMenuProps = (index: number) => ({
     triggerRef: (el: HTMLButtonElement | null) => {
       triggerRefs.current[index] = el;
@@ -100,6 +124,14 @@ export function MenuBar() {
     isOpen: openIndex === index,
     onOpen: () => setOpenIndex(index),
     onClose: () => setOpenIndex(null),
+    // The row holding focus goes with the menu, so focus returns to the title.
+    onEscape: () => {
+      setOpenIndex(null);
+      focusTrigger(index);
+    },
+    otherIsOpen: openIndex !== null && openIndex !== index,
+    // The late close after the pointer leaves must not shut a menu opened since.
+    onPointerGone: () => setOpenIndex((open) => (open === index ? null : open)),
   });
 
   return (
@@ -137,6 +169,7 @@ export function MenuBar() {
         items={[
           { label: "New", shortcut: "Ctrl+N", action: fileOperations.newProject },
           { label: "Open...", shortcut: "Ctrl+O", action: fileOperations.openProject },
+          { label: "Open Unsaved Copy...", action: fileOperations.openUnsavedCopy },
           ...buildRecentFilesItems(),
           { type: "separator" },
           { label: "Save", shortcut: "Ctrl+S", action: fileOperations.saveProject },
@@ -157,13 +190,14 @@ export function MenuBar() {
           { label: "Undo", shortcut: "Ctrl+Z", action: () => useStore.getState().undo() },
           { label: "Redo", shortcut: "Ctrl+Shift+Z", action: () => useStore.getState().redo() },
           { type: "separator" },
-          { label: "Cut", shortcut: "Ctrl+X", action: cutSelection },
-          { label: "Copy", shortcut: "Ctrl+C", action: copySelection },
+          { label: "Cut", shortcut: "Ctrl+X", needs: 1, action: cutSelection },
+          { label: "Copy", shortcut: "Ctrl+C", needs: 1, action: copySelection },
           { label: "Paste", shortcut: "Ctrl+V", action: () => pasteClipboard(false) },
           { label: "Paste in Place", shortcut: "Alt+V", action: () => pasteClipboard(true) },
           {
             label: "Duplicate",
             shortcut: "Ctrl+D",
+            needs: 1,
             action: duplicateSelection,
           },
           { type: "separator" },
@@ -191,6 +225,7 @@ export function MenuBar() {
           {
             label: "Convert to Path",
             shortcut: "Ctrl+Shift+C",
+            needs: 1,
             action: () => {
               const s = useStore.getState();
               for (const id of s.selectedIds) {
@@ -207,6 +242,7 @@ export function MenuBar() {
           {
             label: "Delete",
             shortcut: "Del",
+            needs: 1,
             action: deleteSelection,
           },
         ]}
@@ -240,6 +276,7 @@ export function MenuBar() {
           {
             label: "Frame Selection",
             shortcut: "Ctrl+Shift+A",
+            needs: 1,
             action: () => useStore.getState().zoomToFitSelection(),
           },
           {
@@ -264,86 +301,107 @@ export function MenuBar() {
         label="Arrange"
         {...makeMenuProps(3)}
         items={[
-          { label: "Group", shortcut: "Ctrl+G", action: () => useStore.getState().groupSelected() },
+          {
+            label: "Group",
+            shortcut: "Ctrl+G",
+            needs: 2,
+            action: () => useStore.getState().groupSelected(),
+          },
           {
             label: "Ungroup",
             shortcut: "Ctrl+U",
+            needs: "group",
             action: () => useStore.getState().ungroupSelected(),
           },
           { type: "separator" },
           {
             label: "Rotate 90 CW",
             shortcut: "]",
+            needs: 1,
             action: () => useStore.getState().rotate90("cw"),
           },
           {
             label: "Rotate 90 CCW",
             shortcut: "[",
+            needs: 1,
             action: () => useStore.getState().rotate90("ccw"),
           },
           { type: "separator" },
           {
             label: "Align Left",
             shortcut: "Ctrl+Shift+Left",
+            needs: 2,
             action: () => useStore.getState().alignObjects("left"),
           },
           {
             label: "Align Right",
             shortcut: "Ctrl+Shift+Right",
+            needs: 2,
             action: () => useStore.getState().alignObjects("right"),
           },
           {
             label: "Align Top",
             shortcut: "Ctrl+Shift+Up",
+            needs: 2,
             action: () => useStore.getState().alignObjects("top"),
           },
           {
             label: "Align Bottom",
             shortcut: "Ctrl+Shift+Down",
+            needs: 2,
             action: () => useStore.getState().alignObjects("bottom"),
           },
-          { label: "Align H-Center", action: () => useStore.getState().alignObjects("hcenter") },
-          { label: "Align V-Center", action: () => useStore.getState().alignObjects("vcenter") },
+          {
+            label: "Align H-Center",
+            needs: 2,
+            action: () => useStore.getState().alignObjects("hcenter"),
+          },
+          {
+            label: "Align V-Center",
+            needs: 2,
+            action: () => useStore.getState().alignObjects("vcenter"),
+          },
           { type: "separator" },
           {
             label: "Distribute H",
+            needs: 3,
             action: () => useStore.getState().distributeObjects("horizontal"),
           },
           {
             label: "Distribute V",
+            needs: 3,
             action: () => useStore.getState().distributeObjects("vertical"),
           },
           { type: "separator" },
           {
             label: "Flip Horizontal",
             shortcut: "Ctrl+Shift+H",
+            needs: 1,
             action: () => flipSelection("horizontal"),
           },
           {
             label: "Flip Vertical",
             shortcut: "Ctrl+Shift+V",
+            needs: 1,
             action: () => flipSelection("vertical"),
           },
           { type: "separator" },
           {
             label: "Bring Forward",
             shortcut: "PgUp",
-            action: () => {
-              const s = useStore.getState();
-              for (const id of s.selectedIds) s.moveObjectForward(id);
-            },
+            needs: 1,
+            action: () => useStore.getState().moveSelectionInOrder("forward"),
           },
           {
             label: "Send Backward",
             shortcut: "PgDn",
-            action: () => {
-              const s = useStore.getState();
-              for (const id of [...s.selectedIds].reverse()) s.moveObjectBackward(id);
-            },
+            needs: 1,
+            action: () => useStore.getState().moveSelectionInOrder("backward"),
           },
           {
             label: "Bring to Front",
             shortcut: "Ctrl+PgUp",
+            needs: 1,
             action: () => {
               const s = useStore.getState();
               for (const id of s.selectedIds) s.moveObjectToFront(id);
@@ -352,6 +410,7 @@ export function MenuBar() {
           {
             label: "Send to Back",
             shortcut: "Ctrl+PgDn",
+            needs: 1,
             action: () => {
               const s = useStore.getState();
               for (const id of [...s.selectedIds].reverse()) s.moveObjectToBack(id);
@@ -360,10 +419,12 @@ export function MenuBar() {
           { type: "separator" },
           {
             label: "Grid Array (3x3, 5mm)",
+            needs: 1,
             action: () => useStore.getState().gridArray(3, 3, 5, 5),
           },
           {
             label: "Circular Array (6)",
+            needs: 1,
             action: () => {
               const s = useStore.getState();
               if (s.selectedIds.length === 0) return;
@@ -376,6 +437,7 @@ export function MenuBar() {
           { type: "separator" },
           {
             label: "Lock Selected",
+            needs: 1,
             action: () => {
               const s = useStore.getState();
               s.withUndo("lock", () => {
@@ -401,16 +463,29 @@ export function MenuBar() {
         label="Tools"
         {...makeMenuProps(4)}
         items={[
-          { label: "Boolean Union", action: () => useStore.getState().booleanUnion() },
-          { label: "Boolean Difference", action: () => useStore.getState().booleanDifference() },
+          { label: "Boolean Union", needs: 2, action: () => useStore.getState().booleanUnion() },
+          {
+            label: "Boolean Difference",
+            needs: 2,
+            action: () => useStore.getState().booleanDifference(),
+          },
           {
             label: "Boolean Intersection",
+            needs: 2,
             action: () => useStore.getState().booleanIntersection(),
           },
-          { label: "Boolean XOR", action: () => useStore.getState().booleanXor() },
+          { label: "Boolean XOR", needs: 2, action: () => useStore.getState().booleanXor() },
           { type: "separator" },
-          { label: "Offset Outward (+1mm)", action: () => useStore.getState().offsetPaths(1) },
-          { label: "Offset Inward (-1mm)", action: () => useStore.getState().offsetPaths(-1) },
+          {
+            label: "Offset Outward (+1mm)",
+            needs: 1,
+            action: () => useStore.getState().offsetPaths(1),
+          },
+          {
+            label: "Offset Inward (-1mm)",
+            needs: 1,
+            action: () => useStore.getState().offsetPaths(-1),
+          },
           { type: "separator" },
           { label: "Material Test Grid...", action: () => openMaterialTest() },
           { type: "separator" },
@@ -423,6 +498,7 @@ export function MenuBar() {
                 openImageTrace();
               } else {
                 s.addConsoleLine("Select an image object to trace", "error");
+                s.setStatusMessage(TRACE_REFUSAL);
               }
             },
           },
@@ -445,6 +521,7 @@ export function MenuBar() {
             shortcut: "?",
             action: () => openKeyboardShortcuts(),
           },
+          { label: "Find a Command...", shortcut: "Ctrl+K", action: pressFindKey },
           { type: "separator" },
           {
             label: "Welcome Guide",
@@ -476,9 +553,14 @@ export function MenuBar() {
 interface MenuItem {
   label?: string;
   shortcut?: string;
+  /** How many shapes, or that a group, must be selected before this row can do anything. */
+  needs?: number | "group";
   action?: () => void;
   type?: "separator";
 }
+
+const selectWords = (needs: MenuItem["needs"] = 1) =>
+  needs === "group" ? "Select a group" : needs === 1 ? "Select a shape" : `Select ${needs} shapes`;
 
 interface MenuButtonProps {
   label: string;
@@ -487,13 +569,48 @@ interface MenuButtonProps {
   isOpen: boolean;
   onOpen: () => void;
   onClose: () => void;
+  /** Escape on a row: closes, and gives focus back to the title. */
+  onEscape: () => void;
+  /** Another menu of the bar is open, so entering this one switches to it. */
+  otherIsOpen: boolean;
+  onPointerGone: () => void;
 }
 
-function MenuButton({ label, items, triggerRef, isOpen, onOpen, onClose }: MenuButtonProps) {
+function MenuButton({
+  label,
+  items,
+  triggerRef,
+  isOpen,
+  onOpen,
+  onClose,
+  onEscape,
+  otherIsOpen,
+  onPointerGone,
+}: MenuButtonProps) {
+  const selectedCount = useStore((s) => s.selectedIds.length);
+  const groupSelected = useStore((s) =>
+    s.selectedIds.some((id) => s.objectsById.get(id)?.type === "group")
+  );
+  const tooFew = ({ needs = 0 }: MenuItem) =>
+    needs === "group" ? !groupSelected : selectedCount < needs;
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Opened by the pointer moving in: the click that follows must not shut it again.
+  const openedByHover = useRef(false);
 
+  function handleEnter() {
+    cancelClose();
+    if (!otherIsOpen) return;
+    openedByHover.current = true;
+    onOpen();
+  }
+  function handleClick() {
+    if (isOpen && !openedByHover.current) onClose();
+    else onOpen();
+    openedByHover.current = false;
+  }
   function scheduleClose() {
-    closeTimer.current = setTimeout(() => onClose(), 100);
+    openedByHover.current = false;
+    closeTimer.current = setTimeout(onPointerGone, 100);
   }
   function cancelClose() {
     if (closeTimer.current) {
@@ -513,7 +630,7 @@ function MenuButton({ label, items, triggerRef, isOpen, onOpen, onClose }: MenuB
   }
 
   return (
-    <div style={{ position: "relative" }} onMouseEnter={cancelClose} onMouseLeave={scheduleClose}>
+    <div style={{ position: "relative" }} onMouseEnter={handleEnter} onMouseLeave={scheduleClose}>
       <button
         ref={triggerRef}
         role="menuitem"
@@ -537,7 +654,7 @@ function MenuButton({ label, items, triggerRef, isOpen, onOpen, onClose }: MenuB
         onMouseLeave={(e) => {
           if (!isOpen) e.currentTarget.style.background = "none";
         }}
-        onClick={() => (isOpen ? onClose() : onOpen())}
+        onClick={handleClick}
         onKeyDown={handleTriggerKeyDown}
       >
         {label}
@@ -555,6 +672,9 @@ function MenuButton({ label, items, triggerRef, isOpen, onOpen, onClose }: MenuB
             borderRadius: "var(--radius-md)",
             boxShadow: "var(--shadow-panel)",
             minWidth: "200px",
+            // A long menu scrolls in a short window, so its last rows stay reachable.
+            maxHeight: "calc(100vh - 44px)",
+            overflowY: "auto",
             padding: "4px 0",
             zIndex: 1000,
           }}
@@ -574,6 +694,7 @@ function MenuButton({ label, items, triggerRef, isOpen, onOpen, onClose }: MenuB
               <button
                 key={i}
                 role="menuitem"
+                aria-disabled={tooFew(item) || undefined}
                 style={{
                   display: "flex",
                   width: "100%",
@@ -581,30 +702,42 @@ function MenuButton({ label, items, triggerRef, isOpen, onOpen, onClose }: MenuB
                   alignItems: "center",
                   background: "none",
                   border: "none",
-                  color: "var(--text-primary)",
-                  padding: "6px 12px",
-                  cursor: "pointer",
+                  color: tooFew(item) ? "var(--text-disabled)" : "var(--text-primary)",
+                  padding: "5px 12px",
+                  // One line each, all starting at the left, so the column can be scanned.
+                  whiteSpace: "nowrap",
+                  textAlign: "left",
+                  cursor: tooFew(item) ? "default" : "pointer",
                   fontSize: "13px",
+                  // Inside the row: the scrolling box would clip a ring drawn outside it.
+                  outlineOffset: "-2px",
                 }}
-                onMouseEnter={(e) => (e.currentTarget.style.background = "var(--bg-hover)")}
+                onMouseEnter={(e) => {
+                  if (!tooFew(item)) e.currentTarget.style.background = "var(--bg-hover)";
+                }}
                 onMouseLeave={(e) => (e.currentTarget.style.background = "none")}
                 onKeyDown={(e) => {
                   if (e.key === "Escape") {
                     e.stopPropagation();
-                    onClose();
+                    onEscape();
                   }
                 }}
                 onClick={() => {
+                  // The menu stays open, so the reason on the row can be read.
+                  if (tooFew(item)) return;
                   item.action?.();
                   onClose();
                 }}
               >
-                <span>{item.label}</span>
-                {item.shortcut && (
+                {/* Only a long recent file name reaches the limit. */}
+                <span style={{ maxWidth: "320px", overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {item.label}
+                </span>
+                {(tooFew(item) || item.shortcut) && (
                   <span
                     style={{ color: "var(--text-muted)", fontSize: "11px", marginLeft: "24px" }}
                   >
-                    {item.shortcut}
+                    {tooFew(item) ? selectWords(item.needs) : item.shortcut}
                   </span>
                 )}
               </button>

@@ -3,6 +3,7 @@ import { useFocusTrap } from "../lib/hooks/useFocusTrap";
 import type { ReactNode, ErrorInfo } from "react";
 import type { DesignObject } from "./types";
 import { MenuBar } from "../components/topbar/MenuBar";
+import { CloseQuestion } from "../components/topbar/CloseQuestion";
 import { Toolbar } from "../components/toolbar/Toolbar";
 import { Viewport } from "../components/viewport/Viewport";
 import { LayerPanel } from "../components/panels/LayerPanel";
@@ -32,8 +33,14 @@ import { VariableTextDialog } from "../components/panels/VariableTextDialog";
 import { NestingDialog } from "../components/panels/NestingDialog";
 import { useKeyboardShortcuts } from "../lib/shortcuts";
 import { handleFileDrop } from "../lib/fileDrop";
+import { installCloseGuard } from "../lib/closeGuard";
 import { loadProjectWithMigrations, parseAndValidateProject } from "../lib/fileOps";
-import { startAutoSave, checkRecoveryFile, clearRecoveryFile } from "../lib/autoSave";
+import {
+  startAutoSave,
+  checkRecoveryFile,
+  claimRecoveryFile,
+  clearRecoveryFile,
+} from "../lib/autoSave";
 import { OnboardingOverlay, shouldShowOnboarding } from "../components/panels/OnboardingOverlay";
 import { useStore } from "./store";
 import { generateId } from "./store/storeTypes";
@@ -65,7 +72,7 @@ class ViewportErrorBoundary extends Component<{ children: ReactNode }, { error: 
           <div
             style={{
               fontSize: "11px",
-              color: "var(--text-tertiary)",
+              color: "var(--text-muted)",
               maxWidth: "300px",
               textAlign: "center",
             }}
@@ -158,9 +165,18 @@ export function importPdfVectors(objects: DesignObject[]) {
   s.withUndo("pdf-import", () => objects.forEach((obj) => s.addObject(obj)));
 }
 
+/** Trailing "(N)" for the Properties section header when several objects are
+ *  selected. Same derivation as the panel: selected ids that name a live object.
+ *  Selectors return stable store references; the count is derived outside. */
+function PropertiesSelectionCount() {
+  const selectedIds = useStore((s) => s.selectedIds);
+  const objects = useStore((s) => s.objects);
+  const count = objects.filter((o) => selectedIds.includes(o.id)).length;
+  return count > 1 ? <>({count})</> : null;
+}
+
 export default function App() {
   useKeyboardShortcuts();
-  const activeLayerIndex = useStore((s) => s.activeLayerIndex);
   const openDialogs = useStore((s) => s.openDialogs);
   const dialogData = useStore((s) => s.dialogData);
   const closeDialog = useStore((s) => s.closeDialog);
@@ -177,6 +193,9 @@ export default function App() {
   // selector, no new object/array return, no Error-185 risk.
   const [materialLibraryOpen, setMaterialLibraryOpen] = useState(false);
   const [propertiesPanelOpen, setPropertiesPanelOpen] = useState(false);
+
+  // Never taken down: a crash of this tree must not lose the guard's word.
+  useEffect(installCloseGuard, []);
 
   useEffect(() => {
     startAutoSave(60000);
@@ -260,6 +279,7 @@ export default function App() {
         </div>
       )}
       <MenuBar />
+      <CloseQuestion />
       <div style={{ display: "flex", flex: 1, overflow: "hidden" }}>
         <Toolbar />
         <div
@@ -295,18 +315,20 @@ export default function App() {
           <ActiveLayerStrip />
 
           {/* Region 2 — Scrollable middle: panels in workflow order */}
-          <div style={{ flex: 1, overflow: "auto", minHeight: 0 }}>
+          <div style={{ flex: 1, overflow: "auto", overflowX: "hidden", minHeight: 0 }}>
             <LayerPanel />
             <MachinePanel />
             <CollapsibleSection
               title="Materials"
               open={materialLibraryOpen}
               onToggle={() => setMaterialLibraryOpen((v) => !v)}
+              keepMounted
             >
-              <MaterialLibrary />
+              <MaterialLibrary shown={materialLibraryOpen} />
             </CollapsibleSection>
             <CollapsibleSection
               title="Properties"
+              meta={<PropertiesSelectionCount />}
               open={propertiesPanelOpen}
               onToggle={() => setPropertiesPanelOpen((v) => !v)}
             >
@@ -386,7 +408,6 @@ export default function App() {
         }}
         onImportVector={importPdfVectors}
         generateId={generateId}
-        defaultLayerIndex={activeLayerIndex}
       />
       <VariableTextDialog
         open={openDialogs.has("variableText")}
@@ -467,7 +488,11 @@ export default function App() {
                       JSON.stringify(result.project),
                       "recovery.kerf"
                     );
-                    if (validated) loadProjectWithMigrations(validated);
+                    if (validated && loadProjectWithMigrations(validated)) {
+                      // Nothing but recovery.kerf holds this work yet: it is unsaved.
+                      useStore.getState().setDirty(true);
+                      claimRecoveryFile();
+                    }
                   }
                   setRecoveryOffer(null);
                 }}

@@ -44,6 +44,7 @@ const mockStat = vi.fn();
 const mockRemove = vi.fn();
 const mockMkdir = vi.fn();
 const mockRename = vi.fn();
+const mockExists = vi.fn().mockResolvedValue(false);
 
 vi.mock("@tauri-apps/plugin-fs", () => ({
   writeTextFile: mockWriteTextFile,
@@ -53,11 +54,13 @@ vi.mock("@tauri-apps/plugin-fs", () => ({
   remove: mockRemove,
   mkdir: mockMkdir,
   rename: mockRename,
+  exists: mockExists,
 }));
 
 // autoSave imports @tauri-apps/api/path for appDataDir — stub it
 vi.mock("@tauri-apps/api/path", () => ({
-  appDataDir: vi.fn().mockResolvedValue("/mock/appdata/"),
+  appDataDir: vi.fn().mockResolvedValue("/mock/appdata"),
+  join: async (...parts: string[]) => parts.join("/"),
 }));
 
 // ─── Module-level mocks for autoSave / recentFiles ───────────────────────────
@@ -238,6 +241,38 @@ describe("checkUnsavedChanges: aborts when save fails", () => {
     await fileOperations.newProject();
 
     expect(useStore.getState().projectName).toBe("Untitled");
+  });
+});
+
+describe("Don't Save: the recovery file goes only after a copy is kept", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    mockRemove.mockResolvedValue(undefined);
+    mockDialogMessage.mockResolvedValueOnce("Don't Save");
+    resetStore();
+  });
+
+  it("copy written → clearRecoveryFile runs, and the project's own file is not touched", async () => {
+    mockWriteTextFile.mockResolvedValueOnce(undefined);
+
+    await fileOperations.newProject();
+
+    expect(useStore.getState().projectName).toBe("Untitled");
+    expect(mockWriteTextFile).toHaveBeenCalledTimes(1);
+    expect(mockWriteTextFile.mock.calls[0][0]).toMatch(/^\/mock\/appdata\/unsaved-.+\.kerf$/);
+    expect(autoSaveModule.clearRecoveryFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("copy fails → New goes ahead, clearRecoveryFile does not run, the console says so", async () => {
+    mockWriteTextFile.mockRejectedValueOnce(new Error("disk full"));
+
+    await fileOperations.newProject();
+
+    expect(useStore.getState().projectName).toBe("Untitled");
+    expect(autoSaveModule.clearRecoveryFile).not.toHaveBeenCalled();
+    const errorLines = useStore.getState().consoleLines.filter((l) => l.type === "error");
+    expect(errorLines.map((l) => l.text).join()).toContain("disk full");
   });
 });
 

@@ -28,6 +28,10 @@ export const MAX_ZOOM = 50;
 /** Offset (mm, both axes) applied by plain Paste; Paste in Place uses 0. */
 export const PASTE_OFFSET_MM = 10;
 
+/** Smallest grid spacing Kerf accepts. The grid is drawn one line at a time, so
+ *  a tiny spacing locks the window, and STOP with it. */
+export const MIN_GRID_MM = 0.5;
+
 /** Format a duration in seconds to a human-readable string (e.g. "3m 12s", "1h 5m"). */
 export function formatTime(secs: number): string {
   if (secs < 60) return `${Math.ceil(secs)}s`;

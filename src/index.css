@@ -62,6 +62,13 @@
   --badge-fill-line-bg: #483c2a;
   --badge-fill-line-text: #e2c08a;
 
+  /* Status bar tint while the machine is busy (D4, 2026-10-02): accent and
+     warning at 22% over the panel, precomputed because color-mix is not safe in
+     every Tauri webview. Alarm is a stronger dark red, so it is not the faintest. */
+  --statusbar-tint-run: #2b3a4c;
+  --statusbar-tint-warning: #4c3f2b;
+  --statusbar-tint-danger: #6c2a2a;
+
   /* Borders */
   --border: rgba(255, 255, 255, 0.08); /* dividers */
   --border-control: rgba(255, 255, 255, 0.38); /* inputs, selects, toggle buttons */
@@ -280,4 +287,9 @@ input[type="radio"]:focus-visible {
   height: clamp(72px, 20vh, 160px);
   background: var(--bg-preview);
   border: 1px solid var(--preview-border);
+}
+
+/* The PDF window's page. In a short window it shrinks, so that the whole page shows. */
+.k-pdf-preview {
+  height: clamp(120px, 30vh, 240px);
 }

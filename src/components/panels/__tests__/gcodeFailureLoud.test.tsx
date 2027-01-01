@@ -19,6 +19,7 @@ import { useStore } from "../../../app/store";
 import type { AppState } from "../../../app/store";
 import type { DesignObject } from "../../../app/types";
 import { DEFAULT_LAYERS } from "../../../app/types";
+import * as geometryActions from "../../../app/store/geometryActions";
 import { MachinePanel } from "../MachinePanel";
 import { JobActionBar } from "../JobActionBar";
 
@@ -138,6 +139,51 @@ describe("Rust-engine failure is loud and blocking (fallback deleted)", () => {
     const frame = getByText("FRAME") as HTMLButtonElement;
     expect(frame.disabled).toBe(true);
     expect(frame.title).toBe("Generate G-code first");
+  });
+
+  it("text whose font fails: no result, START/FRAME blocked, the console names the text", async () => {
+    const convert = vi
+      .spyOn(geometryActions, "textObjectToPaths")
+      .mockRejectedValue(new Error("no such font"));
+    try {
+      // The engine works here: only the text is at fault.
+      mockInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd === "list_serial_ports") return [];
+        if (cmd === "serial_get_status")
+          return { status: "<Idle|MPos:0.000,0.000,0.000|FS:0,0>", events: [] };
+        if (cmd === "generate_gcode") return previousResult();
+        return undefined;
+      });
+      useStore.getState().addObject(makeRect("border"));
+      useStore.getState().addObject({
+        ...makeRect("word"),
+        type: "text",
+        name: "KERF",
+        text: "KERF",
+        fontSize: 10,
+        fontFamily: "sans-serif",
+      });
+      const { getByText } = render(
+        <>
+          <MachinePanel />
+          <JobActionBar />
+        </>
+      );
+
+      fireEvent.click(getByText("Generate G-code"));
+      // Either ending writes a line that starts like this, so a job that goes
+      // through fails on the checks below and not on a timeout.
+      await waitFor(() =>
+        expect(consoleTexts().some((t) => /^G-code generat(ed|ion failed)/.test(t))).toBe(true)
+      );
+      expect(useStore.getState().gcodeResult).toBeNull();
+      expect((getByText("START") as HTMLButtonElement).disabled).toBe(true);
+      expect((getByText("FRAME") as HTMLButtonElement).disabled).toBe(true);
+      const errors = useStore.getState().consoleLines.filter((l) => l.type === "error");
+      expect(errors.some((l) => l.text.includes('Text "KERF"'))).toBe(true);
+    } finally {
+      convert.mockRestore();
+    }
   });
 
   it("STALE-regenerate failure: gcodeResult keeps its previous value, stale gate still blocks", async () => {

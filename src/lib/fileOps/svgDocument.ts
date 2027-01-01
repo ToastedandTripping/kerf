@@ -28,16 +28,28 @@ function getMatrixScale(m: Matrix) {
   return { sx: Math.sqrt(m[0] * m[0] + m[1] * m[1]), sy: Math.sqrt(m[2] * m[2] + m[3] * m[3]) };
 }
 
+/**
+ * The numbers in a list. Optimisers drop every separator the format lets them,
+ * so `10-5` is 10 and -5, and `.5.5` is 0.5 twice. Text that is not a number
+ * makes the whole list null, so that the shape is refused, not moved.
+ */
+function readNumbers(text: string): number[] | null {
+  const number = /[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/g;
+  if (/[^\s,]/.test(text.replace(number, " "))) return null;
+  return (text.match(number) ?? []).map(Number);
+}
+
+/** A transform this cannot read. `hasUnreadableNumber` leaves its shapes out. */
+const unreadableMatrix: Matrix = [NaN, NaN, NaN, NaN, NaN, NaN];
+
 function parseTransformAttr(attr: string): Matrix {
   let result: Matrix = [...identityMatrix];
   const transforms = attr.match(/\w+\([^)]*\)/g);
   if (!transforms) return result;
   for (const t of transforms) {
     const name = t.match(/^(\w+)/)?.[1] || "";
-    const nums = (t.match(/\(([^)]+)\)/)?.[1] || "")
-      .split(/[\s,]+/)
-      .map(Number)
-      .filter((n) => !isNaN(n));
+    const nums = readNumbers(t.match(/\(([^)]+)\)/)?.[1] || "");
+    if (!nums) return unreadableMatrix;
     let m: Matrix;
     switch (name) {
       case "translate":
@@ -391,16 +403,30 @@ const NUMBER_ATTRS: Record<string, readonly string[]> = {
 // `10mm` as 50 or 10 units, which is the wrong size.
 const PLAIN_SIZE = /^\s*[-+]?(\d+(\.\d*)?|\.\d+)(e[-+]?\d+)?(px)?\s*$/i;
 
-// Millimetres are right only where one unit already is one millimetre.
+// Read only where `mmInUnits` knows how many units a millimetre is.
 const MM_SIZE = /^\s*[-+]?(\d+(\.\d*)?|\.\d+)(e[-+]?\d+)?mm\s*$/i;
 
-const hasUnreadableNumber = ({ el, tag }: Shape, scale: number): boolean =>
+/** How many units one millimetre is, or null where `10mm` would be read wrongly. */
+function mmInUnits(svg: SVGSVGElement, scale: number): number | null {
+  if (!svg.getAttribute("viewBox")) return 1 / scale;
+  return scale === 1 ? 1 : null;
+}
+
+/** A length in the units shapes are drawn in, or NaN. Of a list, the first. */
+function lengthInUnits(value: string, unitsPerMm: number | null): number {
+  const length = parseFloat(value);
+  const first = value.trim().split(/[\s,]+/)[0];
+  return unitsPerMm !== null && MM_SIZE.test(first) ? length * unitsPerMm : length;
+}
+
+const hasUnreadableNumber = ({ el, tag, matrix }: Shape, unitsPerMm: number | null): boolean =>
+  !matrix.every(Number.isFinite) ||
   (NUMBER_ATTRS[tag] ?? []).some((attr) => {
     const value = el.getAttribute(attr);
     if (value === null) return false;
     // Text takes a list of positions, and only the first is used.
     if (tag === "text") return Number.isNaN(parseFloat(value));
-    return !(PLAIN_SIZE.test(value) || (scale === 1 && MM_SIZE.test(value)));
+    return !(PLAIN_SIZE.test(value) || (unitsPerMm !== null && MM_SIZE.test(value)));
   });
 
 function isFiniteObject(obj: DesignObject): boolean {
@@ -476,6 +502,16 @@ function readPage(svg: SVGSVGElement, scale: number): { shown: Size; covered: Si
     height: (shown.height / 0.2646) * scale,
   };
   return { shown, covered };
+}
+
+/** The same shape with sharp corners. How a rectangle's corners are rounded never
+ *  decides whether it is the background. */
+function withSharpCorners(shape: Shape): Shape {
+  if (shape.tag !== "rect") return shape;
+  const el = shape.el.cloneNode(false) as Element;
+  el.removeAttribute("rx");
+  el.removeAttribute("ry");
+  return { ...shape, el };
 }
 
 /** `width="100%" height="100%"` is the whole page, whatever the numbers import as. */
@@ -567,6 +603,7 @@ const damagedSvg = (): ImportRead => ({
   leftOut: new Map(),
   clipped: 0,
   page: null,
+  frame: null,
   fonts: [],
   preview: null,
   build: () => [],
@@ -591,6 +628,7 @@ function readSvgDocument(svgText: string): ImportRead {
   if (!svg || doc.getElementsByTagName("parsererror").length > 0) return damagedSvg();
 
   const globalScale = computeGlobalScale(svg);
+  const unitsPerMm = mmInUnits(svg, globalScale);
   const styleMap = parseEmbeddedStyles(svg);
 
   const vbOffset = getViewBoxOffset(svg);
@@ -606,6 +644,7 @@ function readSvgDocument(svgText: string): ImportRead {
       shape.el,
       shape.matrix,
       globalScale,
+      unitsPerMm,
       styleMap,
       layerIndex,
       shape.paint
@@ -618,7 +657,7 @@ function readSvgDocument(svgText: string): ImportRead {
     // An unstroked 100% by 100% rectangle is a background, and is set aside as
     // one. A stroked one would be cut at the wrong size.
     const background100 = isFullPageRect(shape) && shape.paint.stroke.state !== "paint";
-    const obj = hasUnreadableNumber(shape, globalScale) && !background100 ? null : make(shape, 0);
+    const obj = hasUnreadableNumber(shape, unitsPerMm) && !background100 ? null : make(shape, 0);
     if (!obj || !isFiniteObject(obj)) {
       countLeftOut(walked, "unreadable");
       continue;
@@ -627,9 +666,12 @@ function readSvgDocument(svgText: string): ImportRead {
     const { stroke, fill } = shape.paint;
     const stroked = stroke.state === "paint";
     const closed = isClosedObject(obj);
-    const background =
-      !stroked &&
-      (isFullPageRect(shape) || (!!page && isRectangle(obj) && coversPage(obj, page.covered)));
+    const coversAsRectangle = (): boolean => {
+      if (!page) return false;
+      const sharp = make(withSharpCorners(shape), 0);
+      return !!sharp && isRectangle(sharp) && coversPage(sharp, page.covered);
+    };
+    const background = !stroked && (isFullPageRect(shape) || coversAsRectangle());
     const rowFill: FillState =
       fill.state !== "paint" ? fill.state : fill.hex === "#ffffff" ? "white" : "paint";
     // For an outline, an absent fill and `fill="none"` are the same row.
@@ -677,6 +719,8 @@ function readSvgDocument(svgText: string): ImportRead {
     leftOut: walked.leftOut,
     clipped,
     page: page?.shown ?? null,
+    // The walk takes the viewBox corner off, so the page starts at 0, 0.
+    frame: page && { x: 0, y: 0, ...page.covered },
     fonts: extractTextFonts(doc),
     preview,
     build(choices) {
@@ -707,13 +751,8 @@ export function importSvgWithLayers(
 function computeGlobalScale(svg: SVGSVGElement): number {
   const vb = svg.getAttribute("viewBox");
   const wAttr = svg.getAttribute("width");
-  if (!vb) {
-    if (wAttr) {
-      const widthMm = parseSvgLengthToMm(wAttr);
-      if (widthMm > 0) return 1;
-    }
-    return 0.2646;
-  }
+  // Without a viewBox one user unit is one CSS pixel, whatever the width says.
+  if (!vb) return 0.2646;
   const parts = vb.split(/[\s,]+/).map(Number);
   if (parts.length < 4 || parts[2] === 0) return 1;
   const vbWidth = parts[2];
@@ -776,8 +815,30 @@ function getResolvedStyle(
   return null;
 }
 
-function n(el: Element, attr: string): number {
-  return parseFloat(el.getAttribute(attr) || "0") || 0;
+/** A rounded rectangle's outline, its corners as curves, in the units it is drawn in. */
+function roundedRectPoints(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  rx: number,
+  ry: number
+): PathPoint[] {
+  // How far a handle falls short of the sharp corner, for a quarter of an ellipse.
+  const hx = rx * (1 - 0.5522847498),
+    hy = ry * (1 - 0.5522847498);
+  const right = x + w,
+    bottom = y + h;
+  return [
+    { x, y: y + ry, handleOut: { x, y: y + hy } },
+    { x: x + rx, y, handleIn: { x: x + hx, y } },
+    { x: right - rx, y, handleOut: { x: right - hx, y } },
+    { x: right, y: y + ry, handleIn: { x: right, y: y + hy } },
+    { x: right, y: bottom - ry, handleOut: { x: right, y: bottom - hy } },
+    { x: right - rx, y: bottom, handleIn: { x: right - hx, y: bottom } },
+    { x: x + rx, y: bottom, handleOut: { x: x + hx, y: bottom } },
+    { x, y: bottom - ry, handleIn: { x, y: bottom - hy } },
+  ];
 }
 
 function boundingBox(points: { x: number; y: number }[]) {
@@ -794,10 +855,13 @@ function parseSvgElementForImport(
   el: Element,
   matrix: Matrix,
   scale: number,
+  unitsPerMm: number | null,
   styleMap: Map<string, Record<string, string>>,
   layerIndex: number,
   paint: ShapePaint
 ): DesignObject | null {
+  const n = (from: Element, attr: string): number =>
+    lengthInUnits(from.getAttribute(attr) ?? "", unitsPerMm) || 0;
   const tag = el.tagName.toLowerCase();
   const opacity = parseFloat(getResolvedStyle(el, "opacity", styleMap) || "1");
 
@@ -806,7 +870,7 @@ function parseSvgElementForImport(
   // A colour that cannot be converted becomes the layer's; no fill stays none.
   const resolvedStroke = paint.stroke.hex ?? layerColor;
   const resolvedFill = paint.fill.state === "paint" ? (paint.fill.hex ?? layerColor) : null;
-  const statedWidth = parseFloat(paint.strokeWidth ?? "1");
+  const statedWidth = lengthInUnits(paint.strokeWidth ?? "1", unitsPerMm);
   const widthUnits = Number.isFinite(statedWidth) ? statedWidth : 1;
 
   const base: Omit<DesignObject, "type" | "transform"> = {
@@ -830,15 +894,55 @@ function parseSvgElementForImport(
       const x = n(el, "x"),
         y = n(el, "y"),
         w = n(el, "width"),
-        h = n(el, "height"),
-        rx = n(el, "rx");
+        h = n(el, "height");
       if (w === 0 && h === 0) return null;
+      // A radius the file leaves out, or writes as "auto", is the other one.
+      const stated = (attr: string) => {
+        const value = lengthInUnits(el.getAttribute(attr) ?? "", unitsPerMm);
+        return value >= 0 ? value : null;
+      };
+      const statedX = stated("rx"),
+        statedY = stated("ry");
+      const rx = Math.min(statedX ?? statedY ?? 0, w / 2),
+        ry = Math.min(statedY ?? statedX ?? 0, h / 2);
+      const ms = getMatrixScale(matrix);
+      const cornerX = rx * ms.sx * scale,
+        cornerY = ry * ms.sy * scale;
+      // A rectangle here holds one radius and no turn. Any other rounded one is a path.
+      const oval = Math.abs(cornerX - cornerY) > CURVE_CHORD_TOLERANCE_MM;
       const corners = [
         [x, y],
         [x + w, y],
         [x + w, y + h],
         [x, y + h],
       ].map(([px, py]) => applyMatrix2x3(matrix, px, py));
+      if (rx > 0 && ry > 0 && (isRotated || oval)) {
+        const toMm = (p: { x: number; y: number }) => {
+          const q = applyMatrix2x3(matrix, p.x, p.y);
+          return { x: q.x * scale, y: q.y * scale };
+        };
+        const pts: PathPoint[] = roundedRectPoints(x, y, w, h, rx, ry).map((p) => ({
+          ...toMm(p),
+          ...(p.handleIn && { handleIn: toMm(p.handleIn) }),
+          ...(p.handleOut && { handleOut: toMm(p.handleOut) }),
+        }));
+        const bb = boundingBox(pts);
+        return {
+          ...base,
+          type: "path",
+          transform: {
+            x: bb.x,
+            y: bb.y,
+            width: bb.w,
+            height: bb.h,
+            rotation: 0,
+            scaleX: 1,
+            scaleY: 1,
+          },
+          points: pts,
+          closed: true,
+        };
+      }
       if (isRotated) {
         // Rotated rect → path preserving geometry in world space.
         const pts = corners.map((c) => ({ x: c.x * scale, y: c.y * scale }));
@@ -872,7 +976,7 @@ function parseSvgElementForImport(
           scaleX: 1,
           scaleY: 1,
         },
-        cornerRadius: rx * scale,
+        cornerRadius: rx > 0 && ry > 0 ? cornerX : 0,
       };
     }
     case "circle": {
@@ -1005,11 +1109,8 @@ function parseSvgElementForImport(
     case "polyline":
     case "polygon": {
       const raw = el.getAttribute("points") || "";
-      const nums = raw
-        .trim()
-        .split(/[\s,]+/)
-        .map(Number);
-      if (nums.length < 4) return null;
+      const nums = readNumbers(raw);
+      if (!nums || nums.length < 4) return null;
       const points: { x: number; y: number }[] = [];
       for (let i = 0; i < nums.length - 1; i += 2) {
         const p = applyMatrix2x3(matrix, nums[i], nums[i + 1]);
@@ -1094,7 +1195,7 @@ function parseSvgElementForImport(
         y = n(el, "y");
       const textContent = el.textContent || "";
       if (!textContent.trim()) return null;
-      let fontSize = parseFloat(getResolvedStyle(el, "font-size", styleMap) || "16");
+      let fontSize = lengthInUnits(getResolvedStyle(el, "font-size", styleMap) || "16", unitsPerMm);
       const fontFamily = (getResolvedStyle(el, "font-family", styleMap) || "sans-serif").replace(
         /['"]/g,
         ""

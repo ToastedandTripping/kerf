@@ -27,8 +27,10 @@
 //! no M5, no ack wait). `0x18` is idempotent and realtime; the stop takes no
 //! epoch precondition. Single-flight: a second stop call while the first is
 //! observing is a JOINER — it waits for the first to finish, returns
-//! `last_stop`, and sends no byte at all. `serial_stop_inner` is the only
-//! production writer of an abort `0x18`; no path re-sends it.
+//! `last_stop`, and sends no byte at all. `send_claimed_stop` is the only
+//! production writer of an abort `0x18`; no path re-sends it. Only a claimed
+//! stop reaches it: `serial_stop_inner`, or `serial_stop_if_unsettled`, which
+//! claims under `submit` and only when something may still be going.
 //!
 //! ## Job-line admission (RF-15, submission critical section)
 //!
@@ -41,6 +43,21 @@
 //! spares a refused send the drain). The authoritative check is inside
 //! `admit_and_write`. A refused line returns a `refused: not-admitted:`
 //! contract string and writes nothing.
+//!
+//! The same hold then asks whether the machine is homed (`check_homing`, relay
+//! kerf-own-native-gate): `refused: job-not-homed:`, `job-homing-unread:` or,
+//! for the job's own `$H`, `job-locked:`. The job stays admitted; the page
+//! sends the one stop, or none when an alarm ended the job.
+//!
+//! The check runs for every line, and knows only what Kerf has read by then:
+//!
+//! - Per line, each line has its own drain first, so a restart whose banner has
+//!   come in whole is known before the next line.
+//! - Buffered, the port is drained once, before the first line. After that the
+//!   pump reads one answer, writes what fits, and reads the next. A banner behind
+//!   unread `ok`s is not known yet, and lines can still be written to the
+//!   restarted controller: at most one RX budget (127 bytes). The banner then
+//!   ends the job.
 //!
 //! ### Ordering argument
 //!
@@ -72,7 +89,8 @@
 //!   barrier-only take-and-drop would let a writer pass the check in the gap).
 //! - **Lock order:** `command` → `submit` → `trust` → {`admitted_job`,
 //!   `snapshot`} (leaves; `admitted_job` may nest `snapshot` in
-//!   `set_disconnected`), plus `realtime` → `trust` (connect install).
+//!   `set_disconnected`), plus `realtime` → `trust` (connect install, a
+//!   realtime byte's connection check, and the stamp of Kerf's own reset).
 //!   Nothing takes `submit` while holding `realtime`, `trust` or a leaf.
 //!   Every holder of `trust` releases it before any I/O. Every acquisition
 //!   recovers from poison, so a panicked writer never stops STOP.
@@ -102,6 +120,22 @@
 //! - `units_mm`: the `conn_id` at which `$$` returned `$13=0`; cleared by any
 //!   settings write, `$RST=`, a `$$` without it, and connect/disconnect.
 //!
+//! Facts kept from relay kerf-own-native-facts. `check_homing` refuses job lines
+//! on `homing` and the lock; `serial_stop_if_unsettled` reads the rest:
+//!
+//! - `homing`: `$22` from every `$$` that ended in `ok`. Missing, unreadable
+//!   or contradicting is `Unread`, and so is a new connection, a settings
+//!   write or `$RST=`. A `$$` that did not end in `ok` changes nothing.
+//! - The lock: `locked`, `lock_from_kerf` (a banner within
+//!   `KERF_RESET_BANNER_MS` of Kerf's own reset, no good report since) and
+//!   `other_alarm` (any alarm but a plain 3, a line that may have been one, or
+//!   a lock Kerf did not cause that was there when Kerf sent a reset; only a
+//!   completed home clears it).
+//! - What may still be going: `moving` (a motion write with no literal Idle
+//!   observed since) and `lit` (a console `M3`/`M4` with no `M5` answered
+//!   `ok`). STOP's `close_admission`, a raw `0x18`, connect and disconnect
+//!   clear both. `unsettled()` reads them for `serial_stop_if_unsettled`.
+//!
 //! Ending a job (`serial_job_end`) moves Active→Idle only (CAS); it never
 //! overwrites Unknown.
 
@@ -109,9 +143,9 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use super::grbl_status::{GrblSnapshot, MachineState, PositionKind};
+use super::grbl_status::{GrblSnapshot, HomingSetting, MachineState, PositionKind};
 use super::serial_pump::LineClass;
 
 /// Phase of the serial session.
@@ -176,6 +210,29 @@ pub(crate) fn refused_epoch_mismatch(job: u64, admitted: Option<u64>) -> String 
         None => "none".to_string(),
     };
     format!("{REFUSED_PREFIX} not-admitted: epoch mismatch (job {job}, admitted {admitted})")
+}
+
+/// What a job line is to the homing rule (`check_homing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobLine {
+    /// Exactly `M5`. It cannot move the head or raise power, so it always
+    /// passes: a job sends it before it homes.
+    LaserOff,
+    /// Exactly `$H`, the job's own home.
+    Home,
+    /// Every other line, `M5 S100`, `M5 G0 X1`, `$HX` and `G21` included.
+    Other,
+}
+
+impl JobLine {
+    /// `line` as it goes on the wire, without its line end.
+    pub(crate) fn of(line: &str) -> Self {
+        match line {
+            "M5" => JobLine::LaserOff,
+            "$H" => JobLine::Home,
+            _ => JobLine::Other,
+        }
+    }
 }
 
 /// Type alias to avoid clippy::type_complexity on the observer.
@@ -288,9 +345,15 @@ impl SerialSession {
     }
 
     /// The submission critical section. Takes `submit`, checks admission for
-    /// `epoch`, and on success calls `write` (one `write_all` of the line
-    /// bytes) before dropping `submit`. Returns the write's io result, or a
-    /// `refused: not-admitted:` string with nothing written.
+    /// `epoch`, then that a machine that homes is homed (`check_homing`), and
+    /// on success calls `write` (one `write_all` of the line bytes) before
+    /// dropping `submit`. Returns the write's io result, or a `refused:`
+    /// string with nothing written.
+    ///
+    /// The caller holds `command`, and every line it has read has been noted.
+    /// That is all these checks know. `serial_send` drains the port right before
+    /// each line. The buffered pump drained it before its first line only, so
+    /// answers it has not read yet can be waiting (see the module doc).
     ///
     /// The caller flushes AFTER this returns, outside the lock, and emits
     /// nothing while it is held. **Every job-epoch write goes through here.**
@@ -302,13 +365,40 @@ impl SerialSession {
     pub(crate) fn admit_and_write(
         &self,
         epoch: u64,
+        line: JobLine,
         write: impl FnOnce() -> io::Result<()>,
     ) -> Result<io::Result<()>, String> {
         #[cfg(test)]
         let _rk = lock_rank::hold(lock_rank::SUBMIT, "submit");
         let _submit = self.submit.lock().unwrap_or_else(|e| e.into_inner());
         self.check_admission(Some(epoch))?;
+        self.check_homing(line)?;
         Ok(write())
+    }
+
+    /// The homing rule for a job line (caller holds `submit`). Decided only
+    /// from what native read itself: a machine whose `$22=0` was read on this
+    /// connection is asked nothing, any other must be homed in the current
+    /// trust epoch. `$H` is how a job gets there, but not out of a lock Kerf's
+    /// own reset does not explain: the head may be against its end.
+    fn check_homing(&self, line: JobLine) -> Result<(), String> {
+        let t = self.trust();
+        let code = match line {
+            JobLine::LaserOff => return Ok(()),
+            JobLine::Home if t.locked && !t.reset_lock() => "job-locked",
+            JobLine::Home => return Ok(()),
+            JobLine::Other if t.homed() || t.homing == HomingSetting::Off => return Ok(()),
+            JobLine::Other if t.homing == HomingSetting::On => "job-not-homed",
+            JobLine::Other => "job-homing-unread",
+        };
+        Err(refusal(code))
+    }
+
+    /// Tests: a machine that does not home, as if `$22=0` had been read. A rig
+    /// whose job is not about homing says so with this.
+    #[cfg(test)]
+    pub(crate) fn state_no_homing(&self) {
+        self.trust().homing = HomingSetting::Off;
     }
 
     /// Pre-lock fast-fail: phase + epoch, no generation capture. An
@@ -348,8 +438,14 @@ impl SerialSession {
             self.submit.try_lock().is_err(),
             "close_admission: submit must be held while admission closes"
         );
-        // Motion trust: a STOP invalidates position, before its `0x18`.
-        self.trust().bump();
+        // Motion trust: a STOP invalidates position, before its `0x18`. It
+        // also answers for whatever was still going, in this same hold, so a
+        // second stop that waited on `submit` finds nothing left to stop.
+        {
+            let mut t = self.trust();
+            t.bump();
+            t.clear_going();
+        }
         #[cfg(test)]
         let _rk = lock_rank::hold(lock_rank::ADMITTED_JOB, "admitted_job");
         let mut aj = self.admitted_job.lock().unwrap_or_else(|e| e.into_inner());
@@ -459,6 +555,9 @@ pub(crate) const OBSERVE_SAME_POS_MM: f64 = 0.002;
 /// Bound on the barrier's probe read: the first status frame after its `?`.
 pub(crate) const OBSERVE_PROBE_MS: u64 = 500;
 
+/// A banner read within this long of Kerf's own reset is that reset's banner.
+pub(crate) const KERF_RESET_BANNER_MS: u64 = 5000;
+
 /// One barrier observation: the status frame read after the barrier's own
 /// probe, with the trust basis captured when the barrier began.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -500,11 +599,66 @@ pub(crate) struct MotionTrust {
     /// barrier's basis: a barrier that straddles a job admission records
     /// nothing (Razor B1 N1).
     pub(crate) job_admissions: u64,
+    /// `$22` on this connection.
+    pub(crate) homing: HomingSetting,
+    /// When Kerf's last reset went out.
+    pub(crate) reset_sent_at: Option<Instant>,
+    /// The last banner was Kerf's own reset, and no good report came since.
+    pub(crate) lock_from_kerf: bool,
+    /// Since the last completed home: an alarm other than a plain 3, a line
+    /// that may have been one, or a lock Kerf's reset found and did not cause.
+    pub(crate) other_alarm: bool,
+    /// The controller is, or may be, in its alarm lock.
+    pub(crate) locked: bool,
+    /// A motion write was made and no literal Idle was observed since.
+    pub(crate) moving: bool,
+    /// A console `M3`/`M4` was written and no console `M5` was answered `ok`.
+    pub(crate) lit: bool,
 }
 
 impl MotionTrust {
     pub(crate) fn bump(&mut self) {
         self.trust_epoch += 1;
+    }
+
+    /// A reset, a connect or a disconnect: nothing Kerf sent is still going.
+    fn clear_going(&mut self) {
+        self.moving = false;
+        self.lit = false;
+    }
+
+    /// The lock the controller is in is known to be Kerf's own reset's.
+    fn reset_lock(&self) -> bool {
+        self.locked && self.lock_from_kerf && !self.other_alarm
+    }
+
+    /// A reset banner. A controller that restarted by itself may be locked.
+    fn note_banner(&mut self) {
+        self.lock_from_kerf = self
+            .reset_sent_at
+            .is_some_and(|at| at.elapsed() <= Duration::from_millis(KERF_RESET_BANNER_MS));
+        if !self.lock_from_kerf {
+            self.locked = true;
+        }
+    }
+
+    /// Kerf is about to reset. A lock that is already there and is not Kerf's
+    /// own does not become so by this: its cause stays another alarm's until a
+    /// completed home. Asked at the stamp, not at the banner, or the reset's
+    /// own `ALARM:3` would count against it.
+    fn stamp_reset(&mut self) -> Option<Instant> {
+        if self.locked && !self.lock_from_kerf {
+            self.other_alarm = true;
+        }
+        self.reset_sent_at.replace(Instant::now())
+    }
+
+    /// An alarm line or an Alarm frame. `other`: its number is not a plain 3.
+    fn note_alarm(&mut self, other: bool) {
+        self.locked = true;
+        if other {
+            self.other_alarm = true;
+        }
     }
 
     pub(crate) fn homed(&self) -> bool {
@@ -522,12 +676,16 @@ impl MotionTrust {
         })
     }
 
+    /// The lock evidence is left alone: a connect's own drain ran before this,
+    /// and `other_alarm` outlives a connection.
     fn reset_for_connection(&mut self, conn_id: u64) {
         self.conn_id = conn_id;
         self.bump();
         self.homed_at = None;
         self.observed = None;
         self.units_mm = None;
+        self.homing = HomingSetting::Unread;
+        self.clear_going();
     }
 }
 
@@ -541,6 +699,8 @@ pub(crate) struct TrustView {
     pub(crate) motion_pending: bool,
     pub(crate) observed_seq: Option<u64>,
     pub(crate) observed_pos: Option<[f64; 3]>,
+    pub(crate) homing: HomingSetting,
+    pub(crate) reset_lock: bool,
 }
 
 impl TrustView {
@@ -552,6 +712,8 @@ impl TrustView {
         s.motion_pending = self.motion_pending;
         s.observed_seq = self.observed_seq;
         s.observed_pos = self.observed_pos;
+        s.homing = self.homing;
+        s.reset_lock = self.reset_lock;
         // Kerf refuses rather than converts: `Inches` is never set.
         s.units = if self.units_mm {
             super::grbl_status::UnitsValidity::Mm
@@ -622,14 +784,109 @@ pub(crate) fn frame_affecting_key(key: u32) -> bool {
     matches!(key, 3 | 13 | 20..=27 | 100..=102 | 110..=112 | 120..=122 | 130..=132)
 }
 
-/// True when a `<…>` status frame's state field is `Alarm`.
-fn status_is_alarm(line: &str) -> bool {
-    line.strip_prefix('<')
-        .map(|rest| {
-            let state = rest.split(['|', '>']).next().unwrap_or("");
-            state == "Alarm" || state.starts_with("Alarm:")
-        })
-        .unwrap_or(false)
+/// `Some` when a `<…>` status frame's state field is `Alarm`: the text after
+/// its colon, or `None` inside for a plain `Alarm`.
+fn alarm_frame(line: &str) -> Option<Option<&str>> {
+    let state = line.strip_prefix('<')?.split(['|', '>']).next()?;
+    if state == "Alarm" {
+        return Some(None);
+    }
+    state.strip_prefix("Alarm:").map(Some)
+}
+
+/// Two neighbouring letters of `ALARM`: what is left of a damaged one.
+fn has_alarm_piece(text: &str) -> bool {
+    ["AL", "LA", "AR", "RM"].iter().any(|p| text.contains(p))
+}
+
+/// A line that is no alarm as it reads, but may be one cut off, garbled or
+/// run into another line. Used only as lock evidence, where doubt means "not
+/// from Kerf". What a healthy controller sends, and a report the reset cut
+/// short, must all be false here, or Kerf's own lock would never be known.
+fn may_be_alarm(line: &str) -> bool {
+    if let Some(frame) = line.strip_prefix('<') {
+        let state = frame.split(['|', '>']).next().unwrap_or("");
+        // No known state but Alarm starts with an A or holds such a piece.
+        return state.is_empty()
+            || state.starts_with('A')
+            || has_alarm_piece(&state.to_ascii_uppercase())
+            || has_alarm_piece(frame);
+    }
+    if line.starts_with("Grbl ") {
+        return line.contains("ALARM");
+    }
+    if line.is_empty() || (line.starts_with('[') && line.ends_with(']')) {
+        return false;
+    }
+    if has_alarm_piece(line) {
+        return true;
+    }
+    if line.starts_with("error:") || line.starts_with('[') {
+        return false;
+    }
+    // The tail of one: `M:1`, `:1`, `1`. Or its first letter alone.
+    let head = line.trim_end_matches(|c: char| c.is_ascii_digit());
+    matches!(head, "" | "A" | "M") || head.ends_with(':')
+}
+
+/// `$22` out of a `$$` reply that ended in `ok`. Missing, unreadable, or two
+/// lines that disagree: `Unread`.
+fn homing_from_settings(lines: &[String]) -> HomingSetting {
+    let mut seen: Option<f64> = None;
+    for line in lines {
+        let Some(text) = line.trim().strip_prefix("$22=") else {
+            continue;
+        };
+        let Some(value) = text.trim().parse::<f64>().ok().filter(|v| v.is_finite()) else {
+            return HomingSetting::Unread;
+        };
+        if seen.is_some_and(|earlier| earlier != value) {
+            return HomingSetting::Unread;
+        }
+        seen = Some(value);
+    }
+    let Some(value) = seen else {
+        return HomingSetting::Unread; // no `$22` in the reply
+    };
+    if value == 0.0 {
+        HomingSetting::Off
+    } else {
+        HomingSetting::On
+    }
+}
+
+/// What a console line's `M` words ask of the laser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaserWord {
+    /// `M3` or `M4`, whatever else the line says.
+    On,
+    /// `M5` and neither of those.
+    Off,
+}
+
+/// The laser word in `cmd`, read as GRBL reads it (`M03`, `m 3`). A `$` line
+/// carries none.
+pub(crate) fn laser_word(cmd: &str) -> Option<LaserWord> {
+    let n = normalize_grbl_line(cmd);
+    if n.starts_with('$') {
+        return None;
+    }
+    let mut found = None;
+    for rest in n.split('M').skip(1) {
+        let end = rest
+            .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '+' | '-')))
+            .unwrap_or(rest.len());
+        let Ok(value) = rest[..end].parse::<f64>() else {
+            continue;
+        };
+        if value == 3.0 || value == 4.0 {
+            return Some(LaserWord::On);
+        }
+        if value == 5.0 {
+            found = Some(LaserWord::Off);
+        }
+    }
+    found
 }
 
 impl SerialSession {
@@ -648,17 +905,48 @@ impl SerialSession {
 
     /// The `on_line` hook body: every line any native read path extracts.
     /// A Banner, an ALARM line, or a `<Alarm…>` status frame advances the
-    /// trust epoch (revoking homed and any observation).
+    /// trust epoch (revoking homed and any observation), and each says what it
+    /// can about the alarm lock.
     pub(crate) fn trust_note_line(&self, line: &str, class: LineClass) {
-        let invalidates = match class {
-            LineClass::Banner | LineClass::Alarm => true,
-            LineClass::Status => status_is_alarm(line),
-            _ => false,
-        };
-        if invalidates {
-            self.trust().bump();
-        } else if class == LineClass::Status {
-            self.trust_note_status_frame(line);
+        match class {
+            LineClass::Banner => {
+                let mut t = self.trust();
+                t.bump();
+                t.note_banner();
+                if may_be_alarm(line) {
+                    t.note_alarm(true);
+                }
+            }
+            LineClass::Alarm => {
+                let mut t = self.trust();
+                t.bump();
+                // Anything but a plain 3 counts, an unreadable number too.
+                t.note_alarm(line != "ALARM:3");
+            }
+            LineClass::Status => match alarm_frame(line) {
+                Some(number) => {
+                    let mut t = self.trust();
+                    t.bump();
+                    // A plain `Alarm` names no cause, unless the frame was cut
+                    // before its number or has an alarm line run into it.
+                    let other = match number {
+                        Some(n) => n != "3",
+                        None => !line.contains(['|', '>']),
+                    };
+                    t.note_alarm(other || has_alarm_piece(line));
+                }
+                None => {
+                    self.trust_note_status_frame(line);
+                    if may_be_alarm(line) {
+                        self.trust().note_alarm(true);
+                    }
+                }
+            },
+            _ => {
+                if may_be_alarm(line) {
+                    self.trust().note_alarm(true);
+                }
+            }
         }
     }
 
@@ -671,9 +959,20 @@ impl SerialSession {
     /// position; the epoch is NOT bumped, because Kerf's own jog is followed
     /// by `<Jog…>` frames with no motion pending, and a bump would revoke the
     /// home after every jog.
+    ///
+    /// It also ends the lock evidence: this report is not an Alarm. A frame
+    /// that cannot be read says nothing about being unlocked, so it only takes
+    /// away the claim that a lock is Kerf's own.
     fn trust_note_status_frame(&self, line: &str) {
         let frame = super::grbl_status::parse_status_frame(line, 0, 0);
         let mut t = self.trust();
+        t.lock_from_kerf = false;
+        if frame
+            .as_ref()
+            .is_some_and(|f| !matches!(f.state, MachineState::Unknown(_)))
+        {
+            t.locked = false;
+        }
         let Some(o) = t.observed else {
             return;
         };
@@ -693,9 +992,67 @@ impl SerialSession {
         }
     }
 
-    /// Advance the trust epoch (STOP's admission close, a raw reset/cancel).
+    /// Advance the trust epoch (a raw jog cancel).
     pub(crate) fn trust_bump(&self) {
         self.trust().bump();
+    }
+
+    /// A raw `0x18` is on its way (caller holds `submit`): position is lost,
+    /// and nothing sent before it is still going.
+    pub(crate) fn trust_note_raw_reset(&self) {
+        let mut t = self.trust();
+        t.bump();
+        t.clear_going();
+    }
+
+    /// Kerf's reset goes out now. Stamped just before the byte, so its banner
+    /// cannot be read ahead of the stamp. Returns the stamp it replaced, for
+    /// `trust_note_reset_failed`.
+    pub(crate) fn trust_note_reset_sent(&self) -> Option<Instant> {
+        self.trust().stamp_reset()
+    }
+
+    /// That reset could not be written: a banner after this is not Kerf's. An
+    /// unexplained lock it marked stays marked, since it is still unexplained.
+    pub(crate) fn trust_note_reset_failed(&self, earlier: Option<Instant>) {
+        self.trust().reset_sent_at = earlier;
+    }
+
+    /// A connect is about to reset the controller by its line: what an
+    /// earlier connection knew of the lock ends here, except `other_alarm`.
+    pub(crate) fn trust_note_connect_reset(&self) {
+        let mut t = self.trust();
+        t.stamp_reset();
+        t.locked = false;
+        t.lock_from_kerf = false;
+    }
+
+    /// A line that will never be finished: its link closed, or a connect gave
+    /// up on it.
+    pub(crate) fn trust_note_cut_off(&self, bytes: &[u8]) {
+        let text = String::from_utf8_lossy(bytes);
+        self.trust_note_line(text.trim(), LineClass::Other);
+    }
+
+    /// A console line is about to be written (`On`), or was answered `ok`
+    /// (`Off`).
+    pub(crate) fn trust_note_laser(&self, word: LaserWord) {
+        self.trust().lit = word == LaserWord::On;
+    }
+
+    /// Something Kerf sent may still be going: a job is admitted, or, with
+    /// the session idle, a motion was never seen to end or the console left
+    /// the laser on. Read it while holding `submit`: every stop clears it
+    /// there (`close_admission`).
+    pub(crate) fn unsettled(&self) -> bool {
+        match self.phase.load(Ordering::SeqCst) {
+            PHASE_ACTIVE => true,
+            PHASE_IDLE => {
+                let t = self.trust();
+                t.moving || t.lit
+            }
+            _ => false,
+        }
     }
 
     /// Connect install (caller holds `command` + `realtime`): a new
@@ -730,6 +1087,7 @@ impl SerialSession {
         if motion {
             t.motion_writes += 1;
             t.observed = None;
+            t.moving = true;
         }
         let mut home_at = None;
         match class {
@@ -743,10 +1101,12 @@ impl SerialSession {
                     t.bump();
                 }
                 t.units_mm = None;
+                t.homing = HomingSetting::Unread;
             }
             Some(Outbound::Reset) | None => {
                 t.bump();
                 t.units_mm = None;
+                t.homing = HomingSetting::Unread;
             }
             _ => {}
         }
@@ -759,12 +1119,18 @@ impl SerialSession {
         let mut t = self.trust();
         if ok_terminal && t.trust_epoch == h {
             t.homed_at = Some(h);
+            // A completed home is the one thing that clears an alarm's mark.
+            t.other_alarm = false;
+            t.lock_from_kerf = false;
+            t.locked = false;
         }
     }
 
     /// A `$$` returned. `lines` is `Some` only for a pump that returned `Ok`
     /// with a terminal `ok`. Units become mm only for a `$13=0` reply line
     /// with no `$13=` line of another value, on the current connection.
+    /// `$22` is taken from the same reply; a `$$` that did not end in `ok`
+    /// (a busy controller answers `error:8`) says nothing new about it.
     pub(crate) fn trust_note_settings_read(&self, lines: Option<&[String]>) {
         let mm = lines.is_some_and(|ls| {
             let mut zero = false;
@@ -785,6 +1151,9 @@ impl SerialSession {
         } else {
             None
         };
+        if let Some(ls) = lines {
+            t.homing = homing_from_settings(ls);
+        }
     }
 
     /// A motion send's pump returned (caller still holds `command`): stamp
@@ -850,6 +1219,10 @@ impl SerialSession {
             return;
         }
         t.observed = Some(o);
+        // A literal Idle with no motion written since the barrier began.
+        if t.current_observation().is_some() {
+            t.moving = false;
+        }
     }
 
     /// The trust fields as a snapshot carries them.
@@ -864,11 +1237,13 @@ impl SerialSession {
             motion_pending: t.motion_pending > 0,
             observed_seq: cur.map(|o| o.seq),
             observed_pos: cur.and_then(|o| o.mpos),
+            homing: t.homing,
+            reset_lock: t.reset_lock(),
         }
     }
 }
 
-/// Jog and connection refusal codes (B2+B3). Each is written
+/// Jog, connection and job-homing refusal codes. Each is written
 /// `refused: <code>: <plain reason>`; TS shows the reason verbatim.
 pub(crate) fn refusal(code: &str) -> String {
     let why = match code {
@@ -876,6 +1251,13 @@ pub(crate) fn refusal(code: &str) -> String {
             "this command was made for an earlier connection, so nothing was sent. Kerf has reconnected since."
         }
         "job-active" => "a job is running. Jogging waits until it ends.",
+        "job-not-homed" => "the machine is not homed, so this job line was not sent.",
+        "job-homing-unread" => {
+            "Kerf hasn't read if this machine homes, so this job line was not sent."
+        }
+        "job-locked" => {
+            "the machine is locked, and not by Kerf's own reset, so the job did not home it."
+        }
         "stopping" => "a stop is in progress.",
         "not-homed" => {
             "Home the machine ($H) before jogging. Kerf jogs only from a completed Home, and a reset, an alarm, a stop, a reconnect or a machine-settings change since then needs a new Home."
@@ -955,6 +1337,7 @@ impl SerialSession {
             }
             t.motion_writes += 1;
             t.observed = None;
+            t.moving = true;
         }
         #[cfg(test)]
         self.test_point("jog_before_write");
@@ -1343,11 +1726,12 @@ mod tests {
     #[test]
     fn rf15_u1_admit_and_write_refuses_without_writing() {
         let session = SerialSession::default();
+        session.state_no_homing();
         // Stopping phase.
         session.phase.store(PHASE_STOPPING, Ordering::SeqCst);
         *session.admitted_job.lock().unwrap() = Some(1);
         let mut called = false;
-        let r = session.admit_and_write(1, || {
+        let r = session.admit_and_write(1, JobLine::Other, || {
             called = true;
             Ok(())
         });
@@ -1357,7 +1741,7 @@ mod tests {
         session.phase.store(PHASE_ACTIVE, Ordering::SeqCst);
         *session.admitted_job.lock().unwrap() = None;
         let mut called = false;
-        let r = session.admit_and_write(1, || {
+        let r = session.admit_and_write(1, JobLine::Other, || {
             called = true;
             Ok(())
         });
@@ -1366,7 +1750,7 @@ mod tests {
         // Positive sibling: admitted → the write runs and its result returns.
         *session.admitted_job.lock().unwrap() = Some(1);
         let mut called = false;
-        let r = session.admit_and_write(1, || {
+        let r = session.admit_and_write(1, JobLine::Other, || {
             called = true;
             Err(io::Error::other("boom"))
         });
@@ -1403,9 +1787,10 @@ mod tests {
     #[test]
     fn rf15_admit_and_write_holds_submit_during_write() {
         let session = SerialSession::default();
+        session.state_no_homing();
         session.phase.store(PHASE_ACTIVE, Ordering::SeqCst);
         *session.admitted_job.lock().unwrap() = Some(1);
-        let r = session.admit_and_write(1, || {
+        let r = session.admit_and_write(1, JobLine::Other, || {
             assert!(session.submit.try_lock().is_err(), "submit not held");
             Ok(())
         });

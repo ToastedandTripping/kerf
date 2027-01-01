@@ -20,6 +20,12 @@ import {
   computeAABB,
   rotatePathPoint,
 } from "../../lib/geometry";
+import {
+  bakeTurnedChildren,
+  mirrorAbout,
+  rotateAbout,
+  selectionBounds,
+} from "../../lib/geometry/arrange";
 
 // Module-level font cache keyed by family name to avoid reloading on every conversion.
 const fontCache = new Map<string, opentype.Font>();
@@ -311,16 +317,51 @@ type ClipFn = (
   ...clippers: polygonClipping.Polygon[]
 ) => polygonClipping.MultiPolygon;
 
-function runBoolean(get: StoreGet, clip: ClipFn) {
+/** Tell the operator a command was refused. The status bar cuts a line off at
+ *  300px and clears it in seconds, so it only points at the console, which
+ *  opens with the whole sentence. */
+function refuse(get: StoreGet, reason: string) {
+  get().setStatusMessage("Nothing changed. The console says why.");
+  get().addConsoleLine(`Nothing changed. ${reason}`, "warning");
+  get().revealConsole();
+}
+
+/** Why `command` cannot use this selected object, or null when every part of
+ *  it gives a shape. A part it skipped would be deleted with the rest. */
+function booleanRefusal(command: string, obj: DesignObject): string | null {
+  const parts = flattenForBoolean(obj);
+  // A group with no parts gives no shape either.
+  const bad = parts.length === 0 ? obj : parts.find((part) => !objectToPolygon(part));
+  if (!bad) return null;
+  const start = `${command} can't use ${bad.name}`;
+  if (bad.id !== obj.id) {
+    return `${start} inside ${obj.name}. Ungroup it first, then leave that part out.`;
+  }
+  return bad.type === "text"
+    ? `${start} until it is a path. Choose Convert to Path first.`
+    : `${start}. Leave it out of the selection.`;
+}
+
+function runBoolean(get: StoreGet, command: string, clip: ClipFn) {
   if (get().selectedIds.length < 2) return;
   get().withUndo("boolean", () => {
     const { selectedIds, objects, removeObjects, addObject, setSelectedIds } = get();
     const selected = objects.filter((o) => selectedIds.includes(o.id));
+    for (const obj of selected) {
+      const reason = booleanRefusal(command, obj);
+      if (reason) return refuse(get, reason);
+    }
     // F28: flatten groups to world-frame leaf objects before converting to polygons
     const flatSelected = selected.flatMap((o) => flattenForBoolean(o));
     const polys = flatSelected.map(objectToPolygon).filter(Boolean) as polygonClipping.Polygon[];
     if (polys.length < 2) return;
-    const result = clip(polys[0], ...polys.slice(1));
+    let result: polygonClipping.MultiPolygon;
+    try {
+      result = clip(polys[0], ...polys.slice(1));
+    } catch (e) {
+      console.error(`${command} failed:`, e);
+      return refuse(get, "Kerf could not join these shapes.");
+    }
     removeObjects(selectedIds);
     const newIds = multiPolygonToObjects(result, selected[0]).map((obj) => {
       addObject(obj);
@@ -457,124 +498,17 @@ export function createGeometryActions(set: StoreSet, get: StoreGet) {
       get().withUndo("flip", () => {
         const { selectedIds, objects, updateObject } = get();
         const selected = objects.filter((o) => selectedIds.includes(o.id));
+        if (selected.length === 0) return;
 
-        if (selected.length === 1) {
-          const obj = selected[0];
-          const t = obj.transform;
-          const centerX = t.x + t.width / 2;
-          const centerY = t.y + t.height / 2;
-
-          if ((obj.type === "path" || obj.type === "line") && obj.points) {
-            const flippedPoints = obj.points.map((p) => {
-              const fp = { ...p };
-              if (axis === "horizontal") {
-                fp.x = 2 * centerX - p.x;
-                if (p.handleIn) fp.handleIn = { x: 2 * centerX - p.handleIn.x, y: p.handleIn.y };
-                if (p.handleOut)
-                  fp.handleOut = { x: 2 * centerX - p.handleOut.x, y: p.handleOut.y };
-              } else {
-                fp.y = 2 * centerY - p.y;
-                if (p.handleIn) fp.handleIn = { x: p.handleIn.x, y: 2 * centerY - p.handleIn.y };
-                if (p.handleOut)
-                  fp.handleOut = { x: p.handleOut.x, y: 2 * centerY - p.handleOut.y };
-              }
-              return fp;
-            });
-            updateObject(obj.id, {
-              points: flippedPoints,
-              transform: { ...t, scaleX: 1, scaleY: 1 },
-            });
-          } else if (obj.type === "image" || obj.type === "text") {
-            if (axis === "horizontal") {
-              updateObject(obj.id, { transform: { ...t, scaleX: t.scaleX * -1 } });
-            } else {
-              updateObject(obj.id, { transform: { ...t, scaleY: t.scaleY * -1 } });
-            }
-          } else {
-            // F29: rect/ellipse — negate the appropriate scale axis
-            if (axis === "horizontal") {
-              updateObject(obj.id, { transform: { ...t, scaleX: t.scaleX * -1 } });
-            } else {
-              updateObject(obj.id, { transform: { ...t, scaleY: t.scaleY * -1 } });
-            }
-          }
-        } else {
-          const allLeft = Math.min(...selected.map((o) => o.transform.x));
-          const allRight = Math.max(...selected.map((o) => o.transform.x + o.transform.width));
-          const allTop = Math.min(...selected.map((o) => o.transform.y));
-          const allBottom = Math.max(...selected.map((o) => o.transform.y + o.transform.height));
-
-          // F29: mirror positions AND geometry for each object in the selection.
-          // The flip axis for horizontal is x = (allLeft + allRight) / 2;
-          // for vertical is y = (allTop + allBottom) / 2.
-          for (const obj of selected) {
-            if (axis === "horizontal") {
-              if ((obj.type === "path" || obj.type === "line") && obj.points) {
-                // Mirror all path points around the selection's vertical axis
-                const flipAxisX = allLeft + allRight;
-                const flippedPoints = obj.points.map((p) => ({
-                  ...p,
-                  x: flipAxisX - p.x,
-                  handleIn: p.handleIn
-                    ? { x: flipAxisX - p.handleIn.x, y: p.handleIn.y }
-                    : undefined,
-                  handleOut: p.handleOut
-                    ? { x: flipAxisX - p.handleOut.x, y: p.handleOut.y }
-                    : undefined,
-                }));
-                const bb = pointsBBox(flippedPoints);
-                updateObject(obj.id, {
-                  points: flippedPoints,
-                  transform: {
-                    ...obj.transform,
-                    x: bb.x,
-                    y: bb.y,
-                    width: bb.width,
-                    height: bb.height,
-                  },
-                });
-              } else {
-                // Reposition AND mirror (rect, ellipse, image, text, group)
-                const newX = allRight - (obj.transform.x - allLeft) - obj.transform.width;
-                updateObject(obj.id, {
-                  transform: { ...obj.transform, x: newX, scaleX: obj.transform.scaleX * -1 },
-                });
-              }
-            } else {
-              if ((obj.type === "path" || obj.type === "line") && obj.points) {
-                // Mirror all path points around the selection's horizontal axis
-                const flipAxisY = allTop + allBottom;
-                const flippedPoints = obj.points.map((p) => ({
-                  ...p,
-                  y: flipAxisY - p.y,
-                  handleIn: p.handleIn
-                    ? { x: p.handleIn.x, y: flipAxisY - p.handleIn.y }
-                    : undefined,
-                  handleOut: p.handleOut
-                    ? { x: p.handleOut.x, y: flipAxisY - p.handleOut.y }
-                    : undefined,
-                }));
-                const bb = pointsBBox(flippedPoints);
-                updateObject(obj.id, {
-                  points: flippedPoints,
-                  transform: {
-                    ...obj.transform,
-                    x: bb.x,
-                    y: bb.y,
-                    width: bb.width,
-                    height: bb.height,
-                  },
-                });
-              } else {
-                // Reposition AND mirror (rect, ellipse, image, text, group)
-                const newY = allBottom - (obj.transform.y - allTop) - obj.transform.height;
-                updateObject(obj.id, {
-                  transform: { ...obj.transform, y: newY, scaleY: obj.transform.scaleY * -1 },
-                });
-              }
-            }
-          }
-        }
+        // One object mirrors about its own centre, several about the middle of
+        // everything selected, measured with turned parts at their true reach.
+        const t = selected[0].transform;
+        const b =
+          selected.length === 1
+            ? { x: t.x, y: t.y, w: t.width, h: t.height }
+            : selectionBounds(selected);
+        const at = axis === "horizontal" ? b.x + b.w / 2 : b.y + b.h / 2;
+        for (const obj of selected) updateObject(obj.id, mirrorAbout(obj, axis, at));
       });
     },
 
@@ -612,18 +546,20 @@ export function createGeometryActions(set: StoreSet, get: StoreGet) {
 
         for (const obj of objects) {
           if (selectedIds.includes(obj.id) && obj.type === "group" && obj.children) {
+            // Read as the generator reads it: a group only ever lowers power,
+            // whatever a damaged file says.
+            const groupScale = Math.min(1, obj.powerScale ?? 1);
             for (const child of obj.children) {
-              // W1b: add the group origin back to child POINTS alongside the
-              // transform (pure — see groupSelected). Known pre-existing
-              // limitation, unchanged here: ungrouping a ROTATED group drops
-              // r_g (children land unrotated at their stored offsets).
-              const expanded = {
-                ...child,
-                ...movePartial(
-                  child,
-                  child.transform.x + obj.transform.x,
-                  child.transform.y + obj.transform.y
-                ),
+              // An inner group is capped before the outer scale goes in, as
+              // the generator does, or ungrouping would raise its power.
+              const ownScale = child.powerScale ?? 1;
+              const childScale = child.type === "group" ? Math.min(1, ownScale) : ownScale;
+              // The one composition the screen and the cut use, so nothing
+              // moves, a turned group included. The group's power scale goes
+              // into each child, or the parts would return to full power.
+              const expanded: DesignObject = {
+                ...composeGroupChild(child, obj),
+                ...(groupScale !== 1 && { powerScale: childScale * groupScale }),
               };
               newObjects.push(expanded);
               newSelectedIds.push(expanded.id);
@@ -764,6 +700,15 @@ export function createGeometryActions(set: StoreSet, get: StoreGet) {
       get().withUndo("rotate", () => {
         const { selectedIds, objects, updateObject } = get();
         const angle = direction === "cw" ? 90 : -90;
+        const selected = objects.filter((o) => selectedIds.includes(o.id));
+        if (selected.length > 1) {
+          // Several parts turn together, about the middle of the whole selection.
+          const b = selectionBounds(selected);
+          for (const obj of selected) {
+            updateObject(obj.id, rotateAbout(obj, b.x + b.w / 2, b.y + b.h / 2, angle));
+          }
+          return;
+        }
         for (const id of selectedIds) {
           const obj = objects.find((o) => o.id === id);
           if (!obj) continue;
@@ -783,6 +728,8 @@ export function createGeometryActions(set: StoreSet, get: StoreGet) {
         const { selectedIds, objects, addObject, setSelectedIds } = get();
         const selected = objects.filter((o) => selectedIds.includes(o.id));
         const newIds: string[] = [...selectedIds];
+        // One step for the whole selection, so every cell is a whole design.
+        const { w, h } = selectionBounds(selected);
         for (const obj of selected) {
           for (let r = 0; r < rows; r++) {
             for (let c = 0; c < cols; c++) {
@@ -796,8 +743,8 @@ export function createGeometryActions(set: StoreSet, get: StoreGet) {
                 name: obj.name + ` [${r},${c}]`,
                 ...movePartial(
                   obj,
-                  obj.transform.x + c * (obj.transform.width + spacingX),
-                  obj.transform.y + r * (obj.transform.height + spacingY)
+                  obj.transform.x + c * (w + spacingX),
+                  obj.transform.y + r * (h + spacingY)
                 ),
               });
               newIds.push(clone.id);
@@ -809,62 +756,62 @@ export function createGeometryActions(set: StoreSet, get: StoreGet) {
     },
 
     circularArray: (count: number, radius: number, startAngle: number) => {
-      if (get().selectedIds.length === 0) return;
+      if (get().selectedIds.length === 0 || !(count >= 2)) return;
       get().withUndo("circular-array", () => {
-        const { selectedIds, objects, addObject, setSelectedIds } = get();
+        const { selectedIds, objects, addObject, updateObject, setSelectedIds } = get();
         const selected = objects.filter((o) => selectedIds.includes(o.id));
+        if (selected.length === 0) return;
         const newIds: string[] = [...selectedIds];
 
-        let cx = 0,
-          cy = 0;
-        for (const obj of selected) {
-          cx += obj.transform.x + obj.transform.width / 2;
-          cy += obj.transform.y + obj.transform.height / 2;
-        }
-        cx /= selected.length;
-        cy /= selected.length;
+        // The ring is centred on the selection. With several parts the menu's
+        // radius comes from one of them, so it is widened to fit them all: at
+        // 1.5 times the larger side, six places sit further apart than the
+        // design's diagonal and cannot overlap.
+        const t = selected[0].transform;
+        const several = selected.length > 1;
+        const b = several ? selectionBounds(selected) : { x: t.x, y: t.y, w: t.width, h: t.height };
+        const cx = b.x + b.w / 2;
+        const cy = b.y + b.h / 2;
+        const ringRadius = several ? Math.max(radius, 1.5 * Math.max(b.w, b.h)) : radius;
 
         const angleStep = 360 / count;
+        const carry = (obj: DesignObject, place: number) => {
+          const angle = (startAngle + angleStep * place) * (Math.PI / 180);
+          return movePartial(
+            obj,
+            obj.transform.x + ringRadius * Math.cos(angle),
+            obj.transform.y + ringRadius * Math.sin(angle)
+          );
+        };
         for (const obj of selected) {
           for (let i = 1; i < count; i++) {
-            const angle = (startAngle + angleStep * i) * (Math.PI / 180);
-            const newCx = cx + radius * Math.cos(angle);
-            const newCy = cy + radius * Math.sin(angle);
             // Deep-clone to re-ID group children (prevents shared-ID aliasing).
-            const clone = deepCloneObject(obj);
-            // W1b: movePartial for the position write (points move, aliasing
-            // broken); the rotation field merges on top of the synced transform.
-            const moved = movePartial(
-              obj,
-              newCx - obj.transform.width / 2,
-              newCy - obj.transform.height / 2
-            );
-            addObject({
-              ...clone,
-              name: obj.name + ` [${i}]`,
-              ...moved,
-              transform: {
-                ...moved.transform,
-                rotation: (((obj.transform.rotation + angleStep * i) % 360) + 360) % 360,
-              },
-            });
+            // Baked first, so a turned path inside a group turns with it.
+            const clone = bakeTurnedChildren(deepCloneObject(obj));
+            const turned = rotateAbout(clone, cx, cy, angleStep * i);
+            addObject({ ...turned, name: obj.name + ` [${i}]`, ...carry(turned, i) });
             newIds.push(clone.id);
           }
+          // The original takes the first place on the ring, unturned.
+          updateObject(obj.id, carry(obj, 0));
         }
         setSelectedIds(newIds);
       });
     },
 
-    booleanUnion: () => runBoolean(get, polygonClipping.union),
-    booleanDifference: () => runBoolean(get, polygonClipping.difference),
-    booleanIntersection: () => runBoolean(get, polygonClipping.intersection),
-    booleanXor: () => runBoolean(get, polygonClipping.xor),
+    booleanUnion: () => runBoolean(get, "Union", polygonClipping.union),
+    booleanDifference: () => runBoolean(get, "Difference", polygonClipping.difference),
+    booleanIntersection: () => runBoolean(get, "Intersection", polygonClipping.intersection),
+    booleanXor: () => runBoolean(get, "XOR", polygonClipping.xor),
 
     offsetPaths: (distance: number) => {
       if (get().selectedIds.length === 0) return;
       get().withUndo("offset", () => {
         const { selectedIds, objects, addObject, setSelectedIds } = get();
         const selected = objects.filter((o) => selectedIds.includes(o.id));
+        if (!selected.every((obj) => objectToPolygon(obj))) {
+          return refuse(get, "Offset works on single shapes, not groups or text yet.");
+        }
         const newIds: string[] = [];
         for (const obj of selected) {
           const poly = objectToPolygon(obj);

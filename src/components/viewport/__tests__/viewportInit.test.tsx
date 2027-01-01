@@ -337,6 +337,49 @@ async function mountLive(strict = false) {
   return fake.apps[fake.apps.length - 1];
 }
 
+describe("the grid never holds the window", () => {
+  const before = useStore.getState().gridSize;
+  afterEach(() => useStore.setState({ gridSize: before }));
+
+  /** Counts grid lines from now on, and stops a loop that would not end. */
+  function countLines(app: (typeof fake.apps)[number]) {
+    const grid = worldOf(app).children[1];
+    let lines = 0;
+    grid.calls.set(
+      "moveTo",
+      vi.fn(() => {
+        if (++lines > 50_000) throw new Error("the grid loop does not end");
+        return grid;
+      })
+    );
+    return () => lines;
+  }
+
+  // Set past the setter, so that the loop's own guard is what is tested.
+  it.each([
+    ["a minus spacing", { gridSize: -5 }],
+    ["a spacing of zero", { gridSize: 0 }],
+    ["a tiny spacing", { gridSize: 0.0001 }],
+    ["a bed typed with too many digits", { workspaceWidth: 5_000_000 }],
+  ])("%s draws no grid and returns", async (_name, change) => {
+    const lines = countLines(await mountLive());
+    await act(async () => {
+      useStore.setState(change);
+      await flush();
+    });
+    expect(lines()).toBe(0);
+  });
+
+  it("the smallest spacing allowed is still drawn on a 3 m bed", async () => {
+    const lines = countLines(await mountLive());
+    await act(async () => {
+      useStore.setState({ gridSize: 0.5, workspaceWidth: 3000 });
+      await flush();
+    });
+    expect(lines()).toBeGreaterThan(6000);
+  });
+});
+
 describe("Viewport draw wiring (R2 Stage 2.5)", () => {
   const originalDecode = HTMLImageElement.prototype.decode;
   let decodeResolvers: Array<() => void> = [];
@@ -671,7 +714,7 @@ describe("layer colours and steady line weight (canvas B10)", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("a sharp rectangle turned on Engrave is tinted as the box the engine scans", async () => {
+  it("TF-33: a sharp rectangle turned on Engrave is one filled outline, with no second box", async () => {
     useStore.getState().addObject({
       ...makeRect("turned"),
       layerIndex: 0,
@@ -679,16 +722,22 @@ describe("layer colours and steady line weight (canvas B10)", () => {
     });
     const live = await mountLive();
     const g = shapesOf(live).children[0];
-    const rects = rectCalls(g) as number[][];
-    // The box first (40 x 30 about the centre, in the shape's own frame), then the outline.
-    expect(rects).toHaveLength(2);
-    expect(rects[0][0]).toBeCloseTo(5 * PX_PER_MM, 6);
-    expect(rects[0][1]).toBeCloseTo(25 * PX_PER_MM, 6);
-    expect(rects[0][2]).toBeCloseTo(40 * PX_PER_MM, 6);
-    expect(rects[0][3]).toBeCloseTo(30 * PX_PER_MM, 6);
-    expect(rects[1]).toEqual([10 * PX_PER_MM, 20 * PX_PER_MM, 30 * PX_PER_MM, 40 * PX_PER_MM]);
+    // One rectangle, the outline itself, filled and then stroked.
+    expect(rectCalls(g)).toEqual([
+      [10 * PX_PER_MM, 20 * PX_PER_MM, 30 * PX_PER_MM, 40 * PX_PER_MM],
+    ]);
     expect(g.calls.get("fill")?.mock.calls).toEqual([[{ color: ENGRAVE, alpha: 0.3 }]]);
     expect(count(g, "stroke")).toBe(1);
+  });
+
+  it("a scan angle on the layer leaves the tint as it is", async () => {
+    useStore.setState({
+      layers: useStore.getState().layers.map((l) => (l.index === 0 ? { ...l, scanAngle: 45 } : l)),
+    });
+    useStore.getState().addObject({ ...makeRect("slant"), layerIndex: 0 });
+    const live = await mountLive();
+    const g = shapesOf(live).children[0];
+    expect(g.calls.get("fill")?.mock.calls).toEqual([[{ color: ENGRAVE, alpha: 0.3 }]]);
   });
 
   it("outlines apart in a group are tinted; where two touch, neither is", async () => {

@@ -1,7 +1,13 @@
 import { describe, it, expect } from "vitest";
 import type { DesignObject, Layer } from "../../app/types";
 import { DEFAULT_LAYERS } from "../../app/types";
-import { layerLeaves, layerHasImage, layerHasObjects, excludedLayers } from "../layerContents";
+import {
+  layerLeaves,
+  layerHasImage,
+  layerHasObjects,
+  excludedLayers,
+  shapesByLayer,
+} from "../layerContents";
 
 function obj(
   id: string,
@@ -65,6 +71,22 @@ describe("layerContents", () => {
   it("no image is false", () => {
     expect(layerHasImage(1, [obj("r", "rectangle", 1), obj("t", "text", 1)])).toBe(false);
     expect(layerHasImage(1, [])).toBe(false);
+  });
+
+  it("shapesByLayer lists each leaf on its own layer, with the object that can be selected", () => {
+    const tree = [
+      group("g", [obj("a", "rectangle", 1), group("h", [obj("b", "image", 2)], 4)], 3),
+      obj("c", "path", 2),
+    ];
+    const shapes = shapesByLayer(tree);
+    expect([...shapes.keys()].sort()).toEqual([1, 2]);
+    expect(shapes.get(1)).toEqual([{ key: "g/a", name: "a", type: "rectangle", ownerId: "g" }]);
+    expect(shapes.get(2)).toEqual([
+      { key: "g/h/b", name: "b", type: "image", ownerId: "g" },
+      { key: "c", name: "c", type: "path", ownerId: "c" },
+    ]);
+    // The same leaves the generator cuts.
+    expect([...shapes.values()].flat()).toHaveLength(layerLeaves(tree).length);
   });
 
   it("layerHasObjects sees nested leaves and ignores other layers", () => {

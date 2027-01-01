@@ -1,6 +1,60 @@
 import { useStore, generateId } from "../../app/store";
 import type { DesignObject } from "../../app/types";
 import { MM_PER_INCH } from "../constants";
+import { getLastKnownBed } from "../machine/connection";
+import {
+  centreBed,
+  centreOffset,
+  pastBed,
+  startPlace,
+  tenthMm,
+  type Place,
+  type Size,
+} from "./placement";
+
+/** Where a whole page lands by itself, and why, from the beds as they are now. A
+ *  picture is its own page. `centre` is the move from the bed's corner to its middle,
+ *  and `past` says for each place when the page goes past the bed. */
+export function pageLanding(page: Size, what: "page" | "picture" = "page") {
+  const { workspaceWidth, workspaceHeight, workspaceVerified, machineConnected } =
+    useStore.getState();
+  const bed = { width: workspaceWidth, height: workspaceHeight };
+  const last = getLastKnownBed();
+  const known = last && { width: last.w, height: last.h };
+  const frame = { x: 0, y: 0, width: page.width, height: page.height };
+  const { place, reason } = startPlace({ page, frame }, bed, known, what);
+  const { on, note } = centreBed(bed, known, machineConnected && workspaceVerified);
+  const whole = { minX: 0, minY: 0, maxX: page.width, maxY: page.height };
+  const centre = centreOffset(frame, whole, on);
+  // By the tenths the words show: a picture made to fit is often part of a pixel over.
+  const past = (dx: number, dy: number) =>
+    pastBed(
+      {
+        minX: tenthMm(dx),
+        minY: tenthMm(dy),
+        maxX: tenthMm(page.width + dx),
+        maxY: tenthMm(page.height + dy),
+      },
+      on,
+      note !== null,
+      what
+    );
+  return {
+    place,
+    reason,
+    note,
+    centre,
+    past: { drawn: past(0, 0), centre: past(centre.dx, centre.dy) },
+  };
+}
+
+/** The move for the place that was pressed, or else the page's own. Null leaves the
+ *  page's corner at the bed's. The page alone decides, never what is drawn on it, so
+ *  a PDF page as lines and as a picture cover the same place. */
+export function pageMove(page: Size, pressed: Place | null = null) {
+  const { place, centre } = pageLanding(page);
+  return (pressed ?? place) === "centre" ? centre : null;
+}
 
 /** The one embedded-DPI detector shared by File > Import Image and drag-drop:
  *  PNG pHYs only (JPEG density is not read on either path). */
@@ -86,14 +140,17 @@ export function importImageData(data: Uint8Array, ext: string) {
     const dpi = detectedDpi ?? 300;
     const widthMm = (img.width / dpi) * MM_PER_INCH;
     const heightMm = (img.height / dpi) * MM_PER_INCH;
+    // No window here, so the place is the one Kerf chooses.
+    const { place, note, centre } = pageLanding({ width: widthMm, height: heightMm });
+    const { dx, dy } = place === "centre" ? centre : { dx: 0, dy: 0 };
 
     const obj: DesignObject = {
       id: generateId(),
       type: "image",
       name: `Image ${store.objects.length + 1}`,
       transform: {
-        x: 10,
-        y: 10,
+        x: dx,
+        y: dy,
         width: widthMm,
         height: heightMm,
         rotation: 0,
@@ -115,8 +172,10 @@ export function importImageData(data: Uint8Array, ext: string) {
       store.setSelectedIds([obj.id]);
     });
     const dpiNote = detectedDpi ? ` at ${detectedDpi.toFixed(0)} DPI` : " (300 DPI assumed)";
+    const landed =
+      place === "centre" ? (note ?? "Centred on the bed.") : "Placed at the corner of the bed.";
     store.addConsoleLine(
-      `Image imported: ${img.width}x${img.height}px → ${widthMm.toFixed(0)}x${heightMm.toFixed(0)}mm${dpiNote}`,
+      `Image imported: ${img.width}x${img.height}px → ${widthMm.toFixed(0)}x${heightMm.toFixed(0)}mm${dpiNote}. ${landed}`,
       "info"
     );
   };

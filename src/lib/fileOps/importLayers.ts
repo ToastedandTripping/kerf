@@ -13,6 +13,7 @@ import {
   type DesignObject,
   type Layer,
 } from "../../app/types";
+import { centred, type Frame, type Size } from "./placement";
 
 /** `paint` is a stated fill that is not white. */
 export type FillState = "unstated" | "none" | "white" | "paint";
@@ -58,7 +59,8 @@ export function isLightScore(
 
 const nameKey = (name: string | null): string => (name ?? "").trim().toLowerCase();
 
-const isOn = (layer: Layer): boolean => layer.visible && layer.output !== false;
+/** False for a layer that burns nothing. */
+export const isOn = (layer: Layer): boolean => layer.visible && layer.output !== false;
 
 const named = (layers: readonly Layer[], name: string): Layer[] =>
   layers.filter((l) => nameKey(l.name) === name);
@@ -88,27 +90,69 @@ export function pickCutLayer(layers: readonly Layer[]): { layer: Layer | null; i
 }
 
 /**
+ * The layer the Material Test cuts like: named Cut, in line mode, with power,
+ * speed and passes above 0. Of several, one that is on goes first, then a line
+ * layer; with none on, its numbers still count. When there is none to use,
+ * `why` is the start of a sentence.
+ */
+export function cutLayerForTest(
+  layers: readonly Layer[]
+): { layer: Layer; why: null } | { layer: null; why: string } {
+  const all = named(layers, "cut");
+  const on = all.filter(isOn);
+  const from = on.length > 0 ? on : all;
+  const cut = from.find((l) => l.mode === "line") ?? from[0];
+  if (!cut) return { layer: null, why: "No line layer is named Cut" };
+  if (cut.mode !== "line") {
+    return { layer: null, why: `Your Cut layer is set to ${MODE_WORDS[cut.mode]}` };
+  }
+  // The engine writes a speed of a half or less as F0.
+  const bad = (["power", "speed", "passes"] as const).filter(
+    (key) => !(Number.isFinite(cut[key]) && cut[key] > (key === "speed" ? 0.5 : 0))
+  );
+  if (bad.length === 0) return { layer: cut, why: null };
+  const are = bad.length > 1 || bad[0] === "passes" ? "are" : "is";
+  const what = bad.every((key) => cut[key] === 0) ? "0" : "not usable";
+  return { layer: null, why: `Your Cut layer's ${bad.join(" and ")} ${are} ${what}` };
+}
+
+/** What stops Kerf from guessing Score, or null when nothing does. */
+function lineCause(layers: readonly Layer[]): string | null {
+  if (pickLineLayer(layers)) return null;
+  const found = named(layers, "score");
+  if (found.length === 0) return "there is no layer called Score";
+  const on = found.filter(isOn);
+  if (on.length === 0) return `${found[0].name} is switched off`;
+  const lines = on.filter((l) => l.mode === "line");
+  if (lines.length === 0) return `${on[0].name} isn't set to Line`;
+  // Light enough by itself, so a Cut layer set just as light is what stops it.
+  const light = lines.find((l) => burnMeasure(l) <= LIGHT_SCORE_MAX_BURN);
+  return light
+    ? `${light.name} isn't lighter than Cut`
+    : `${lines[0].name} is set too strong for a guess`;
+}
+
+/** What stops Kerf from guessing Engrave, or null when nothing does. */
+function fillCause(layers: readonly Layer[]): string | null {
+  if (pickFillLayer(layers)) return null;
+  const found = named(layers, "engrave");
+  if (found.length === 0) return "there is no layer called Engrave";
+  const on = found.filter(isOn);
+  return on.length === 0 ? `${found[0].name} is switched off` : `${on[0].name} isn't set to Fill`;
+}
+
+const sentenceStart = (text: string): string => text && text[0].toUpperCase() + text.slice(1);
+
+/** Why lines have to wait, as the start of a sentence. Null when Score is there. */
+export const noLineGuessWhy = (layers: readonly Layer[]): string | null =>
+  sentenceStart(lineCause(layers) ?? "") || null;
+
+/**
  * Why a row has to wait: what stops Kerf from offering its usual layers, as
  * the start of a sentence. Null when both guesses are there.
  */
-export function noGuessWhy(layers: readonly Layer[]): string | null {
-  const why = (name: string, title: string, usable: (l: Layer) => boolean, mode: string) => {
-    const found = named(layers, name);
-    if (found.length === 0) return `there is no layer called ${title}`;
-    if (!found.some(isOn)) return `${found[0].name} is switched off`;
-    if (!found.some((l) => isOn(l) && usable(l))) return `${found[0].name} isn't set to ${mode}`;
-    return `${found[0].name} is set too strong for a guess`;
-  };
-  const causes = [
-    pickLineLayer(layers) ? null : why("score", "Score", (l) => l.mode === "line", "Line"),
-    pickFillLayer(layers)
-      ? null
-      : why("engrave", "Engrave", (l) => l.mode === "fill" || l.mode === "offsetFill", "Fill"),
-  ].filter(Boolean);
-  if (causes.length === 0) return null;
-  const text = causes.join(" and ");
-  return text[0].toUpperCase() + text.slice(1);
-}
+export const noGuessWhy = (layers: readonly Layer[]): string | null =>
+  sentenceStart([lineCause(layers), fillCause(layers)].filter(Boolean).join(" and ")) || null;
 
 const REASON = {
   off: "This layer is switched off in the file.",
@@ -315,7 +359,10 @@ export interface ImportRead {
   leftOut: ReadonlyMap<string, number>;
   /** Shapes that are imported whole although the file clips or masks them. */
   clipped: number;
-  page: { width: number; height: number } | null;
+  /** The stated page in millimetres, which is compared with the bed. */
+  page: Size | null;
+  /** The same page where the shapes arrive, or null when they were not placed by it. */
+  frame: Frame | null;
   fonts: string[];
   /** The file states no units, so its numbers are read as millimetres. */
   unitless?: boolean;
@@ -429,14 +476,6 @@ export function sizeText(rows: ReadonlyArray<Pick<ImportRow, "bounds">>): string
   return `${tenth(maxX - minX)} × ${tenth(maxY - minY)} mm`;
 }
 
-/** The files dropped along with the one in the window. */
-export function otherFilesText(names: readonly string[]): string | null {
-  if (names.length === 0) return null;
-  const [files, them] =
-    names.length === 1 ? ["1 other file was", "it"] : [`${names.length} other files were`, "them"];
-  return `${files} left out: ${names.join(", ")}. Kerf takes one at a time, so drop ${them} next.`;
-}
-
 export function clippedText(count: number): string | null {
   if (!count) return null;
   const [sit, come] = count === 1 ? ["sits", "it comes"] : ["sit", "they come"];
@@ -444,18 +483,21 @@ export function clippedText(count: number): string | null {
 }
 
 /** Puts a read file into the project in one undo step, and says what it left.
- *  `name` is the file's, where it is known. */
+ *  `name` is the file's, where it is known. `centreOn` is the bed to centre the
+ *  drawing on. Without it the shapes go in untouched, just as `build` made them. */
 export function importRead(
   read: ImportRead,
   choices: ReadonlyMap<string, RowChoice> | null,
-  name?: string | null
+  name?: string | null,
+  centreOn: Size | null = null
 ) {
   const store = useStore.getState();
   if (read.damaged) {
     store.addConsoleLine(`${read.format} import: ${DAMAGED_TEXT}`, "error");
     return;
   }
-  const objects = read.build(choices);
+  const built = read.build(choices);
+  const objects = centreOn ? centred(built, read.frame, centreOn) : built;
   const skipped = read.rows
     .filter((row) => choices?.get(row.key) === "skip")
     .reduce((sum, row) => sum + row.count, 0);

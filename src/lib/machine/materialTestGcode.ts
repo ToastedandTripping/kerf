@@ -2,6 +2,16 @@ import { textToGcode } from "./textGcode";
 
 export type PowerMode = "M3" | "M4";
 
+/** How the border burns. All of it is the Cut layer's, never the grid's. */
+export interface TestBorder {
+  /** Percent. */
+  power: number;
+  /** mm/min. */
+  speed: number;
+  passes: number;
+  powerMode: PowerMode;
+}
+
 export interface MaterialTestOptions {
   powerMin: number;
   powerMax: number;
@@ -14,8 +24,66 @@ export interface MaterialTestOptions {
   cellGap: number;
   mode: "cut" | "fill";
   powerMode: PowerMode;
+  /** Times round each cut cell. A filled cell is always swept once. */
+  passes: number;
   labels: boolean;
-  cutBorder: boolean;
+  /** Null leaves the border out. */
+  border: TestBorder | null;
+}
+
+/** Where the grid starts on both axes, before room for the labels. */
+const GRID_START = 10;
+const BORDER_MARGIN = 3;
+
+export interface TestOutline {
+  /** The near corner, the same on both axes. */
+  start: number;
+  width: number;
+  height: number;
+}
+
+/** The outside of the test: the cut border, or the grid and its labels when
+ *  there is none. FRAME and the border both come from here, so that the one
+ *  always traces the other. Origin-bottom coordinates. */
+export function materialTestOutline(
+  opts: Pick<
+    MaterialTestOptions,
+    "powerSteps" | "speedSteps" | "cellWidth" | "cellHeight" | "cellGap" | "labels" | "border"
+  >
+): TestOutline {
+  const gridW = opts.speedSteps * (opts.cellWidth + opts.cellGap) - opts.cellGap;
+  const gridH = opts.powerSteps * (opts.cellHeight + opts.cellGap) - opts.cellGap;
+  const labelMargin = opts.labels ? 5 : 0;
+  const margin = opts.border ? BORDER_MARGIN : 0;
+  return {
+    start: GRID_START - margin,
+    width: gridW + 2 * margin + labelMargin,
+    height: gridH + 2 * margin + labelMargin,
+  };
+}
+
+/**
+ * One rectangle's outline, `passes` times round without a break, laser off after the last.
+ * Mode line at S0 (DECISIONS 2026-09-10): power only on G1 motion, never a stationary beam.
+ */
+function outlineLines(
+  at: { x: number; y: number; width: number; height: number },
+  burn: { powerMode: PowerMode; feed: number; s: number; passes: number }
+): string[] {
+  const near = { x: at.x.toFixed(3), y: at.y.toFixed(3) };
+  const far = { x: (at.x + at.width).toFixed(3), y: (at.y + at.height).toFixed(3) };
+  const burning = `F${burn.feed} S${burn.s}`;
+  const lines = [`G0 X${near.x} Y${near.y}`, `${burn.powerMode} S0`];
+  for (let pass = 0; pass < burn.passes; pass++) {
+    lines.push(
+      `G1 X${far.x} Y${near.y} ${burning}`,
+      `G1 X${far.x} Y${far.y} ${burning}`,
+      `G1 X${near.x} Y${far.y} ${burning}`,
+      `G1 X${near.x} Y${near.y} ${burning}`
+    );
+  }
+  lines.push("M5");
+  return lines;
 }
 
 export async function generateMaterialTestGcode(
@@ -50,8 +118,8 @@ export async function generateMaterialTestGcode(
   }
 
   const labelMargin = opts.labels ? 5 : 0;
-  const startX = 10 + labelMargin;
-  const startY = 10 + labelMargin;
+  const startX = GRID_START + labelMargin;
+  const startY = GRID_START + labelMargin;
 
   // Column headers (speed values) — real text engraved above the grid
   if (opts.labels) {
@@ -109,21 +177,12 @@ export async function generateMaterialTestGcode(
       lines.push(`; Cell P${power}% S${speed}mm/min`);
 
       if (opts.mode === "cut") {
-        // Rectangle outline — power on once, off once
-        // Mode line at S0 (DECISIONS 2026-09-10): power only on G1 motion, never a stationary beam.
-        lines.push(`G0 X${cx.toFixed(3)} Y${cy.toFixed(3)}`);
-        lines.push(`${opts.powerMode} S0`);
         lines.push(
-          `G1 X${(cx + opts.cellWidth).toFixed(3)} Y${cy.toFixed(3)} F${feedRate} S${sValue}`
+          ...outlineLines(
+            { x: cx, y: cy, width: opts.cellWidth, height: opts.cellHeight },
+            { powerMode: opts.powerMode, feed: feedRate, s: sValue, passes: opts.passes }
+          )
         );
-        lines.push(
-          `G1 X${(cx + opts.cellWidth).toFixed(3)} Y${(cy + opts.cellHeight).toFixed(3)} F${feedRate} S${sValue}`
-        );
-        lines.push(
-          `G1 X${cx.toFixed(3)} Y${(cy + opts.cellHeight).toFixed(3)} F${feedRate} S${sValue}`
-        );
-        lines.push(`G1 X${cx.toFixed(3)} Y${cy.toFixed(3)} F${feedRate} S${sValue}`);
-        lines.push("M5");
       } else {
         // Filled rectangle — continuous bidirectional sweep.
         // Power on ONCE before all scan lines, M5 ONCE after, no G0 between lines.
@@ -158,25 +217,23 @@ export async function generateMaterialTestGcode(
   }
 
   // Cut border — surrounds the entire grid for a reusable test card
-  if (opts.cutBorder) {
-    const gridW = opts.speedSteps * (opts.cellWidth + opts.cellGap) - opts.cellGap;
-    const gridH = opts.powerSteps * (opts.cellHeight + opts.cellGap) - opts.cellGap;
-    const margin = 3;
-    const bx = startX - margin - labelMargin;
-    const by = startY - margin - labelMargin;
-    const bw = gridW + 2 * margin + labelMargin;
-    const bh = gridH + 2 * margin + labelMargin;
-    const borderS = sValueMax;
-    const borderFeed = 200;
+  if (opts.border) {
+    const { power, speed, passes, powerMode } = opts.border;
+    const { start, width, height } = materialTestOutline(opts);
     lines.push("; --- Cut border (reusable test card) ---");
-    // Border follows the chosen power mode; mode line at S0 (DECISIONS 2026-09-10).
-    lines.push(`G0 X${bx.toFixed(3)} Y${by.toFixed(3)}`);
-    lines.push(`${opts.powerMode} S0`);
-    lines.push(`G1 X${(bx + bw).toFixed(3)} Y${by.toFixed(3)} F${borderFeed} S${borderS}`);
-    lines.push(`G1 X${(bx + bw).toFixed(3)} Y${(by + bh).toFixed(3)} F${borderFeed} S${borderS}`);
-    lines.push(`G1 X${bx.toFixed(3)} Y${(by + bh).toFixed(3)} F${borderFeed} S${borderS}`);
-    lines.push(`G1 X${bx.toFixed(3)} Y${by.toFixed(3)} F${borderFeed} S${borderS}`);
-    lines.push("M5");
+    // The Cut layer's own numbers and mode, rounded as the engine rounds them
+    // (DECISIONS 2026-12-31). The grid's mode and steps have no say in it.
+    lines.push(
+      ...outlineLines(
+        { x: start, y: start, width, height },
+        {
+          powerMode,
+          feed: Math.round(speed),
+          s: Math.round((power / 100) * sValueMax),
+          passes,
+        }
+      )
+    );
     lines.push("");
   }
 
@@ -188,21 +245,20 @@ export async function generateMaterialTestGcode(
   return originTop ? mirrorProgramY(program) : program;
 }
 
-export function generateFrameGcode(
-  totalWidth: number,
-  totalHeight: number,
-  originTop: boolean
-): string {
+export function generateFrameGcode(outline: TestOutline, originTop: boolean): string {
+  const { start } = outline;
+  const farX = (start + outline.width).toFixed(3);
+  const farY = (start + outline.height).toFixed(3);
   const lines: string[] = [];
   lines.push("; Frame trace -- laser off");
   lines.push("G21");
   lines.push("G90");
   lines.push("M5");
-  lines.push("G0 X10 Y10");
-  lines.push(`G1 X${(10 + totalWidth).toFixed(3)} Y10 F3000`);
-  lines.push(`G1 X${(10 + totalWidth).toFixed(3)} Y${(10 + totalHeight).toFixed(3)} F3000`);
-  lines.push(`G1 X10 Y${(10 + totalHeight).toFixed(3)} F3000`);
-  lines.push("G1 X10 Y10 F3000");
+  lines.push(`G0 X${start} Y${start}`);
+  lines.push(`G1 X${farX} Y${start} F3000`);
+  lines.push(`G1 X${farX} Y${farY} F3000`);
+  lines.push(`G1 X${start} Y${farY} F3000`);
+  lines.push(`G1 X${start} Y${start} F3000`);
   lines.push("G0 X0 Y0");
   const frame = lines.join("\n");
   return originTop ? mirrorProgramY(frame) : frame;

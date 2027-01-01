@@ -6,6 +6,7 @@ import { movePartial, scalePartial } from "../../lib/geometry";
 import { MM_PER_INCH } from "../../lib/constants";
 import { BUNDLED_FONTS } from "../../app/store/geometryActions";
 import { SHARED_BURN_NOTE, burnsAsOneArea } from "../viewport/layerDisplayColor";
+import { Chevron } from "./Chevron";
 const UNITS_KEY = "kerf-display-units";
 
 // N1: @font-face declarations derived from BUNDLED_FONTS (single source of truth).
@@ -88,37 +89,21 @@ export function PropertiesPanel() {
   const fromDisplay = (v: number) => (displayUnit === "in" ? v * MM_PER_INCH : v);
   const unitLabel = displayUnit;
 
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
+
   const selected = objects.filter((o) => selectedIds.includes(o.id));
 
   if (selected.length === 0) {
     return (
-      <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
-        <div
-          style={{
-            padding: "8px 12px",
-            fontSize: "11px",
-            fontWeight: 600,
-            color: "var(--text-secondary)",
-            textTransform: "uppercase",
-            letterSpacing: "0.5px",
-          }}
-        >
-          Properties
-        </div>
-        <div
-          style={{
-            flex: 1,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            color: "var(--text-muted)",
-            fontSize: "12px",
-            padding: "20px",
-            textAlign: "center",
-          }}
-        >
-          No selection
-        </div>
+      <div
+        style={{
+          color: "var(--text-muted)",
+          fontSize: "var(--text-sm)",
+          padding: "20px",
+          textAlign: "center",
+        }}
+      >
+        No selection
       </div>
     );
   }
@@ -126,94 +111,31 @@ export function PropertiesPanel() {
   const obj = selected[0];
   const multi = selected.length > 1;
 
+  // Layer indicator + selector (works for single and multi-select)
+  const layerIndices = new Set(selected.map((o) => o.layerIndex));
+  const isMixed = layerIndices.size > 1;
+  const currentIndex = isMixed ? -1 : [...layerIndices][0];
+  const currentLayer = isMixed ? null : layers[currentIndex];
+
+  // The section header in App carries the "(N)" count; this panel draws no header (P48).
+  // A one-column grid, so the unit and lock buttons can sit among the geometry
+  // fields on screen while coming last in the DOM (see the foot of the panel).
   return (
-    <div style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "auto" }}>
-      <div
-        style={{
-          padding: "8px 12px",
-          fontSize: "11px",
-          fontWeight: 600,
-          color: "var(--text-secondary)",
-          textTransform: "uppercase",
-          letterSpacing: "0.5px",
-        }}
-      >
-        Properties {multi ? `(${selected.length})` : ""}
-      </div>
-
-      {/* Layer indicator + selector (works for single and multi-select) */}
-      {(() => {
-        const layerIndices = new Set(selected.map((o) => o.layerIndex));
-        const isMixed = layerIndices.size > 1;
-        const currentIndex = isMixed ? -1 : [...layerIndices][0];
-        const currentLayer = isMixed ? null : layers[currentIndex];
-        return (
-          <div style={{ padding: "0 12px 8px", display: "flex", alignItems: "center", gap: "8px" }}>
-            <div
-              style={{
-                width: "10px",
-                height: "10px",
-                borderRadius: "2px",
-                flexShrink: 0,
-                background: currentLayer?.color || "transparent",
-                border: isMixed ? "1px dashed var(--text-muted)" : "none",
-              }}
-            />
-            <select
-              value={currentIndex}
-              onChange={(e) => moveObjectsToLayer(selectedIds, Number(e.target.value))}
-              style={{
-                flex: 1,
-                background: "var(--bg-input)",
-                border: "1px solid var(--border)",
-                color: "var(--text-primary)",
-                padding: "3px 6px",
-                borderRadius: "var(--radius-sm)",
-                fontSize: "11px",
-                cursor: "pointer",
-                appearance: "none",
-                WebkitAppearance: "none",
-                backgroundImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8' viewBox='0 0 8 8'%3E%3Cpath d='M0 2l4 4 4-4' fill='none' stroke='%23888' stroke-width='1.5'/%3E%3C/svg%3E")`,
-                backgroundRepeat: "no-repeat",
-                backgroundPosition: "right 6px center",
-                paddingRight: "20px",
-              }}
-            >
-              {isMixed && (
-                <option value={-1} disabled>
-                  Mixed
-                </option>
-              )}
-              {layers.map((l) => (
-                <option key={l.index} value={l.index}>
-                  {l.name}
-                </option>
-              ))}
-            </select>
-          </div>
-        );
-      })()}
-
-      {/* The canvas cannot tint outlines that burn together as one even-odd
-          area (a letter with a hole), so say here that they do burn. */}
-      {sharedBurnNote && (
-        <div
-          data-testid="shared-burn-note"
-          style={{
-            padding: "0 12px 8px",
-            fontSize: "var(--text-xs)",
-            color: "var(--text-secondary)",
-          }}
-        >
-          {SHARED_BURN_NOTE}
-        </div>
-      )}
-
+    <div
+      data-tab-panel
+      style={{
+        padding: "8px 12px 12px",
+        display: "grid",
+        gridTemplateColumns: "minmax(0, 1fr)",
+        minWidth: 0,
+      }}
+    >
       {!multi && (
-        <div style={{ padding: "0 12px 12px" }}>
+        <>
           {/* Name */}
-          <PropertyRow label="Name">
+          <PropertyRow label="Name" marginBottom={8}>
             <input
+              aria-label="Name"
               value={obj.name}
               onChange={(e) => updateObject(obj.id, { name: e.target.value })}
               onFocus={beginEdit}
@@ -223,9 +145,13 @@ export function PropertiesPanel() {
           </PropertyRow>
 
           {/* Position — W1b: movePartial/scalePartial keep path points synced */}
-          <PropertyGroup label="Position">
+          <div style={{ ...groupHeaderStyle, gridColumn: 1, gridRow: POSITION_ROW }}>Position</div>
+          <div
+            style={{ ...pairStyle, gridColumn: 1, gridRow: POSITION_ROW + 1, marginBottom: "8px" }}
+          >
             <NumberField
               label="X"
+              labelWidth={12}
               value={toDisplay(obj.transform.x)}
               onChange={(v) =>
                 updateObject(obj.id, movePartial(obj, fromDisplay(v), obj.transform.y))
@@ -237,6 +163,7 @@ export function PropertiesPanel() {
             />
             <NumberField
               label="Y"
+              labelWidth={12}
               value={toDisplay(obj.transform.y)}
               onChange={(v) =>
                 updateObject(obj.id, movePartial(obj, obj.transform.x, fromDisplay(v)))
@@ -246,50 +173,22 @@ export function PropertiesPanel() {
               onFocus={beginEdit}
               onBlur={commitEdit}
             />
-          </PropertyGroup>
+          </div>
 
-          {/* Size */}
-          <PropertyGroup
-            label="Size"
-            trailing={
-              <div style={{ display: "flex", gap: "4px", alignItems: "center" }}>
-                <button
-                  onClick={() => setAspectLocked(!aspectLocked)}
-                  title={aspectLocked ? "Unlock aspect ratio" : "Lock aspect ratio"}
-                  style={{
-                    background: aspectLocked ? "var(--accent, #4a90e2)" : "none",
-                    border: "1px solid var(--border)",
-                    borderRadius: "var(--radius-sm)",
-                    cursor: "pointer",
-                    padding: "1px 4px",
-                    color: aspectLocked ? "#fff" : "var(--text-muted)",
-                    fontSize: "9px",
-                    lineHeight: 1,
-                  }}
-                >
-                  {aspectLocked ? "1:1" : "W/H"}
-                </button>
-                <button
-                  onClick={toggleUnit}
-                  title={`Switch to ${displayUnit === "mm" ? "inches" : "millimeters"}`}
-                  style={{
-                    background: "none",
-                    border: "1px solid var(--border)",
-                    borderRadius: "var(--radius-sm)",
-                    cursor: "pointer",
-                    padding: "1px 4px",
-                    color: "var(--text-muted)",
-                    fontSize: "9px",
-                    lineHeight: 1,
-                  }}
-                >
-                  {displayUnit}
-                </button>
-              </div>
-            }
+          {/* Size: W and H side by side, a gap between them for the aspect lock */}
+          <div style={{ ...groupHeaderStyle, gridColumn: 1, gridRow: SIZE_ROW }}>Size</div>
+          <div
+            style={{
+              ...pairStyle,
+              gridTemplateColumns: `minmax(0, 1fr) ${LOCK_WIDTH}px minmax(0, 1fr)`,
+              gridColumn: 1,
+              gridRow: SIZE_ROW + 1,
+              marginBottom: "8px",
+            }}
           >
             <NumberField
               label="W"
+              labelWidth={12}
               value={toDisplay(obj.transform.width)}
               onChange={(v) => {
                 const newW = Math.max(0, fromDisplay(v));
@@ -312,8 +211,10 @@ export function PropertiesPanel() {
               onFocus={beginEdit}
               onBlur={commitEdit}
             />
+            <span aria-hidden="true" />
             <NumberField
               label="H"
+              labelWidth={12}
               value={toDisplay(obj.transform.height)}
               onChange={(v) => {
                 const newH = Math.max(0, fromDisplay(v));
@@ -336,56 +237,24 @@ export function PropertiesPanel() {
               onFocus={beginEdit}
               onBlur={commitEdit}
             />
-          </PropertyGroup>
+          </div>
 
-          {/* Rotation */}
-          <PropertyGroup label="Rotation">
+          {/* Rotation. The margin matches the gap that ends the other groups. */}
+          <div style={{ marginBottom: "8px" }}>
             <NumberField
-              label="Deg"
+              label="Angle"
               value={obj.transform.rotation}
               onChange={(v) =>
                 updateObject(obj.id, {
                   transform: { ...obj.transform, rotation: v },
                 })
               }
-              unit="deg"
+              unit="°"
               onFocus={beginEdit}
               onBlur={commitEdit}
             />
-          </PropertyGroup>
+          </div>
 
-          {/* Stroke */}
-          <PropertyGroup label="Stroke">
-            <PropertyRow label="Color">
-              <input
-                type="color"
-                value={obj.stroke}
-                onChange={(e) => updateObject(obj.id, { stroke: e.target.value })}
-                onFocus={beginEdit}
-                onBlur={commitEdit}
-                style={{
-                  width: "28px",
-                  height: "22px",
-                  border: "1px solid var(--border)",
-                  borderRadius: "var(--radius-sm)",
-                  background: "none",
-                  cursor: "pointer",
-                  padding: 0,
-                }}
-              />
-            </PropertyRow>
-            <NumberField
-              label="Width"
-              value={obj.strokeWidth}
-              onChange={(v) => updateObject(obj.id, { strokeWidth: Math.max(0, v) })}
-              unit="px"
-              step={0.5}
-              onFocus={beginEdit}
-              onBlur={commitEdit}
-            />
-          </PropertyGroup>
-
-          {/* Corner radius for rectangles */}
           {obj.type === "rectangle" && (
             <PropertyGroup label="Corners">
               <NumberField
@@ -401,63 +270,81 @@ export function PropertiesPanel() {
               />
             </PropertyGroup>
           )}
+        </>
+      )}
 
-          {/* Opacity & Power Scale */}
-          <PropertyGroup label="Appearance">
-            <NumberField
-              label="Opacity"
-              value={Math.round(obj.opacity * 100)}
-              onChange={(v) =>
-                updateObject(obj.id, { opacity: Math.max(0, Math.min(100, v)) / 100 })
-              }
-              unit="%"
-              step={1}
-              onFocus={beginEdit}
-              onBlur={commitEdit}
-            />
-            <NumberField
-              label="Power Scale"
-              value={Math.round((obj.powerScale ?? 1) * 100)}
-              onChange={(v) =>
-                updateObject(obj.id, { powerScale: Math.max(1, Math.min(100, v)) / 100 })
-              }
-              unit="%"
-              step={5}
-              onFocus={beginEdit}
-              onBlur={commitEdit}
-            />
-          </PropertyGroup>
-
-          {/* Cut Order */}
-          <PropertyGroup label="Cut Order">
-            <NumberField
-              label="Priority"
-              value={obj.priority ?? 0}
-              onChange={(v) =>
-                updateObject(obj.id, { priority: Math.max(0, Math.min(99, Math.round(v))) })
-              }
-              unit=""
-              step={1}
-              onFocus={beginEdit}
-              onBlur={commitEdit}
-            />
+      {/* Laser: the fields that reach the G-code */}
+      <PropertyGroup label="Laser">
+        <PropertyRow label="Layer">
+          <div style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: "6px" }}>
             <div
               style={{
-                fontSize: "10px",
-                color: "var(--text-muted)",
-                marginTop: "4px",
-                lineHeight: 1.4,
+                width: "10px",
+                height: "10px",
+                borderRadius: "2px",
+                flexShrink: 0,
+                background: currentLayer?.color || "transparent",
+                border: isMixed ? "1px dashed var(--text-muted)" : "none",
               }}
+            />
+            <select
+              aria-label="Layer"
+              value={currentIndex}
+              onChange={(e) => moveObjectsToLayer(selectedIds, Number(e.target.value))}
+              className="k-select"
+              style={{ flex: 1, minWidth: 0, cursor: "pointer" }}
             >
-              Higher cuts first. 0 = default order.
-            </div>
-          </PropertyGroup>
+              {isMixed && (
+                <option value={-1} disabled>
+                  Mixed
+                </option>
+              )}
+              {layers.map((l) => (
+                <option key={l.index} value={l.index}>
+                  {l.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        </PropertyRow>
+        {/* The canvas cannot tint outlines that burn together as one even-odd
+            area (a letter with a hole), so say here that they do burn. */}
+        {sharedBurnNote && (
+          <div
+            data-testid="shared-burn-note"
+            style={{
+              fontSize: "var(--text-xs)",
+              color: "var(--text-muted)",
+              marginTop: "4px",
+              lineHeight: 1.4,
+            }}
+          >
+            {SHARED_BURN_NOTE}
+          </div>
+        )}
+        {!multi && (
+          <NumberField
+            label="Power Scale"
+            value={Math.round((obj.powerScale ?? 1) * 100)}
+            onChange={(v) =>
+              updateObject(obj.id, { powerScale: Math.max(1, Math.min(100, v)) / 100 })
+            }
+            unit="%"
+            step={5}
+            onFocus={beginEdit}
+            onBlur={commitEdit}
+          />
+        )}
+      </PropertyGroup>
 
+      {!multi && (
+        <>
           {/* Text properties */}
           {obj.type === "text" && (
             <PropertyGroup label="Text">
               <PropertyRow label="Content">
                 <textarea
+                  aria-label="Content"
                   value={obj.text ?? ""}
                   onChange={(e) => updateObject(obj.id, { text: e.target.value })}
                   onFocus={beginEdit}
@@ -482,7 +369,7 @@ export function PropertiesPanel() {
                 onBlur={commitEdit}
               />
               <PropertyRow label="Align">
-                <div style={{ display: "flex", gap: "2px" }}>
+                <div style={{ display: "flex", flex: 1, gap: "2px" }}>
                   {(["left", "center", "right"] as const).map((a) => (
                     <button
                       key={a}
@@ -491,19 +378,31 @@ export function PropertiesPanel() {
                         updateObject(obj.id, { textAlign: a });
                         commitEdit();
                       }}
+                      aria-label={ALIGN_NAMES[a]}
+                      aria-pressed={(obj.textAlign ?? "left") === a}
                       style={{
                         ...inputStyle,
                         flex: 1,
+                        minWidth: "24px",
+                        minHeight: "24px",
                         cursor: "pointer",
-                        fontWeight: (obj.textAlign ?? "left") === a ? 700 : 400,
+                        fontWeight: (obj.textAlign ?? "left") === a ? 600 : 400,
                         background:
                           (obj.textAlign ?? "left") === a
-                            ? "rgba(74, 144, 226, 0.2)"
+                            ? "var(--accent-bg)"
                             : inputStyle.background,
                         border:
                           (obj.textAlign ?? "left") === a
-                            ? "1px solid rgba(74, 144, 226, 0.5)"
-                            : "1px solid transparent",
+                            ? "1px solid var(--accent-border)"
+                            : "1px solid var(--border-control)",
+                        boxShadow:
+                          (obj.textAlign ?? "left") === a
+                            ? "inset 0 0 0 1px var(--accent)"
+                            : "none",
+                        color:
+                          (obj.textAlign ?? "left") === a
+                            ? "var(--accent-text)"
+                            : "var(--text-primary)",
                         textAlign: "center",
                         padding: "2px 4px",
                         fontSize: "11px",
@@ -518,20 +417,13 @@ export function PropertiesPanel() {
               </PropertyRow>
               <PropertyRow label="Font">
                 <select
+                  aria-label="Font"
                   value={obj.fontFamily ?? "sans-serif"}
                   onChange={(e) => updateObject(obj.id, { fontFamily: e.target.value })}
                   onFocus={beginEdit}
                   onBlur={commitEdit}
-                  style={{
-                    ...inputStyle,
-                    appearance: "none",
-                    WebkitAppearance: "none",
-                    backgroundImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8' viewBox='0 0 8 8'%3E%3Cpath d='M0 2l4 4 4-4' fill='none' stroke='%23888' stroke-width='1.5'/%3E%3C/svg%3E")`,
-                    backgroundRepeat: "no-repeat",
-                    backgroundPosition: "right 6px center",
-                    paddingRight: "20px",
-                    cursor: "pointer",
-                  }}
+                  className="k-select"
+                  style={{ flex: 1, minWidth: 0, cursor: "pointer" }}
                 >
                   {BUNDLED_FONTS.map((f) => (
                     <option key={f.key} value={f.key}>
@@ -543,7 +435,6 @@ export function PropertiesPanel() {
             </PropertyGroup>
           )}
 
-          {/* Image adjustments */}
           {obj.type === "image" && (
             <PropertyGroup label="Image">
               <NumberField
@@ -603,9 +494,10 @@ export function PropertiesPanel() {
                 onFocus={beginEdit}
                 onBlur={commitEdit}
               />
-              <PropertyRow label="Invert">
+              <PropertyRow label="Invert" as="label">
                 <input
                   type="checkbox"
+                  aria-label="Invert"
                   checked={obj.imageAdjustments?.invert ?? false}
                   onChange={(e) =>
                     updateObject(obj.id, {
@@ -623,9 +515,10 @@ export function PropertiesPanel() {
                   onBlur={commitEdit}
                 />
               </PropertyRow>
-              <PropertyRow label="Remove Bg">
+              <PropertyRow label="Remove Bg" as="label">
                 <input
                   type="checkbox"
+                  aria-label="Remove Bg"
                   checked={obj.imageAdjustments?.removeBackground ?? false}
                   onChange={(e) =>
                     updateObject(obj.id, {
@@ -673,9 +566,9 @@ export function PropertiesPanel() {
                   padding: "5px 8px",
                   fontSize: 11,
                   background: "var(--bg-input)",
-                  border: "1px solid var(--border)",
+                  border: "1px solid var(--border-control)",
                   borderRadius: "var(--radius-sm)",
-                  color: "var(--text-secondary)",
+                  color: "var(--text-primary)",
                   cursor: "pointer",
                 }}
               >
@@ -683,65 +576,261 @@ export function PropertiesPanel() {
               </button>
             </PropertyGroup>
           )}
-        </div>
+
+          {/* Appearance: stroke and opacity reach no generation request (P48) */}
+          {/* The button is drawn above its fields but follows them in the DOM, so
+              Tab from the field before reaches the stroke colour (column-reverse). */}
+          <div style={{ marginBottom: "8px", display: "flex", flexDirection: "column-reverse" }}>
+            {appearanceOpen && (
+              <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                <PropertyRow label="Stroke">
+                  <input
+                    type="color"
+                    aria-label="Stroke"
+                    value={obj.stroke}
+                    onChange={(e) => updateObject(obj.id, { stroke: e.target.value })}
+                    onFocus={beginEdit}
+                    onBlur={commitEdit}
+                    style={{
+                      width: "28px",
+                      height: "24px",
+                      border: "1px solid var(--border-control)",
+                      borderRadius: "var(--radius-sm)",
+                      background: "none",
+                      cursor: "pointer",
+                      padding: 0,
+                    }}
+                  />
+                </PropertyRow>
+                <NumberField
+                  label="Stroke width"
+                  value={obj.strokeWidth}
+                  onChange={(v) => updateObject(obj.id, { strokeWidth: Math.max(0, v) })}
+                  unit="px"
+                  step={0.5}
+                  onFocus={beginEdit}
+                  onBlur={commitEdit}
+                />
+                <NumberField
+                  label="Opacity"
+                  value={Math.round(obj.opacity * 100)}
+                  onChange={(v) =>
+                    updateObject(obj.id, { opacity: Math.max(0, Math.min(100, v)) / 100 })
+                  }
+                  unit="%"
+                  step={1}
+                  onFocus={beginEdit}
+                  onBlur={commitEdit}
+                />
+              </div>
+            )}
+            <button
+              onClick={() => setAppearanceOpen((v) => !v)}
+              aria-expanded={appearanceOpen}
+              style={{
+                ...groupLabelStyle,
+                width: "100%",
+                background: "none",
+                border: "none",
+                padding: "4px 0",
+                minHeight: "24px",
+                cursor: "pointer",
+                justifyContent: "flex-start",
+                gap: "6px",
+                textAlign: "left",
+              }}
+            >
+              <Chevron open={appearanceOpen} />
+              <span>Appearance</span>
+              <span style={metaStyle}>(not in the G-code)</span>
+            </button>
+          </div>
+
+          {/* The unit and aspect-lock buttons come last in the DOM and take their
+              screen place from the grid, so Tab runs through the fields first: W
+              goes on to H, where the next number is typed, and not to the lock. */}
+          <button
+            onClick={toggleUnit}
+            title={`Switch to ${displayUnit === "mm" ? "inches" : "millimeters"}`}
+            style={{
+              ...chipStyle,
+              gridColumn: 1,
+              gridRow: POSITION_ROW,
+              justifySelf: "end",
+              alignSelf: "center",
+              marginBottom: "2px",
+            }}
+          >
+            {displayUnit}
+          </button>
+          <button
+            onClick={() => setAspectLocked(!aspectLocked)}
+            title={aspectLocked ? "Stop keeping proportions" : "Keep proportions"}
+            aria-label="Keep proportions"
+            aria-pressed={aspectLocked}
+            style={{
+              ...chipStyle,
+              gridColumn: 1,
+              gridRow: SIZE_ROW + 1,
+              justifySelf: "center",
+              alignSelf: "center",
+              marginBottom: "8px",
+              width: `${LOCK_WIDTH}px`,
+              padding: 0,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              background: aspectLocked ? "var(--accent-bg)" : "none",
+              border: aspectLocked
+                ? "1px solid var(--accent-border)"
+                : "1px solid var(--border-control)",
+              boxShadow: aspectLocked ? "inset 0 0 0 1px var(--accent)" : "none",
+              color: aspectLocked ? "var(--accent-text)" : "var(--text-secondary)",
+            }}
+          >
+            <LinkIcon joined={aspectLocked} />
+          </button>
+        </>
       )}
     </div>
   );
 }
 
-function PropertyGroup({
-  label,
-  children,
-  trailing,
-}: {
-  label: string;
-  children: React.ReactNode;
-  trailing?: React.ReactNode;
-}) {
+const groupLabelStyle: React.CSSProperties = {
+  fontSize: "var(--text-2xs)",
+  fontWeight: 600,
+  color: "var(--text-muted)",
+  textTransform: "uppercase",
+  letterSpacing: "0.4px",
+  display: "flex",
+  alignItems: "center",
+};
+
+const metaStyle: React.CSSProperties = {
+  textTransform: "none",
+  fontWeight: 400,
+  letterSpacing: 0,
+  fontSize: "var(--text-xs)",
+};
+
+const pairStyle: React.CSSProperties = {
+  display: "grid",
+  gridTemplateColumns: "1fr 1fr",
+  gap: "8px",
+  alignItems: "center",
+};
+
+const chipStyle: React.CSSProperties = {
+  background: "none",
+  border: "1px solid var(--border-control)",
+  borderRadius: "var(--radius-sm)",
+  cursor: "pointer",
+  padding: "2px 6px",
+  minWidth: "24px",
+  minHeight: "24px",
+  color: "var(--text-secondary)",
+  fontSize: "var(--text-xs)",
+  lineHeight: 1,
+};
+
+/** Header of a property group. */
+const groupHeaderStyle: React.CSSProperties = {
+  ...groupLabelStyle,
+  minHeight: "24px",
+  marginBottom: "2px",
+};
+
+/** Panel grid rows of the Position and Size headers; each one's fields take the
+ *  next row. Only a single selection draws them, below the one-row Name field.
+ *  Everything placed in these rows also names column 1: a row alone would make
+ *  the grid open a second column beside the button already there. */
+const POSITION_ROW = 2;
+const SIZE_ROW = 4;
+/** The gap between W and H, and the lock button that is drawn in it. */
+const LOCK_WIDTH = 28;
+
+/** The one label column of the full-width rows. */
+const LABEL_WIDTH = 72;
+
+/** What the align buttons are called aloud; each shows one letter. */
+const ALIGN_NAMES = {
+  left: "Align text left",
+  center: "Align text centre",
+  right: "Align text right",
+};
+
+/** What a number field is called aloud, where its one-letter label is not enough. */
+const SPOKEN_NAMES: Record<string, string> = {
+  X: "X position",
+  Y: "Y position",
+  W: "Width",
+  H: "Height",
+};
+
+/** Two links of a chain, joined by a bar while the proportions are kept. */
+function LinkIcon({ joined }: { joined: boolean }) {
+  return (
+    <svg
+      aria-hidden="true"
+      width="14"
+      height="14"
+      viewBox="0 0 14 14"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M5.5 4H4a3 3 0 0 0 0 6h1.5M8.5 4H10a3 3 0 0 1 0 6H8.5" />
+      {joined && <path d="M5 7h4" />}
+    </svg>
+  );
+}
+
+function PropertyGroup({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div style={{ marginBottom: "8px" }}>
-      <div
-        style={{
-          fontSize: "10px",
-          color: "var(--text-muted)",
-          marginBottom: "4px",
-          textTransform: "uppercase",
-          letterSpacing: "0.3px",
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-        }}
-      >
-        {label}
-        {trailing}
-      </div>
-      <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>{children}</div>
+      <div style={groupHeaderStyle}>{label}</div>
+      <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>{children}</div>
     </div>
   );
 }
 
-function PropertyRow({ label, children }: { label: string; children: React.ReactNode }) {
+/** A label and its control, 11px secondary (P48). `as="label"` makes the words
+ *  part of the target, for a checkbox. */
+function PropertyRow({
+  label,
+  children,
+  as: Row = "div",
+  marginBottom = 4,
+}: {
+  label: string;
+  children: React.ReactNode;
+  as?: "div" | "label";
+  marginBottom?: number;
+}) {
   return (
-    <div
+    <Row
       style={{
         display: "flex",
         alignItems: "center",
         gap: "8px",
-        marginBottom: "4px",
+        minHeight: "24px",
+        marginBottom: `${marginBottom}px`,
       }}
     >
-      <span
-        style={{
-          fontSize: "11px",
-          color: "var(--text-secondary)",
-          minWidth: "40px",
-        }}
-      >
-        {label}
-      </span>
+      <span style={labelStyle(LABEL_WIDTH)}>{label}</span>
       {children}
-    </div>
+    </Row>
   );
+}
+
+function labelStyle(width: number): React.CSSProperties {
+  return {
+    flex: `0 0 ${width}px`,
+    fontSize: "var(--text-xs)",
+    color: "var(--text-secondary)",
+  };
 }
 
 function NumberField({
@@ -752,6 +841,7 @@ function NumberField({
   step = 1,
   onFocus,
   onBlur,
+  labelWidth = LABEL_WIDTH,
 }: {
   label: string;
   value: number;
@@ -760,47 +850,51 @@ function NumberField({
   step?: number;
   onFocus?: () => void;
   onBlur?: () => void;
+  labelWidth?: number;
 }) {
+  // The value at which the box stopped holding a number: "-", or nothing. Writing the old
+  // number back at that moment drops what was typed, and -20 became 20.
+  const [unfinishedAt, setUnfinishedAt] = useState<number | null>(null);
   return (
     <div
       style={{
         display: "flex",
         alignItems: "center",
-        gap: "4px",
+        gap: labelWidth === LABEL_WIDTH ? "8px" : "4px",
+        minWidth: 0,
       }}
     >
-      <span
-        style={{
-          fontSize: "11px",
-          color: "var(--text-muted)",
-          minWidth: "16px",
-        }}
-      >
-        {label}
-      </span>
+      <span style={labelStyle(labelWidth)}>{label}</span>
       <input
         type="number"
-        value={Math.round(value * 100) / 100}
+        aria-label={SPOKEN_NAMES[label] ?? label}
+        value={unfinishedAt === value ? "" : Math.round(value * 100) / 100}
         step={step}
         onChange={(e) => {
           const v = parseFloat(e.target.value);
+          setUnfinishedAt(isNaN(v) ? value : null);
           if (!isNaN(v)) onChange(v);
         }}
         onFocus={onFocus}
-        onBlur={onBlur}
-        style={inputStyle}
+        onBlur={() => {
+          setUnfinishedAt(null);
+          onBlur?.();
+        }}
+        style={{ ...inputStyle, minWidth: 0, fontVariantNumeric: "tabular-nums" }}
       />
-      <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>{unit}</span>
+      <span style={{ flex: "0 0 24px", fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+        {unit}
+      </span>
     </div>
   );
 }
 
 const inputStyle: React.CSSProperties = {
   background: "var(--bg-input)",
-  border: "1px solid var(--border)",
+  border: "1px solid var(--border-control)",
   borderRadius: "var(--radius-sm)",
   color: "var(--text-primary)",
   padding: "4px 6px",
-  fontSize: "12px",
+  fontSize: "var(--text-sm)",
   width: "100%",
 };

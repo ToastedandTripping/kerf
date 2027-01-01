@@ -123,7 +123,10 @@
     var word =
       typeof status.state === "string" ? status.state : String(Object.keys(status.state)[0]);
     var raw =
-      "<" + word.charAt(0).toUpperCase() + word.slice(1) + "|MPos:0.000,0.000,0.000|FS:0,0>";
+      "<" +
+      word.charAt(0).toUpperCase() +
+      word.slice(1) +
+      "|MPos:0.000,0.000,0.000|FS:0,0|WCO:0.000,0.000,0.000>";
     return {
       status: raw,
       events: [],
@@ -135,7 +138,7 @@
         state: status.state,
         positionKind: "MPos",
         position: [0, 0, 0],
-        wco: null,
+        wco: [0, 0, 0],
         feed: 0,
         spindle: 0,
         accessory: "Unknown",
@@ -143,6 +146,9 @@
         raw: raw,
         unknownFields: [],
         homed: false,
+        // "$22=0" above: read, and this machine does not home.
+        homing: "off",
+        resetLock: false,
         unitsMm: true,
         motionPending: status.motionPending,
         observedSeq: seq,

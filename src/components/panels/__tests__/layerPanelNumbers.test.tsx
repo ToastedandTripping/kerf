@@ -85,6 +85,25 @@ function seed() {
   });
 }
 
+/** A picture on each of the two layers, for the boxes only a picture brings. */
+function addPictures() {
+  const picture = (id: string, layerIndex: number) => ({
+    id,
+    type: "image" as const,
+    name: id,
+    transform: { x: 0, y: 0, width: 10, height: 10, rotation: 0, scaleX: 1, scaleY: 1 },
+    layerIndex,
+    visible: true,
+    locked: false,
+    fill: null,
+    stroke: "#000",
+    strokeWidth: 1,
+    opacity: 1,
+  });
+  const objects = [...useStore.getState().objects, picture("p0", 0), picture("p1", 1)];
+  useStore.setState({ objects, objectsById: new Map(objects.map((o) => [o.id, o])) });
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   releaseStartHold();
@@ -144,7 +163,8 @@ const FIELDS: Array<[string, () => number | undefined, ...Cell[]]> = [
   ["Score minimum power",       () => layer(1).powerMin,         30,   0.08, 0.08, 0,     2.5, K,    1.2, 0,   0],
   ["Score speed",               () => layer(1).speed,            600,  K,    K,    K,     K,     1200, K,   K,   K],
   ["Score passes",              () => layer(1).passes,           600,  K,    K,    K,     K,     1200, K,   K,   K],
-  ["Score kerf",                () => layer(1).kerfOffset,       2,    0.08, 0.08, -0.08, 2,   K,    1.2, 0,   -2],
+  // The box holds the whole width; the layer stores half of it, plus or minus.
+  ["Score kerf width (measured)", () => Math.abs(layer(1).kerfOffset) * 2, 4, 0.08, 0.08, K, 2.5, K, 1.2, 0,  K],
   ["Score overcut",             () => layer(1).overcut,          600,  0.08, 0.08, 0,     2.5, K,    1.2, 0,   0],
   ["Score lead-in",             () => layer(1).leadIn,           600,  0.08, 0.08, 0,     2.5, K,    1.2, 0,   0],
   ["Score lead-out",            () => layer(1).leadOut,          600,  0.08, 0.08, 0,     2.5, K,    1.2, 0,   0],
@@ -164,7 +184,6 @@ const FIELDS: Array<[string, () => number | undefined, ...Cell[]]> = [
   ["Engrave overscan",          () => layer(0).overscan,         30,   0.08, 0.08, 0,     2.5, K,    1.2, 0,   0],
   ["Engrave scan offset",       () => layer(0).scanningOffset,   600,  0.08, 0.08, -0.08, 2.5, K,    1.2, 0,   -600],
   ["Engrave line pass power",   () => overlay().power,           100,  0.08, 0.08, 0,     2.5, K,    1.2, 0,   0],
-  ["Engrave line pass minimum power", () => overlay().powerMin,  80,   0.08, 0.08, 0,     2.5, K,    1.2, 0,   0],
   ["Engrave line pass speed",   () => overlay().speed,           600,  K,    K,    K,     K,     1200, K,   K,   K],
   ["Engrave line pass passes",  () => overlay().passes,          600,  K,    K,    K,     K,     1200, K,   K,   K],
   ["Active layer power",        () => layer(1).power,            100,  0.08, 0.08, 0,     2.5, K,    1.2, 0,   0],
@@ -172,6 +191,8 @@ const FIELDS: Array<[string, () => number | undefined, ...Cell[]]> = [
 ];
 
 describe("N1: every box, every entry", () => {
+  beforeEach(addPictures);
+
   it("every number box is in the table", () => {
     const { container } = panel();
     const names = Array.from(container.querySelectorAll('[role="spinbutton"]'), (e) =>
@@ -252,6 +273,7 @@ describe("decimals in a whole-number box", () => {
   });
 
   it("Engrave cell size refuses 6.5, which the engine cannot take", () => {
+    addPictures();
     const { box } = panel();
     typeKeys(box("Engrave cell size"), "6.5");
     enter(box("Engrave cell size"));
@@ -302,8 +324,8 @@ describe("the cases from the walk", () => {
 
   it.each([
     ["Engrave interval", "0.08", () => layer(0).interval, 0.08],
-    ["Score kerf", "0.08", () => layer(1).kerfOffset, 0.08],
-    ["Score kerf", "-0.08", () => layer(1).kerfOffset, -0.08],
+    ["Score kerf width (measured)", "0.08", () => layer(1).kerfOffset, 0.04],
+    ["Score kerf width (measured)", "-0.08", () => layer(1).kerfOffset, 0.5],
   ])("%s, %s typed over a selection", (name, typed, read, expected) => {
     const { box } = panel();
     typeKeys(box(name), typed);
@@ -325,6 +347,9 @@ const ready = () => {
     originTop: true,
     grblLaserMode: true,
     statusStale: false,
+    // Homing read as off: START refuses a machine whose homing is unread.
+    homingSetting: "off",
+    trustHomed: false,
     gcodeStale: false,
     gcodeResult: {
       gcode: "G21\nM2",
@@ -661,7 +686,7 @@ describe("what a commit writes", () => {
     for (const [name, same] of [
       ["Score speed", "3000"],
       ["Score power", "30"],
-      ["Score kerf", "0,5"],
+      ["Score kerf width (measured)", "1,0"],
       ["Active layer speed", "3,000"],
     ]) {
       typeKeys(box(name), same);
@@ -715,7 +740,9 @@ describe("what a commit writes", () => {
 
   it("says that Air Assist and Lock do nothing yet", () => {
     const { container } = panel();
-    expect(container.textContent).toContain("Kerf doesn't use Air Assist or Lock yet.");
+    expect(container.textContent).toContain(
+      "Air Assist and Lock do nothing yet. Kerf won't turn the air pump on."
+    );
   });
 });
 
@@ -745,7 +772,7 @@ describe("U7: undo from inside the panels, with the app's key handler mounted", 
   });
 
   const steps = () => useStore.getState().undoStack.length;
-  const drawn = () => useStore.getState().objects.length;
+  const drawn = () => useStore.getState().objects.filter((o) => o.type === "rectangle").length;
 
   function open() {
     const view = panel(<Keys />);
@@ -805,9 +832,9 @@ describe("U7: undo from inside the panels, with the app's key handler mounted", 
     ["Engrave cell size", () => layer(0).newsprintCellSize],
     ["Engrave halftone angle", () => layer(0).newsprintAngle],
     ["Engrave line pass power", () => overlay().power],
-    ["Engrave line pass minimum power", () => overlay().powerMin],
     ["Engrave line pass speed", () => overlay().speed],
   ] as const)("one drag is one step, and the next is another: %s", (name, read) => {
+    addPictures();
     const { slider } = open();
     // Positions as shares of the slider, far enough apart to read differently.
     const at = (share: number) => Math.round(Number(slider(name).max) * share);
@@ -860,6 +887,8 @@ describe("U7: undo from inside the panels, with the app's key handler mounted", 
   });
 
   it("does nothing behind a dialog opened from the panel", () => {
+    // The curve editor is offered only on a layer that holds a picture.
+    addPictures();
     const { box, getByText, getAllByText } = open();
     typeKeys(box("Score speed"), "900");
     enter(box("Score speed"));
@@ -923,8 +952,6 @@ describe("U7: undo from inside the panels, with the app's key handler mounted", 
           <MaterialLibrary />
         </>
       );
-      const header = view.container.querySelector('[aria-label="Material library"]');
-      if (header) fireEvent.click(header);
       const apply = Array.from(view.container.querySelectorAll("button")).find((b) =>
         b.textContent?.includes("22% 1700mm/min")
       )!;

@@ -109,7 +109,7 @@ export function ProjectNotesDialog({ open, onClose }: Props) {
           <button
             onClick={handleSave}
             style={{
-              background: "var(--accent-warm)",
+              background: "var(--accent-strong)",
               border: "none",
               color: "#fff",
               padding: "6px 16px",

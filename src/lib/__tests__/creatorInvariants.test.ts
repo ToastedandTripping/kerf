@@ -289,7 +289,8 @@ describe("PDF import", () => {
     const opList = build(OPS as unknown as Record<string, number>);
     const page = { getOperatorList: () => Promise.resolve(opList) };
     let n = 0;
-    return extractVectorPaths(page, 100, () => `pdf_${++n}`, 0);
+    // An upright, uncropped page 100 pt tall.
+    return extractVectorPaths(page, [1, 0, 0, -1, 0, 100], () => `pdf_${++n}`, 0);
   }
 
   it("typical path (with bezier) satisfies the anchors-only invariant", async () => {

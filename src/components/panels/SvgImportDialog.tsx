@@ -1,5 +1,13 @@
-import { useCallback, useState, useMemo, useRef, type CSSProperties } from "react";
+import {
+  useCallback,
+  useState,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+  type CSSProperties,
+} from "react";
 import { useStore } from "../../app/store";
+import { DEFAULT_LAYERS, type Layer } from "../../app/types";
 import { importSvgWithLayers, readSvg } from "../../lib/fileOps/svgDocument";
 import { readDxf } from "../../lib/fileOps/dxfImport";
 import {
@@ -10,7 +18,6 @@ import {
   leftOutText,
   noGuessWhy,
   orderWarning,
-  otherFilesText,
   rowTitle,
   shapeCount,
   sizeText,
@@ -18,10 +25,21 @@ import {
   totalsText,
   type ImportRead,
   type RowChoice,
+  type RowFacts,
 } from "../../lib/fileOps/importLayers";
+import {
+  boxAround,
+  centreBed,
+  centreOffset,
+  pastBed,
+  startPlace,
+  type Place,
+} from "../../lib/fileOps/placement";
+import { getLastKnownBed, subscribeBedSource } from "../../lib/machine/connection";
 import { useEscapeClose } from "../../lib/hooks/useEscapeClose";
 import { useFocusTrap } from "../../lib/hooks/useFocusTrap";
-import { droppedName, droppedOthers, forgetDropped, useImportGate } from "../../lib/fileDrop";
+import { droppedName, forgetDropped, useImportGate } from "../../lib/fileDrop";
+import { skipRest, useImportQueue } from "../../lib/importQueue";
 
 interface Props {
   open: boolean;
@@ -34,6 +52,27 @@ interface Picks {
   read: ImportRead | null;
   byRow: ReadonlyMap<string, RowChoice>;
 }
+
+/** Text, so that an unchanged bed is an unchanged snapshot. */
+const lastBedText = (): string => JSON.stringify(getLastKnownBed());
+
+/** The place Kerf chooses, from the beds as they are now. */
+function startPlaceNow(read: ImportRead) {
+  const { workspaceWidth, workspaceHeight, workspaceVerified, machineConnected } =
+    useStore.getState();
+  const bed = { width: workspaceWidth, height: workspaceHeight };
+  const last = getLastKnownBed();
+  const known = last && { width: last.w, height: last.h };
+  return {
+    ...startPlace(read, bed, known),
+    centre: centreBed(bed, known, machineConnected && workspaceVerified),
+  };
+}
+
+const PLACES: ReadonlyArray<readonly [Place, string]> = [
+  ["drawn", "As drawn"],
+  ["centre", "Centre of the bed"],
+];
 
 const bodyText: CSSProperties = {
   fontSize: "var(--text-xs)",
@@ -60,33 +99,84 @@ const button: CSSProperties = {
   fontSize: "13px",
 };
 
+/** The way out of a whole drop, at the right end of the title line. Put it last
+ *  in the window, so that opening never lands focus on it. */
+export function SkipRest() {
+  const filesWaiting = useImportQueue((s) => s.waiting);
+  if (filesWaiting === 0) return null;
+  return (
+    <button
+      type="button"
+      onClick={skipRest}
+      style={{
+        position: "absolute",
+        top: "16px",
+        right: "20px",
+        minHeight: "24px",
+        padding: 0,
+        background: "none",
+        border: "none",
+        color: "var(--accent-text)",
+        cursor: "pointer",
+        fontSize: "13px",
+      }}
+    >
+      Skip the rest
+    </button>
+  );
+}
+
 const mm = (value: number): number => Math.round(value * 10) / 10;
+
+const isEngrave = (layer: Layer): boolean => layer.name.trim().toLowerCase() === "engrave";
+
+/** Why these rows wait, naming only layers that one of them would start on. With
+ *  Kerf's own layers every row has a start, which tells the two kinds apart. The
+ *  kind no row needs is asked about with Kerf's own layers too, so it has no fault. */
+function whyWaiting(rows: readonly RowFacts[], layers: readonly Layer[]): string | null {
+  const fills = rows.filter((row) => {
+    const { choice } = startRow(row, DEFAULT_LAYERS);
+    return DEFAULT_LAYERS.some((l) => l.index === choice && isEngrave(l));
+  });
+  const forLines = fills.length < rows.length ? layers : DEFAULT_LAYERS;
+  const forFills = fills.length > 0 ? layers : DEFAULT_LAYERS;
+  return noGuessWhy([...forLines.filter((l) => !isEngrave(l)), ...forFills.filter(isEngrave)]);
+}
 
 // A DXF starts with a group code, and an SVG with a tag.
 const readDrawing = (text: string): ImportRead =>
   /^\s*\d/.test(text) ? readDxf(text) : readSvg(text);
 
 export function SvgImportDialog({ open, svgContent, onClose: closeWindow }: Props) {
-  // Every way out forgets the drop, so its name and left-out files are shown once.
+  // Every way out forgets the drop, so its name is shown once.
   const onClose = useCallback(() => {
     forgetDropped(svgContent);
     closeWindow();
   }, [svgContent, closeWindow]);
   const layers = useStore((s) => s.layers);
   const activeLayerIndex = useStore((s) => s.activeLayerIndex);
-  const bedWidth = useStore((s) => s.workspaceWidth);
-  const bedHeight = useStore((s) => s.workspaceHeight);
+  const queueLabel = useImportQueue((s) => s.label);
+  const filesWaiting = useImportQueue((s) => s.waiting);
   const [picks, setPicks] = useState<Picks>({ read: null, byRow: new Map() });
+  // For one read of one file, as the rows are.
+  const [placed, setPlaced] = useState<{ read: ImportRead; place: Place } | null>(null);
+  // A machine that connects behind the window can change where this file lands.
+  useSyncExternalStore(subscribeBedSource, lastBedText);
+  useStore((s) => s.machineConnected && s.workspaceVerified);
+  useStore((s) => s.workspaceWidth);
+  useStore((s) => s.workspaceHeight);
 
   // False while the machine is busy: the window then never paints over STOP.
-  const shown = useImportGate(open, "the file", onClose);
+  const shown = useImportGate(open, droppedName(svgContent) ?? "the file", onClose);
   const dialogRef = useRef<HTMLDivElement>(null);
   useEscapeClose(shown, onClose);
   useFocusTrap(dialogRef, shown);
 
-  // One read per file: the rows count exactly what the import will make.
+  // One read per file: the rows count exactly what the import will make. An
+  // empty file is read too: a window that is open but draws nothing cannot be
+  // closed, and holds up every file waiting behind it.
   const read = useMemo(
-    () => (shown && svgContent ? readDrawing(svgContent) : null),
+    () => (shown && svgContent !== null ? readDrawing(svgContent) : null),
     [shown, svgContent]
   );
 
@@ -106,7 +196,10 @@ export function SvgImportDialog({ open, svgContent, onClose: closeWindow }: Prop
   });
   const choices = new Map(rows.map((r) => [r.row.key, r.choice]));
   const waiting = rows.filter((r) => r.choice === null);
-  const noGuess = waiting.length > 0 ? noGuessWhy(layers) : null;
+  const noGuess = whyWaiting(
+    waiting.map((r) => r.row),
+    layers
+  );
   const incoming = rows.filter((r) => typeof r.choice === "number");
   const kept = rows.filter((r) => r.choice !== "skip");
   const activeLayer = layers.find((l) => l.index === activeLayerIndex);
@@ -122,13 +215,15 @@ export function SvgImportDialog({ open, svgContent, onClose: closeWindow }: Prop
   const warning = orderWarning(Array.from(choices.values()), layers);
   const leftOut = leftOutText(read.leftOut);
   const fileName = droppedName(svgContent);
-  const otherFiles = otherFilesText(droppedOthers(svgContent));
   // What will come in, or the whole file while every row is set aside.
   const size = sizeText((kept.length > 0 ? kept : rows).map((r) => r.row));
+  const landing = startPlaceNow(read);
+  // One bed for the size line, the centring and the off-bed warning.
+  const { on: bed, note: centredOn } = landing.centre;
   const sizes = [
     size && !read.unitless ? `The drawing is ${size}.` : null,
     read.page ? `Page ${mm(read.page.width)} × ${mm(read.page.height)} mm.` : null,
-    `The bed is ${bedWidth} × ${bedHeight} mm.`,
+    `${centredOn ? "Your machine's" : "The"} bed is ${bed.width} × ${bed.height} mm.`,
   ].filter(Boolean);
   const totals = read.damaged
     ? null
@@ -146,19 +241,26 @@ export function SvgImportDialog({ open, svgContent, onClose: closeWindow }: Prop
     waiting.length > 0 ? "svg-import-waiting" : null,
   ].filter(Boolean);
 
-  const reachX = Math.max(0, ...kept.map((r) => r.row.bounds.maxX));
-  const reachY = Math.max(0, ...kept.map((r) => r.row.bounds.maxY));
-  const offBed = [
-    reachX > bedWidth + 0.01
-      ? `These shapes reach ${mm(reachX)} mm across, past the ${bedWidth} mm bed.`
-      : null,
-    reachY > bedHeight + 0.01
-      ? `These shapes reach ${mm(reachY)} mm top to bottom, past the ${bedHeight} mm bed.`
-      : null,
-    kept.some((r) => r.row.bounds.minX < -0.01 || r.row.bounds.minY < -0.01)
-      ? "Some shapes sit off the edge of the bed."
-      : null,
-  ].filter(Boolean);
+  const pressedPlace = placed?.read === read ? placed.place : null;
+  const place = pressedPlace ?? landing.place;
+  const shapes = boxAround(kept.map((r) => r.row.bounds));
+  const { dx, dy } =
+    shapes && place === "centre" ? centreOffset(read.frame, shapes, bed) : { dx: 0, dy: 0 };
+  // Centring does not need the file's page to say where the drawing sits.
+  const unsure = landing.unsure && place === "drawn";
+  const placeWhy = [
+    landing.unsure && !unsure ? null : landing.reason,
+    place === "centre" ? centredOn : null,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const landed = shapes && {
+    minX: shapes.minX + dx,
+    minY: shapes.minY + dy,
+    maxX: shapes.maxX + dx,
+    maxY: shapes.maxY + dy,
+  };
+  const offBed = landed && pastBed(landed, bed, centredOn !== null, "shapes");
 
   function pick(key: string, choice: RowChoice) {
     setPicks({ read, byRow: new Map(picked).set(key, choice) });
@@ -166,7 +268,10 @@ export function SvgImportDialog({ open, svgContent, onClose: closeWindow }: Prop
 
   function finish(withChoices: ReadonlyMap<string, RowChoice>) {
     if (!read) return;
-    importRead(read, withChoices, droppedName(svgContent));
+    // The beds are read at the press, not when the window opened.
+    const now = startPlaceNow(read);
+    const centre = (pressedPlace ?? now.place) === "centre";
+    importRead(read, withChoices, droppedName(svgContent), centre ? now.centre.on : null);
     onClose();
   }
 
@@ -199,6 +304,9 @@ export function SvgImportDialog({ open, svgContent, onClose: closeWindow }: Prop
           transform: "translate(-50%, -50%)",
           display: "flex",
           flexDirection: "column",
+          // One height for a file with rows, kept inside the screen by the class. The
+          // buttons sit at its bottom, so no message or choice can move them.
+          height: rows.length > 0 ? "640px" : undefined,
           background: "var(--bg-panel)",
           border: "1px solid var(--border)",
           borderRadius: "var(--radius-lg)",
@@ -212,15 +320,24 @@ export function SvgImportDialog({ open, svgContent, onClose: closeWindow }: Prop
             fontSize: "14px",
             fontWeight: 600,
             color: "var(--text-primary)",
-            padding: "16px 20px 10px",
+            // Clear of "Skip the rest".
+            padding: `16px ${filesWaiting > 0 ? 120 : 20}px 10px 20px`,
             overflowWrap: "anywhere",
           }}
         >
-          Import {fileName ?? read.format}
+          Import {queueLabel ? `${read.format}, ${queueLabel}` : (fileName ?? read.format)}
         </div>
 
-        {/* The body scrolls, so the buttons stay reachable in a small window. */}
-        <div style={{ flex: "1 1 auto", minHeight: 0, overflowY: "auto", padding: "0 20px 12px" }}>
+        {/* The body scrolls, so the buttons stay reachable in a small window. It keeps
+            the height of two rows: below that, the notes under it scroll instead. */}
+        <div
+          style={{
+            flex: rows.length > 0 ? "1 1 0px" : "1 1 auto",
+            minHeight: rows.length > 0 ? "96px" : 0,
+            overflowY: "auto",
+            padding: "0 20px 12px",
+          }}
+        >
           {/* Preview: paper, and no taller than a small window can spare. A file
               with nothing to show gets no empty sheet above its message. */}
           {previewUrl && rows.length > 0 && (
@@ -246,12 +363,6 @@ export function SvgImportDialog({ open, svgContent, onClose: closeWindow }: Prop
           {read.damaged && (
             <div role="alert" style={warningBox}>
               {DAMAGED_TEXT}
-            </div>
-          )}
-
-          {otherFiles && (
-            <div role="status" style={warningBox}>
-              {otherFiles}
             </div>
           )}
 
@@ -281,9 +392,9 @@ export function SvgImportDialog({ open, svgContent, onClose: closeWindow }: Prop
               {size ? `, which makes the drawing ${size}` : ""}.
             </div>
           )}
-          {offBed.length > 0 && (
+          {offBed && (
             <div role="status" style={warningBox}>
-              {offBed.join(" ")} They come in at full size.
+              {offBed}
             </div>
           )}
           {leftOut && (
@@ -382,49 +493,119 @@ export function SvgImportDialog({ open, svgContent, onClose: closeWindow }: Prop
           )}
         </div>
 
-        {/* Outside the scrolling part, so the totals and the buttons always show. */}
-        <div style={{ padding: "10px 20px 14px", borderTop: "1px solid var(--border)" }}>
-          {totals && (
+        {/* Outside the scrolling part. The place and the buttons always show. */}
+        <div
+          style={{
+            flex: "0 1 auto",
+            minHeight: 0,
+            display: "flex",
+            flexDirection: "column",
+            padding: "10px 20px 14px",
+            borderTop: "1px solid var(--border)",
+          }}
+        >
+          <div id="svg-import-notes" style={{ minHeight: 0, overflowY: "auto" }}>
+            {totals && (
+              <div
+                id="svg-import-totals"
+                role="status"
+                style={{
+                  fontSize: "var(--text-sm)",
+                  color: "var(--text-primary)",
+                  marginBottom: "8px",
+                  overflowWrap: "anywhere",
+                }}
+              >
+                Import with Layers: {totals}
+              </div>
+            )}
+            {warning && (
+              <div role="status" style={warningBox}>
+                {warning}
+              </div>
+            )}
+            {!read.damaged && waiting.length > 0 && (
+              <div id="svg-import-waiting" role="status" style={bodyText}>
+                Choose a layer for{" "}
+                {[waiting[0].row.name, waiting[0].row.label].filter(Boolean).join(", ")}
+                {waiting.length > 1 ? ` and ${waiting.length - 1} more` : ""}.{" "}
+                {noGuess
+                  ? `${noGuess}, so Kerf can't choose for you.`
+                  : "Kerf only guesses a light line layer named Score or a fill layer named Engrave."}
+              </div>
+            )}
+            {!read.damaged && rows.length > 0 && kept.length === 0 && (
+              <div role="status" style={bodyText}>
+                Every row is set to Don't import.
+              </div>
+            )}
+            {fillsOutlines && (
+              <div id="svg-import-all-off" role="status" style={bodyText}>
+                Import all is off: {activeLayer.name} fills shapes, and some of these are outlines.
+              </div>
+            )}
+          </div>
+          {!read.damaged && rows.length > 0 && (
             <div
-              id="svg-import-totals"
-              role="status"
+              role="radiogroup"
+              aria-labelledby="svg-import-lands"
+              aria-describedby="svg-import-lands-why"
               style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: "0 12px",
+                flexShrink: 0,
+                marginBottom: "8px",
                 fontSize: "var(--text-sm)",
                 color: "var(--text-primary)",
-                marginBottom: "8px",
-                overflowWrap: "anywhere",
               }}
             >
-              Import with Layers: {totals}
-            </div>
-          )}
-          {warning && (
-            <div role="status" style={warningBox}>
-              {warning}
-            </div>
-          )}
-          {!read.damaged && waiting.length > 0 && (
-            <div id="svg-import-waiting" role="status" style={bodyText}>
-              Choose a layer for{" "}
-              {[waiting[0].row.name, waiting[0].row.label].filter(Boolean).join(", ")}
-              {waiting.length > 1 ? ` and ${waiting.length - 1} more` : ""}.{" "}
-              {noGuess
-                ? `${noGuess}, so Kerf can't choose for you.`
-                : "Kerf only guesses a light line layer named Score or a fill layer named Engrave."}
-            </div>
-          )}
-          {!read.damaged && rows.length > 0 && kept.length === 0 && (
-            <div role="status" style={bodyText}>
-              Every row is set to Don't import.
-            </div>
-          )}
-          {fillsOutlines && (
-            <div id="svg-import-all-off" role="status" style={bodyText}>
-              Import all is off: {activeLayer.name} fills shapes, and some of these are outlines.
+              <span id="svg-import-lands">Lands:</span>
+              {PLACES.map(([value, words]) => (
+                <label
+                  key={value}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "6px",
+                    minHeight: "24px",
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="radio"
+                    name="svg-import-place"
+                    value={value}
+                    checked={place === value}
+                    onChange={() => setPlaced({ read, place: value })}
+                    // Pressing the one already on is a choice too, and is no change.
+                    onClick={() => setPlaced({ read, place: value })}
+                  />
+                  {words}
+                </label>
+              ))}
+              <span
+                id="svg-import-lands-why"
+                role="status"
+                style={
+                  unsure
+                    ? { ...warningBox, margin: "4px 0 0" }
+                    : { fontSize: "var(--text-xs)", color: "var(--text-secondary)" }
+                }
+              >
+                {placeWhy}
+              </span>
             </div>
           )}
           <div
-            style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: "8px" }}
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              justifyContent: "flex-end",
+              flexShrink: 0,
+              gap: "8px",
+            }}
           >
             <button
               type="button"
@@ -436,7 +617,7 @@ export function SvgImportDialog({ open, svgContent, onClose: closeWindow }: Prop
                 color: "var(--text-secondary)",
               }}
             >
-              Cancel
+              {queueLabel ? "Skip file" : "Cancel"}
             </button>
             <button
               type="button"
@@ -474,6 +655,7 @@ export function SvgImportDialog({ open, svgContent, onClose: closeWindow }: Prop
             </button>
           </div>
         </div>
+        <SkipRest />
       </div>
     </>
   );

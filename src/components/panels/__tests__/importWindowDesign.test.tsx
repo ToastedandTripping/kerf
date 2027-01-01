@@ -20,7 +20,8 @@ vi.mock("../../../app/App", () => ({
 import { render, screen, fireEvent, cleanup } from "@testing-library/react";
 import { useStore } from "../../../app/store";
 import { DEFAULT_LAYERS, type Layer } from "../../../app/types";
-import { droppedName, droppedOthers, handleFileDrop } from "../../../lib/fileDrop";
+import { droppedName, handleFileDrop } from "../../../lib/fileDrop";
+import { importsDone, skipRest } from "../../../lib/importQueue";
 import { readDxf } from "../../../lib/fileOps/dxfImport";
 import {
   CARD_DXF,
@@ -32,13 +33,7 @@ import {
   polyline,
   svgPage,
 } from "../../../lib/fileOps/__tests__/importFixtures";
-import {
-  otherFilesText,
-  sizeText,
-  startRow,
-  totalsText,
-  type RowFacts,
-} from "../../../lib/fileOps/importLayers";
+import { sizeText, startRow, totalsText, type RowFacts } from "../../../lib/fileOps/importLayers";
 import {
   FAINT_ATTR,
   PREVIEW_INK,
@@ -80,8 +75,10 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  skipRest();
+  await importsDone();
   onClose.mockReset();
   vi.restoreAllMocks();
 });
@@ -219,55 +216,36 @@ describe("the file's name", () => {
   it("names the format when the drawing was not dropped", () => {
     open(CARD_SVG);
     expect(screen.getByRole("dialog", { name: "Import SVG" })).toBeTruthy();
-    expect(droppedOthers(CARD_SVG)).toEqual([]);
-    expect(page()).not.toContain("other file");
   });
 
-  it("puts a dropped file's name in the title, and lists the files left out", async () => {
+  it("puts a dropped file's name in the title, and its place when others wait", async () => {
     dropAll("a.svg", "notes.txt", "b.svg");
     await vi.waitFor(() => expect(droppedName(SHEET_SVG)).toBe("a.svg"), { timeout: 4000 });
-    expect(droppedOthers(SHEET_SVG)).toEqual(["notes.txt", "b.svg"]);
     open(SHEET_SVG);
-    expect(screen.getByRole("dialog", { name: "Import a.svg" })).toBeTruthy();
-    expect(page()).toContain(
-      "2 other files were left out: notes.txt, b.svg. Kerf takes one at a time, so drop them next."
-    );
+    expect(screen.getByRole("dialog", { name: "Import SVG, file 1 of 2: a.svg" })).toBeTruthy();
   });
 
-  it("lists nothing when the file came alone", async () => {
+  it("counts nothing when the file came alone", async () => {
     dropAll("only.svg");
     await vi.waitFor(() => expect(droppedName(SHEET_SVG)).toBe("only.svg"), { timeout: 4000 });
     open(SHEET_SVG);
     expect(screen.getByRole("dialog", { name: "Import only.svg" })).toBeTruthy();
-    expect(page()).not.toContain("other file");
-  });
-
-  it("words one file and several", () => {
-    expect(otherFilesText([])).toBeNull();
-    expect(otherFilesText(["b.svg"])).toBe(
-      "1 other file was left out: b.svg. Kerf takes one at a time, so drop it next."
-    );
+    expect(screen.queryByRole("button", { name: "Skip the rest" })).toBeNull();
   });
 });
 
 describe("a drawing opened again", () => {
-  it("shows no name and no left-out files from an old drop", async () => {
-    handleFileDrop([
-      new File([LOGO_SVG], "first.svg"),
-      new File([LOGO_SVG], "second.svg"),
-    ] as unknown as FileList);
+  it("shows no name from an old drop", async () => {
+    handleFileDrop([new File([LOGO_SVG], "first.svg")] as unknown as FileList);
     await vi.waitFor(() => expect(droppedName(LOGO_SVG)).toBe("first.svg"), { timeout: 4000 });
     open(LOGO_SVG);
-    expect(page()).toContain("1 other file was left out: second.svg.");
     fireEvent.click(button("Cancel"));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(droppedName(LOGO_SVG)).toBeNull();
-    expect(droppedOthers(LOGO_SVG)).toEqual([]);
     cleanup();
 
     open(LOGO_SVG);
     expect(screen.getByRole("dialog", { name: "Import SVG" })).toBeTruthy();
-    expect(page()).not.toContain("other file");
   });
 
   it("still names the file in the status line when it is imported", async () => {

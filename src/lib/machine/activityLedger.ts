@@ -374,6 +374,11 @@ export function unfencedInFlight(): number {
   return count;
 }
 
+/** How many STOPs have been dispatched. Sample it before a wait to tell whether one went out since. */
+export function stopsPosted(): number {
+  return stopCount;
+}
+
 export function reservationCount(): number {
   return reservations;
 }

@@ -3,6 +3,9 @@
  * Each test must FAIL under mutation of the production code path it exercises.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { readFileSync, readdirSync } from "node:fs";
+import { join, relative, sep } from "node:path";
+import ts from "typescript";
 
 // Must mock before importing modules that use it
 vi.mock("@tauri-apps/api/core", () => ({
@@ -25,6 +28,14 @@ import {
 } from "../canStartJob";
 
 const mockInvoke = invoke as ReturnType<typeof vi.fn>;
+
+/** A machine whose homing was read as off: the gate judges it as it always did. */
+const NO_HOMING = {
+  homingSetting: "off",
+  trustHomed: false,
+  motionPending: false,
+  resetLock: false,
+} as const;
 
 function seedStore(overrides: Record<string, unknown> = {}) {
   useStore.setState({
@@ -123,6 +134,10 @@ describe("FRAME + canStartJob share isWithinBounds", () => {
       workspaceHeight: 300,
       workspaceVerified: true,
       grblLaserMode: true,
+      workCoordOffset: { x: 0, y: 0 },
+      trustUnitsMm: true,
+      originQuestion: null,
+      ...NO_HOMING,
     });
     expect(gate.ok).toBe(false);
     expect(gate.reason).toContain("outside workspace bounds");
@@ -310,6 +325,10 @@ describe("canStartJob — unverified bed blocks START", () => {
       workspaceHeight: 300,
       workspaceVerified: true,
       grblLaserMode: true,
+      workCoordOffset: { x: 0, y: 0 },
+      trustUnitsMm: true,
+      originQuestion: null,
+      ...NO_HOMING,
     };
   }
 
@@ -461,13 +480,17 @@ describe("canStartJob — ALARM gate (BUG 3)", () => {
       workspaceHeight: 300,
       workspaceVerified: true,
       grblLaserMode: true,
+      workCoordOffset: { x: 0, y: 0 },
+      trustUnitsMm: true,
+      originQuestion: null,
+      ...NO_HOMING,
     };
   }
 
   it("blocks when machineState=alarm and shows the correct reason", () => {
     const gate = canStartJob({ ...baseState(), machineState: "alarm" });
     expect(gate.ok).toBe(false);
-    expect(gate.reason).toContain("ALARM");
+    expect(gate.reason).toContain("The machine is locked.");
   });
 
   it("passes when machineState=idle (normal case)", () => {
@@ -486,12 +509,15 @@ describe("canStartJob — ALARM gate (BUG 3)", () => {
       workspaceVerified: true,
     });
     expect(gate.ok).toBe(false);
-    expect(gate.reason).toContain("ALARM");
+    expect(gate.reason).toContain("The machine is locked.");
   });
 
-  it("alarm reason includes Home or Unlock hint", () => {
-    const gate = canStartJob({ ...baseState(), machineState: "alarm" });
-    expect(gate.reason).toMatch(/\$H|\$X/);
+  it("alarm reason names the button that is there: Home, or Unlock with homing off", () => {
+    const alarm = { ...baseState(), machineState: "alarm" };
+    expect(canStartJob(alarm).reason).toContain("press Unlock");
+    for (const homingSetting of ["on", "unread"] as const) {
+      expect(canStartJob({ ...alarm, homingSetting }).reason).toContain("press Home");
+    }
   });
 
   // P1-C: gate unification — START now requires idle, same as FRAME
@@ -514,6 +540,57 @@ describe("canStartJob — ALARM gate (BUG 3)", () => {
   });
 });
 
+// ---- B1b D10: no door can leave the homing out ----
+describe("D10: every streamJob call in src homes first", () => {
+  const SRC = join(process.cwd(), "src");
+
+  function sources(dir: string): string[] {
+    return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) return entry.name === "__tests__" ? [] : sources(path);
+      return /\.tsx?$/.test(entry.name) ? [path] : [];
+    });
+  }
+
+  /** Each call of `streamJob`, by any object it hangs on, and the options it names. */
+  function calls(path: string): { file: string; options: string[] }[] {
+    const kind = path.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+    const text = readFileSync(path, "utf8");
+    const source = ts.createSourceFile(path, text, ts.ScriptTarget.ES2021, true, kind);
+    const found: { file: string; options: string[] }[] = [];
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node)) {
+        const callee = node.expression;
+        const name = ts.isPropertyAccessExpression(callee) ? callee.name.text : callee.getText();
+        const options = node.arguments[1];
+        if (name === "streamJob") {
+          found.push({
+            file: relative(SRC, path).split(sep).join("/"),
+            options:
+              options && ts.isObjectLiteralExpression(options)
+                ? options.properties.map((p) => p.name?.getText() ?? "...")
+                : [],
+          });
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+    return found;
+  }
+
+  it("finds the four doors, and each passes homeFirst", () => {
+    const found = sources(SRC).flatMap(calls);
+    expect(found.map((c) => c.file).sort()).toEqual([
+      "components/panels/JobActionBar.tsx",
+      "components/panels/JobActionBar.tsx",
+      "components/panels/MaterialTestDialog.tsx",
+      "components/panels/MaterialTestDialog.tsx",
+    ]);
+    for (const { options } of found) expect(options).toContain("homeFirst");
+  });
+});
+
 // ---- NOTE-1: canStartJob fail-closed on undefined workspaceVerified ----
 describe("canStartJob — NOTE-1 fail-closed on missing workspaceVerified", () => {
   it("blocks when workspaceVerified is false", () => {
@@ -531,6 +608,10 @@ describe("canStartJob — NOTE-1 fail-closed on missing workspaceVerified", () =
       workspaceHeight: 300,
       workspaceVerified: false,
       grblLaserMode: true,
+      workCoordOffset: { x: 0, y: 0 },
+      trustUnitsMm: true,
+      originQuestion: null,
+      ...NO_HOMING,
     });
     expect(gate.ok).toBe(false);
     expect(gate.reason).toContain("Confirm bed size");
@@ -553,6 +634,10 @@ describe("canStartJob — NOTE-1 fail-closed on missing workspaceVerified", () =
       workspaceHeight: 300,
       workspaceVerified: undefined as unknown as boolean,
       grblLaserMode: true,
+      workCoordOffset: { x: 0, y: 0 },
+      trustUnitsMm: true,
+      originQuestion: null,
+      ...NO_HOMING,
     });
     expect(gate.ok).toBe(false);
     expect(gate.reason).toContain("Confirm bed size");
@@ -573,6 +658,10 @@ describe("canStartJob — NOTE-1 fail-closed on missing workspaceVerified", () =
       workspaceHeight: 300,
       workspaceVerified: true,
       grblLaserMode: true,
+      workCoordOffset: { x: 0, y: 0 },
+      trustUnitsMm: true,
+      originQuestion: null,
+      ...NO_HOMING,
     });
     expect(gate.ok).toBe(true);
   });

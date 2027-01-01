@@ -8,7 +8,11 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn().mockRejectedValue(new Error("Rust backend not available")),
 }));
 
-vi.mock("../../app/App", () => ({ openImageImport: vi.fn() }));
+vi.mock("../../app/App", () => ({
+  openImageImport: vi.fn(),
+  openSvgImport: vi.fn(),
+  openPdfImport: vi.fn(),
+}));
 
 vi.mock("../fileOps/imageImport", async (importOriginal) => {
   const orig = await importOriginal<typeof import("../fileOps/imageImport")>();
@@ -18,9 +22,11 @@ vi.mock("../fileOps/imageImport", async (importOriginal) => {
   };
 });
 
-import { openImageImport } from "../../app/App";
+import { openImageImport, openPdfImport, openSvgImport } from "../../app/App";
+import { useStore } from "../../app/store";
 import { detectImageDpi } from "../fileOps/imageImport";
 import { handleFileDrop } from "../fileDrop";
+import { importsDone, skipRest } from "../importQueue";
 
 /** Minimal PNG: signature + IHDR placeholder + optional pHYs + IDAT (lifted from
  *  fileOps/__tests__/imageImport.test.ts makePngWithPhys). */
@@ -63,10 +69,12 @@ const drop = (file: File) => handleFileDrop([file] as unknown as FileList);
 const mocked = vi.mocked(openImageImport);
 
 beforeEach(() => {
-  mocked.mockClear();
+  vi.clearAllMocks();
   vi.stubGlobal("Image", FakeImage);
 });
-afterEach(() => {
+afterEach(async () => {
+  skipRest();
+  await importsDone();
   vi.unstubAllGlobals();
 });
 
@@ -113,5 +121,56 @@ describe("F3 — dropped image DPI", () => {
     expect(mocked.mock.calls[0][6]).toBeUndefined();
     expect(mocked.mock.calls[0][2]).toBe(1200);
     expect(mocked.mock.calls[0][3]).toBe(600);
+  });
+});
+
+describe("a file that cannot be read says so", () => {
+  const said = () => {
+    const { statusMessage, consoleLines } = useStore.getState();
+    return [statusMessage, consoleLines[consoleLines.length - 1]?.text];
+  };
+
+  beforeEach(() => {
+    useStore.setState({ statusMessage: null, consoleLines: [] });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.mocked(console.error).mockRestore();
+  });
+
+  it("a picture that will not decode", async () => {
+    class BrokenImage extends FakeImage {
+      set src(_v: string) {
+        queueMicrotask(() => this.onerror?.());
+      }
+    }
+    vi.stubGlobal("Image", BrokenImage);
+    drop(new File(["not a picture"], "photo.png"));
+    const message = "Couldn't read photo.png. The image may be damaged.";
+    await vi.waitFor(() => expect(said()).toEqual([message, message]));
+    expect(mocked).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["photo.png", "image", openImageImport],
+    ["card.svg", "file", openSvgImport],
+    ["part.dxf", "file", openSvgImport],
+    ["sheet.pdf", "file", openPdfImport],
+  ])("%s, when the disk gives nothing back", async (name, what, opener) => {
+    class BrokenReader {
+      error = null;
+      onerror: (() => void) | null = null;
+      private fail() {
+        queueMicrotask(() => this.onerror?.());
+      }
+      readAsDataURL = this.fail;
+      readAsText = this.fail;
+      readAsArrayBuffer = this.fail;
+    }
+    vi.stubGlobal("FileReader", BrokenReader);
+    drop(new File(["x"], name));
+    const message = `Couldn't read ${name}. The ${what} may be damaged.`;
+    await vi.waitFor(() => expect(said()).toEqual([message, message]));
+    expect(opener).not.toHaveBeenCalled();
   });
 });

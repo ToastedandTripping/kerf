@@ -96,6 +96,7 @@ export interface DesignObject {
   // Image
   imageData?: string; // base64
   imageAdjustments?: ImageAdjustments; // image
+  traced?: boolean; // a trace was made from this picture and its notice is still open
   // Cut ordering
   priority?: number; // 0-99, higher = cut first, default 0
   // Group

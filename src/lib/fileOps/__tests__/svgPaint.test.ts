@@ -460,11 +460,12 @@ describe("backgrounds", () => {
     expect(leftOutText(read.leftOut)).toBe("Left out: 1 shape Kerf couldn't read.");
   });
 
-  it("reads mm only where one unit is one millimetre", () => {
+  it("reads mm without a viewBox, and refuses it where one unit is not one millimetre", () => {
     const line = '<line x1="10mm" y1="0" x2="20mm" y2="0" stroke="#f00"/>';
     const svg = (attrs: string) => `<svg xmlns="http://www.w3.org/2000/svg" ${attrs}>${line}</svg>`;
     const [bare] = readSvg(svg('width="100mm" height="100mm"')).build(null);
-    expect(bare.transform).toMatchObject({ x: 10, width: 10 });
+    expect(bare.transform.x).toBeCloseTo(10, 9);
+    expect(bare.transform.width).toBeCloseTo(10, 9);
     const scaled = readSvg(svg('width="200mm" viewBox="0 0 100 100"'));
     expect(leftOutText(scaled.leftOut)).toBe("Left out: 1 shape Kerf couldn't read.");
   });

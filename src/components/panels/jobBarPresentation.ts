@@ -5,7 +5,13 @@
  * `!machineConnected` in the component, START and FRAME keep `startGate`.
  * These functions only derive how that existing state is drawn and worded.
  */
-import type { JobGate } from "../../lib/machine/canStartJob";
+import {
+  gateReason,
+  LOCKED_TEXT,
+  standingReason,
+  type JobGate,
+} from "../../lib/machine/canStartJob";
+import type { LastHoming } from "../../lib/machine/homeBeforeJob";
 import type { StopOutcomeView } from "../../lib/machine/stopOutcome";
 
 /** The layer STOP and its outcome line are raised to, above every overlay. */
@@ -45,8 +51,8 @@ const STOP_SIZE = { flex: "1 1 0%", minWidth: "104px", height: "40px" };
 /**
  * The job bar is one height in every state, so the panel above it never shifts and no jog, Home
  * or Fire button can slide under a pointer. Top to bottom: a gap, the slot (the stop's answer,
- * else job progress, else the skipped-layers note, else nothing), a gap, the reason START is
- * refused, the button row. Whatever a part holds wraps or scrolls inside its own height.
+ * else homing, else job progress, else the skipped-layers note, else nothing), a gap, the reason
+ * START is refused or that it homes first, the button row. Whatever a part holds wraps or scrolls inside its own height.
  */
 export const JOB_BAR = {
   slotGap: 6,
@@ -221,6 +227,131 @@ export function stopIsFromBeforeJob(
 export function refusalLine(startGate: JobGate, jobRunning: boolean): string | null {
   if (jobRunning || startGate.ok) return null;
   return startGate.reason ?? null;
+}
+
+/** What the next press will do, where the eye is before it. No line about homing says anything
+ *  about the beam (status-only evidence). */
+export const HOMES_FIRST_LINE =
+  "START and FRAME home the machine first. The head goes to its corner, then the job runs.";
+export const TEST_HOMES_FIRST_LINE =
+  "Send and Frame home the machine first. The head goes to its corner.";
+/** The same, short, after a message that has the line already. */
+const HOMES_FIRST_SHORT = "START and FRAME home first.";
+export const TEST_HOMES_FIRST_SHORT = "Send and Frame home first.";
+
+/** How long a homing takes before the words change. Nothing is cut short. */
+export const HOMING_SLOW_MS = 45_000;
+
+/** The slot while a job homes. `label` is the job's own ("Frame" for both FRAMEs). */
+export function homingParts(label: string, slow: boolean): { headline: string; detail: string } {
+  const what = label === "Frame" ? "frame" : "job";
+  return {
+    headline: "Homing first",
+    detail: slow
+      ? "This is taking longer than usual. STOP works now."
+      : `The ${what} starts when the head is home. STOP works now.`,
+  };
+}
+
+/** What to do after a homing that failed and left nothing else to check. */
+const HOME_AGAIN = "Press Home in the Machine panel.";
+const REFUSED = "The machine refused to home, so nothing was started.";
+const NOT_READY = "The machine didn't report ready, so nothing was started.";
+const RESTARTED = "The machine restarted while homing, so nothing was started.";
+
+/** Why the last job was not started, or null when there is nothing to add: a person's STOP has
+ *  its own answer in the slot. */
+export function notStartedWords(last: LastHoming): string | null {
+  switch (last.outcome) {
+    case "alarm":
+      return "Homing failed, so nothing was started. Check the machine, then press Home.";
+    case "refused":
+      return `${REFUSED} ${HOME_AGAIN}`;
+    case "notReady":
+      return `${NOT_READY} ${HOME_AGAIN}`;
+    case "noAnswer":
+      return "The machine stopped answering while homing. Check it before you connect again.";
+    case "stopped":
+      if (last.stoppedBy === "restart") return `${RESTARTED} ${HOME_AGAIN}`;
+      return last.stoppedBy === "other"
+        ? "Something interrupted the job before it started. Check the machine."
+        : null;
+    default:
+      return gateReason(last);
+  }
+}
+
+/** The reason line shows two lines of about 98 characters in all, so the words that say what to do
+ *  must end before this. */
+const LINE_FITS = 95;
+
+/** The same as `notStartedWords`, shorter and shorter, for when something has to follow. The
+ *  whole sentence is in the console. Where a reason of the gate's follows, that is what says what
+ *  to do; where none does, the way out stays. */
+function shorterWords(last: LastHoming, reasonFollows: boolean): string[] {
+  const keeping = (happened: string, short: string, shortest = short) =>
+    reasonFollows ? [happened, shortest] : [`${short} ${HOME_AGAIN}`, shortest];
+  switch (last.outcome) {
+    case "alarm":
+      return ["Homing failed. Check the machine.", "Homing failed."];
+    case "refused":
+      return keeping(REFUSED, "Homing was refused.");
+    case "notReady":
+      return keeping(NOT_READY, "The machine didn't report ready.", "The job didn't start.");
+    case "noAnswer":
+      return ["The machine stopped answering. Check it."];
+    case "stopped":
+      return last.stoppedBy === "restart"
+        ? keeping(RESTARTED, "The machine restarted.")
+        : ["The job was cut off. Check the machine.", "The job was cut off."];
+    default:
+      return [last.changed ? "The job changed, so nothing was sent." : "The job didn't start."];
+  }
+}
+
+/** The longest of those words that leaves room for `follows`, or null when none does. */
+function wordsThatFit(
+  last: LastHoming,
+  full: string,
+  follows: string,
+  reasonFollows: boolean
+): string | null {
+  const fits = (words: string) => `${words} ${follows}`.length < LINE_FITS;
+  return [full, ...shorterWords(last, reasonFollows)].find(fits) ?? null;
+}
+
+/**
+ * The reason line's words about homing, or null to leave the line to `refusalLine`. Why the last
+ * job was not started comes first. What the gate says now follows it, because a button that is
+ * off must say why and a press that homes must be announced before it. A reason of the gate's own
+ * is shown only while the gate still gives it.
+ */
+export function homingLine(
+  startGate: JobGate,
+  jobRunning: boolean,
+  last: LastHoming | null
+): string | null {
+  if (jobRunning) return null;
+  const refusal = refusalLine(startGate, jobRunning);
+  const full = last === null ? null : notStartedWords(last);
+  const standing = last === null ? null : standingReason(last);
+  if (last === null || full === null || (standing !== null && standing !== refusal)) {
+    return startGate.ok && startGate.homesFirst ? HOMES_FIRST_LINE : null;
+  }
+  if (standing !== null) return standing;
+  // "Press START again" beside a START that is off would only confuse.
+  if (refusal !== null && gateReason(last) !== null) return null;
+  // These two name the way out themselves.
+  const saidAlready =
+    refusal !== null &&
+    (last.outcome === "noAnswer" || (last.outcome === "alarm" && refusal === LOCKED_TEXT));
+  const follows = refusal ?? (startGate.homesFirst ? HOMES_FIRST_SHORT : null);
+  const words =
+    saidAlready || follows === null ? full : wordsThatFit(last, full, follows, refusal !== null);
+  // The gate's reason needs the whole line, and it is what the person can act on.
+  if (words === null) return null;
+  if (refusal === null) return startGate.homesFirst ? `${words} ${HOMES_FIRST_SHORT}` : words;
+  return saidAlready ? words : `${words} ${refusal}`;
 }
 
 /** Format seconds as M:SS for the compact job timer. */

@@ -25,6 +25,7 @@ import { render, fireEvent, waitFor, cleanup } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { useStore } from "../../../app/store";
 import type { AppState } from "../../../app/store";
+import type { OriginMemory } from "../../../app/store/storeTypes";
 import { DEFAULT_LAYERS } from "../../../app/types";
 import { JobActionBar } from "../JobActionBar";
 import { MachinePanel } from "../MachinePanel";
@@ -50,8 +51,17 @@ import {
   JOG_HOLD_STATE,
 } from "../MachinePanel";
 import { StatusBar } from "../../bottom/StatusBar";
-import { resetStatusConsumer } from "../../../lib/machine/machineStatus";
+import { consumeStatusOutcome, resetStatusConsumer } from "../../../lib/machine/machineStatus";
 import { SerialTraceRecorder } from "../../../lib/machine/__tests__/serialTraceHarness";
+import { _resetAnnounce } from "../../../lib/a11y/announce";
+import { _testResetLedger } from "../../../lib/machine/activityLedger";
+import {
+  _testResetHoming,
+  getHomingNotice,
+  getLastHoming,
+} from "../../../lib/machine/homeBeforeJob";
+import { _testResetStopOutcome } from "../../../lib/machine/stopOutcome";
+import { HOMES_FIRST_LINE, TEST_HOMES_FIRST_LINE } from "../jobBarPresentation";
 
 const mockInvoke = invoke as ReturnType<typeof vi.fn>;
 
@@ -99,6 +109,15 @@ function seedReadyToStart() {
     grblLaserMode: true,
     // B2b: statusStale must be false for canStartJob to pass.
     statusStale: false,
+    workCoordOffset: { x: 0, y: 0 },
+    // Fire and Home are off while a move is pending; earlier tests leave it set.
+    motionPending: false,
+    originMemory: null,
+    originQuestion: null,
+    // Homing read as off, as the mock machine reports: a job starts as it did before B1b.
+    homingSetting: "off",
+    trustHomed: false,
+    resetLock: false,
   });
 }
 
@@ -108,6 +127,7 @@ function seedTrusted() {
   useStore.setState({ grblHoming: true });
   useStore.getState().setTrust({
     trustHomed: true,
+    homingSetting: "on",
     trustUnitsMm: true,
     motionPending: false,
     trustObserved: true,
@@ -180,6 +200,8 @@ function mockSerial(onSend: (command: string) => { responses: string[]; drained:
             units: "Unknown",
             raw: "<Hold:0|MPos:0.000,0.000,0.000|FS:0,0>",
             unknownFields: [],
+            homing: "off",
+            motionPending: false,
           },
         };
       }
@@ -200,6 +222,8 @@ function mockSerial(onSend: (command: string) => { responses: string[]; drained:
           units: "Unknown",
           raw: "<Idle|MPos:0.000,0.000,0.000|FS:0,0>",
           unknownFields: [],
+          homing: "off",
+          motionPending: false,
         },
       };
     }
@@ -278,7 +302,7 @@ describe("MachinePanel job loop (F13/F17)", () => {
     fireEvent.click(getByText("START"));
     await waitFor(() =>
       expect(consoleTexts()).toContain(
-        "Job stopped -- machine alarm (laser already off; unlock to continue)"
+        "Job stopped: the controller reported an alarm. Check that the laser is off, then Home or Unlock."
       )
     );
     // GRBL is locked: M5 would earn error:9, 0x18 would re-reset. Neither fires.
@@ -496,6 +520,55 @@ describe("MachinePanel START/FRAME gating (F15)", () => {
     const sends = records.filter((r) => r.command === "serial_send");
     expect(sends).toHaveLength(7);
     for (const r of sends) expect(r.args.jobEpoch).toBe(jobId);
+    // The next test's job is refused while this one is still finishing.
+    await waitFor(() => expect(useStore.getState().jobRunning).toBe(false));
+  });
+
+  it("FRAME traces the burn of a filled row and says how far the run-up goes (F5-3)", async () => {
+    const at = (x: number, y: number, power: number) => ({
+      x,
+      y,
+      moveType: power > 0 ? "engrave" : "rapid",
+      speed: 6000,
+      power,
+    });
+    useStore.setState({
+      statusMessage: null,
+      gcodeResult: {
+        ...gcodeWithMoves(),
+        moves: [at(88, 20, 0), at(100, 20, 0), at(150, 20, 500), at(162, 20, 0)],
+      },
+    });
+    mockSerial(() => ({ responses: ["ok"], drained: [] }));
+    const { getByText } = render(<JobActionBar />);
+
+    fireEvent.click(getByText("FRAME"));
+    await waitFor(() =>
+      expect(sentCommands()).toEqual([
+        "M5",
+        "G0 X100.000 Y20.000",
+        "G0 X150.000 Y20.000",
+        "G0 X150.000 Y20.000",
+        "G0 X100.000 Y20.000",
+        "G0 X100.000 Y20.000",
+        "M5",
+      ])
+    );
+    const words = "The head will also pass 12 mm each side with the laser off.";
+    expect(consoleTexts()).toContain(words);
+    expect(useStore.getState().statusMessage).toBe(words);
+    // The next test's job is refused while this one is still finishing.
+    await waitFor(() => expect(useStore.getState().jobRunning).toBe(false));
+  });
+
+  it("FRAME says nothing about a run-up when the job has none", async () => {
+    mockSerial(() => ({ responses: ["ok"], drained: [] }));
+    const { getByText } = render(<JobActionBar />);
+    fireEvent.click(getByText("FRAME"));
+    await waitFor(() => expect(sentCommands()).toHaveLength(7));
+    expect(consoleTexts().join("\n")).not.toContain("The head will also pass");
+    // The next test's job is refused while this one is still finishing.
+    await waitFor(() => expect(useStore.getState().jobRunning).toBe(false));
   });
 
   it("FRAME no-ops with a console error on empty moves (never G0 XInfinity)", async () => {
@@ -534,6 +607,215 @@ describe("MachinePanel START/FRAME gating (F15)", () => {
     const start = getByText("START") as HTMLButtonElement;
     expect(start.disabled).toBe(true);
     expect(start.title).toContain("outside workspace bounds");
+  });
+});
+
+describe("a work origin that carries the job off the bed (F5-1)", () => {
+  beforeEach(() => {
+    cleanup();
+    mockInvoke.mockReset();
+    localStorage.clear();
+    seedReadyToStart();
+    useStore.setState({ trustUnitsMm: true });
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    useStore.setState({ workCoordOffset: { x: 0, y: 0 }, trustUnitsMm: false });
+    if (recorder) await recorder.dispose();
+  });
+
+  // The seeded job is X 10 to 50 on a 500 mm bed, so an origin at 470 puts it at 520.
+  it.each([
+    ["off the bed", { x: 470, y: 0 }, "The work origin puts this job off the bed."],
+    ["unknown", { x: NaN, y: NaN }, "The work origin isn't known yet."],
+  ])("START and FRAME are not lit and say why: origin %s", (_label, workCoordOffset, words) => {
+    useStore.setState({ workCoordOffset });
+    const { getByText, getByTestId } = render(<JobActionBar />);
+    for (const label of ["START", "FRAME"]) {
+      const button = getByText(label) as HTMLButtonElement;
+      expect(button.disabled).toBe(true);
+      expect(button.title).toContain(words);
+    }
+    expect(getByTestId("job-refusal").textContent).toContain(words);
+  });
+
+  it.each(["START", "FRAME"])("%s sends nothing when the origin moves first", (label) => {
+    mockSerial(() => ({ responses: ["ok"], drained: [] }));
+    const { getByText } = render(<JobActionBar />);
+    const button = getByText(label);
+    // Not in act: the click lands before the button has been drawn disabled.
+    useStore.setState({ workCoordOffset: { x: 470, y: 0 } });
+    fireEvent.click(button);
+    expect(consoleTexts().join("\n")).toContain("puts this job off the bed");
+    expect(recorder.findRecords("serial_job_begin")).toEqual([]);
+    expect(sentCommands()).toEqual([]);
+  });
+
+  it("Material Test's Send and Frame are not lit and say why", () => {
+    useStore.setState({ workCoordOffset: { x: 470, y: 0 } });
+    const { getByText } = render(<MaterialTestDialog open onClose={vi.fn()} />);
+    for (const label of ["Send to Machine", "Frame"]) {
+      const button = getByText(label) as HTMLButtonElement;
+      expect(button.disabled).toBe(true);
+      expect(button.title).toContain("puts this grid off the bed");
+    }
+  });
+
+  // 0.4 would fit as mm, so only the unknown unit can refuse it.
+  it("an origin in an unknown unit lights none of the four buttons", () => {
+    useStore.setState({ workCoordOffset: { x: 0.4, y: 0 }, trustUnitsMm: false });
+    const words = "Kerf can't read the work origin";
+    const bar = render(<JobActionBar />);
+    for (const label of ["START", "FRAME"]) {
+      const button = bar.getByText(label) as HTMLButtonElement;
+      expect(button.disabled).toBe(true);
+      expect(button.title).toContain(words);
+    }
+    bar.unmount();
+    const dialog = render(<MaterialTestDialog open onClose={vi.fn()} />);
+    for (const label of ["Send to Machine", "Frame"]) {
+      const button = dialog.getByText(label) as HTMLButtonElement;
+      expect(button.disabled).toBe(true);
+      expect(button.title).toContain(words);
+    }
+  });
+
+  it("the same origin lights START and FRAME once the unit is known to be mm", () => {
+    useStore.setState({ workCoordOffset: { x: 0.4, y: 0 } });
+    const { getByText } = render(<JobActionBar />);
+    expect((getByText("START") as HTMLButtonElement).disabled).toBe(false);
+    expect((getByText("FRAME") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("the Machine panel does not claim an offset is set when none has been reported", () => {
+    useStore.setState({ workCoordOffset: { x: NaN, y: NaN } });
+    const { getByText, queryByText } = render(<MachinePanel />);
+    getByText("The machine hasn't reported where its work origin is yet.");
+    expect(queryByText(/Work origin offset/)).toBeNull();
+  });
+});
+
+describe("a work origin in doubt holds all four doors", () => {
+  const remembered = (patch: Partial<OriginMemory>) =>
+    ({ x: 5, y: 5, setUnhomed: true, line: "set", waiting: false, ...patch }) as OriginMemory;
+  const DOUBTS = [
+    [
+      "gone",
+      { originQuestion: "cleared", originMemory: remembered({ setUnhomed: false }) },
+      "Your work origin may be gone. In the Machine panel, set it again or use the bed corner.",
+    ],
+    [
+      "set before homing",
+      { originQuestion: "beforeHome", originMemory: remembered({}) },
+      "Your work origin was set before homing. In the Machine panel, press Home, then set it again.",
+    ],
+    [
+      "stored, and left after a clear",
+      { originQuestion: "beforeHome", originMemory: remembered({ line: "clear" }) },
+      "An origin stored in the machine was set before homing. Press Home, then Set It Again.",
+    ],
+  ] as const;
+  const OFFSETS = [
+    ["zero", { x: 0, y: 0 }],
+    ["unknown", { x: NaN, y: NaN }],
+  ] as const;
+  const CASES = DOUBTS.flatMap(([doubt, patch, reason]) =>
+    OFFSETS.map(
+      ([offset, workCoordOffset]) => [doubt, offset, { ...patch, workCoordOffset }, reason] as const
+    )
+  );
+
+  beforeEach(() => {
+    cleanup();
+    mockInvoke.mockReset();
+    resetStatusConsumer();
+    localStorage.clear();
+    seedReadyToStart();
+    useStore.setState({ trustUnitsMm: true });
+    mockSerial(() => ({ responses: ["ok"], drained: [] }));
+  });
+
+  afterEach(async () => {
+    useStore.setState({
+      workCoordOffset: { x: 0, y: 0 },
+      trustUnitsMm: false,
+      originMemory: null,
+      originQuestion: null,
+    });
+    await recorder.dispose();
+  });
+
+  it.each(CASES)("Q1, Q8: START and FRAME, origin %s, offset %s", (_d, _o, patch, reason) => {
+    useStore.setState(patch);
+    const { getByText, getByTestId } = render(<JobActionBar />);
+    for (const label of ["START", "FRAME"]) {
+      const button = getByText(label) as HTMLButtonElement;
+      expect(button.disabled).toBe(true);
+      expect(button.title).toBe(reason);
+    }
+    expect(getByTestId("job-refusal").textContent).toBe(reason);
+  });
+
+  it.each(CASES)("Q1, Q8: Material Test, origin %s, offset %s", (_d, _o, patch, reason) => {
+    useStore.setState(patch);
+    const { getByText, getByTestId } = render(<MaterialTestDialog open onClose={vi.fn()} />);
+    for (const label of ["Send to Machine", "Frame"]) {
+      const button = getByText(label) as HTMLButtonElement;
+      expect(button.disabled).toBe(true);
+      expect(button.title).toBe(reason);
+    }
+    expect(getByTestId("material-test-standing").textContent).toBe(reason);
+  });
+
+  it.each(["START", "FRAME"])(
+    "Q1, Q4: %s sends nothing when the question opens first, nor on a second press",
+    async (label) => {
+      const { getByText } = render(<JobActionBar />);
+      const button = getByText(label);
+      // Not in act: the click lands before the button has been drawn disabled.
+      useStore.setState({ originQuestion: "cleared" });
+      fireEvent.click(button);
+      expect(consoleTexts().join("\n")).toContain("Your work origin may be gone.");
+      expect(useStore.getState().originQuestion).toBe("cleared");
+      fireEvent.click(button);
+      await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+      expect((button as HTMLButtonElement).disabled).toBe(true);
+      expect(useStore.getState().originQuestion).toBe("cleared");
+      expect(recorder.findRecords("serial_job_begin")).toEqual([]);
+      expect(sentCommands()).toEqual([]);
+    }
+  );
+
+  it("control: with no question the same presses are lit", () => {
+    const { getByText } = render(<JobActionBar />);
+    for (const label of ["START", "FRAME"]) {
+      expect((getByText(label) as HTMLButtonElement).disabled).toBe(false);
+    }
+  });
+
+  it("Q5: the question and its buttons leave the job bar as it is", () => {
+    const { getByTestId, getByText } = render(
+      <>
+        <MachinePanel />
+        <JobActionBar />
+      </>
+    );
+    const bar = getByTestId("job-bar");
+    const parts = [bar, getByTestId("job-slot"), getByTestId("stop-outcome")];
+    const styles = () => parts.map((el) => el.getAttribute("style"));
+    const before = styles();
+    const buttons = () => [...bar.querySelectorAll("button")].map((b) => b.textContent);
+    const row = buttons();
+    act(() => useStore.setState({ originQuestion: "cleared" }));
+    expect(getByTestId("job-refusal").textContent).toContain("Your work origin may be gone.");
+    expect(getByTestId("job-bar")).toBe(bar);
+    expect(styles()).toEqual(before);
+    expect(bar.style.height).toMatch(/^\d+px$/);
+    expect(buttons()).toEqual(row);
+    for (const label of ["Set It Again", "Use the Bed Corner"]) {
+      expect(bar.contains(getByText(label))).toBe(false);
+    }
   });
 });
 
@@ -642,7 +924,7 @@ describe("streamJob FRAME abort protocol (P1-A)", () => {
     });
     expect(result.endState).toBe("alarm");
     expect(consoleTexts()).toContain(
-      "Frame stopped -- machine alarm (laser already off; unlock to continue)"
+      "Frame stopped: the controller reported an alarm. Check that the laser is off, then Home or Unlock."
     );
     expect(useStore.getState().jobRunning).toBe(false);
     // GRBL is locked: no stop fires (alarm excluded from safety path)
@@ -716,7 +998,7 @@ describe("streamJob material-test abort protocol (P1-A)", () => {
     });
     expect(result.endState).toBe("alarm");
     expect(consoleTexts()).toContain(
-      "Material test stopped -- machine alarm (laser already off; unlock to continue)"
+      "Material test stopped: the controller reported an alarm. Check that the laser is off, then Home or Unlock."
     );
     expect(useStore.getState().jobRunning).toBe(false);
     // GRBL is locked: no stop fires
@@ -1153,7 +1435,7 @@ describe("S3 — MachinePanel and StatusBar", () => {
     const { getByText, getByDisplayValue } = render(<MachinePanel />);
     expect(
       getByText(
-        "Kerf couldn't read the bed size from the machine. Confirm it before jogging or cutting."
+        "Check the bed size, and Origin below, before jogging or cutting. The size offered may come from the project you opened."
       )
     ).toBeTruthy();
     fireEvent.click(getByText("Set bed size"));
@@ -1303,7 +1585,7 @@ describe("S3 — MachinePanel and StatusBar", () => {
   });
 
   it("T-P1: NO_HOMING ($22=0) reaches the arrows and POSITION; the Home key keeps its own title", () => {
-    useStore.setState({ grblHoming: false });
+    useStore.setState({ grblHoming: false, homingSetting: "off" });
     const { getByText, getAllByTitle, getByTestId, container } = render(<MachinePanel />);
     fireEvent.click(getByText("Positioning (10mm)"));
     const all = arrowsAndPosition(getAllByTitle, JOG_REASON_NO_HOMING);
@@ -1311,7 +1593,7 @@ describe("S3 — MachinePanel and StatusBar", () => {
     for (const b of all) expect(b.disabled).toBe(true);
     expect(getByTestId("jog-blocked-note").textContent).toBe(JOG_REASON_NO_HOMING);
     const home = homeKey(container)!;
-    expect(home.title).toBe("Home disabled — machine has no limit switches ($22=0)");
+    expect(home.title).toBe("Home disabled — homing is off ($22=0)");
     expect(home.disabled).toBe(true);
   });
 
@@ -1321,8 +1603,12 @@ describe("S3 — MachinePanel and StatusBar", () => {
     fireEvent.click(getByText("Positioning (10mm)"));
     expect(getByTestId("jog-blocked-note").textContent).toBe(JOG_REASON_HOME);
     expect(getByText("Position").title).toBe(JOG_REASON_HOME);
-    // Home stays the live recovery while jogging is blocked for HOME.
+    // Home waits for the pending command, then is the live recovery while
+    // jogging is blocked for HOME.
     const home = homeKey(container)!;
+    expect(home.disabled).toBe(true);
+    act(() => useStore.getState().setTrust({ motionPending: false }));
+    expect(getByTestId("jog-blocked-note").textContent).toBe(JOG_REASON_HOME);
     expect(home.title).toBe("Home ($H)");
     expect(home.disabled).toBe(false);
   });
@@ -1561,7 +1847,8 @@ describe("S3 — MachinePanel and StatusBar", () => {
       "Home disabled — machine not connected",
     ],
     ["a job running", { jobRunning: true }, "Home disabled — a job is running"],
-    ["$22=0", { grblHoming: false }, "Home disabled — machine has no limit switches ($22=0)"],
+    ["$22=0", { homingSetting: "off" }, "Home disabled — homing is off ($22=0)"],
+    ["$22 unread", { grblHoming: false, homingSetting: "unread" }, "Home ($H)"],
     ["clear", {}, "Home ($H)"],
   ] as const)("Stage 2.8 C2: the action-row HOME titles its state (%s)", (_l, patch, title) => {
     useStore.setState(patch);
@@ -1649,5 +1936,846 @@ describe("S3 — MachinePanel and StatusBar", () => {
     const { getByText, queryByText } = render(<StatusBar />);
     expect(getByText("Disconnected")).toBeTruthy();
     expect(queryByText("Stale")).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B1b: START, FRAME and Material Test's Send and Frame home the machine first,
+// and say so. The real doors, stream, session, connection and status consumer
+// run; only the IPC is a rig. It holds one job at a time, as native does.
+// ---------------------------------------------------------------------------
+describe("all four doors home the machine first (B1b)", { timeout: 20_000 }, () => {
+  const DOORS = ["START", "FRAME", "Send", "Frame"] as const;
+  type Door = (typeof DOORS)[number];
+  const HOMING = ["M5", "$H"];
+  const LOCKED = "The machine is locked. Check it, then press Home in the Machine panel.";
+  const UNREAD =
+    "Kerf hasn't read if this machine homes. Press Home in the Machine panel, or reconnect.";
+  const MOVING = "The machine is still moving. Wait for it to stop.";
+  const SHORT = "START and FRAME home first.";
+  const changed = (door: Door) =>
+    `The job changed before it could start, so nothing was sent. Press ${door} again.`;
+
+  type Reply = string[] | Promise<string[]>;
+  let machine: {
+    state: "idle" | "run" | "alarm";
+    homed: boolean;
+    homing: "on" | "off" | "unread";
+    resetLock: boolean;
+    homeWorks: boolean;
+    lost: boolean;
+    stopSent: boolean;
+  };
+  let answers: Map<string, () => Reply>;
+  /** Every line that reached the machine, in order. */
+  let wire: string[];
+  /** Looks at the page as each line arrives. */
+  let onLine: ((line: string) => void) | null;
+  let admitted: number | null;
+  /** The answer to `serial_job_begin` waits for this, when set. */
+  let opening: Promise<void> | null;
+  let begins: number;
+  let ends: number;
+  let stops: number;
+  let disconnects: number;
+
+  beforeEach(() => {
+    cleanup();
+    localStorage.clear();
+    _testResetJobSession();
+    _testResetLedger();
+    _testResetStopOutcome();
+    _testResetHoming();
+    _resetAnnounce();
+    resetStatusConsumer();
+    _mockSeq = 0;
+    machine = {
+      state: "idle",
+      homed: false,
+      homing: "on",
+      resetLock: false,
+      homeWorks: true,
+      lost: false,
+      stopSent: true,
+    };
+    answers = new Map();
+    wire = [];
+    onLine = null;
+    admitted = null;
+    opening = null;
+    begins = ends = stops = disconnects = 0;
+    seedReadyToStart();
+    useStore.setState({ homingSetting: "on", trustUnitsMm: true });
+    mockInvoke.mockReset();
+    mockInvoke.mockImplementation(async (cmd: string, args: Record<string, unknown> = {}) => {
+      switch (cmd) {
+        case "list_serial_ports":
+          return [];
+        case "serial_job_begin":
+          if (admitted !== null) throw "cannot begin job: session not idle (phase=active)";
+          admitted = ++begins;
+          if (opening) await opening;
+          return admitted;
+        case "serial_job_end":
+          admitted = null;
+          ends++;
+          return undefined;
+        case "serial_send": {
+          const line = String(args.command);
+          wire.push(line);
+          onLine?.(line);
+          const responses = (await answers.get(line)?.()) ?? ["ok"];
+          if (line === "$H" && machine.homeWorks && responses.includes("ok")) {
+            machine.homed = true;
+            machine.state = "idle";
+          }
+          return { responses, drained: [] };
+        }
+        case "serial_stop":
+          stops++;
+          machine.homed = false;
+          return {
+            outcome: machine.stopSent ? "confirmed" : "submissionFailed",
+            epochBefore: 1,
+            epochAfter: 2,
+            messages: [],
+          };
+        case "serial_disconnect":
+          disconnects++;
+          return undefined;
+        case "serial_get_status": {
+          if (machine.lost) throw "disconnected: device gone";
+          const word = { idle: "Idle", run: "Run", alarm: "Alarm" }[machine.state];
+          const raw = `<${word}|MPos:0.000,0.000,0.000|FS:0,0|WCO:0.000,0.000,0.000>`;
+          return {
+            status: raw,
+            events: [],
+            kind: "report",
+            snapshot: {
+              epoch: 1,
+              seq: ++_mockSeq,
+              state: machine.state,
+              positionKind: "MPos",
+              position: [0, 0, 0],
+              wco: [0, 0, 0],
+              feed: 0,
+              spindle: 0,
+              accessory: "Unknown",
+              units: "Mm",
+              raw,
+              unknownFields: [],
+              homed: machine.homed,
+              homing: machine.homing,
+              resetLock: machine.resetLock,
+              unitsMm: true,
+              motionPending: false,
+            },
+          };
+        }
+        default:
+          return undefined;
+      }
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    _testResetJobSession();
+    _testResetStopOutcome();
+    _testResetHoming();
+    _resetAnnounce();
+    useStore.setState({ trustUnitsMm: false, jobRunning: false });
+  });
+
+  const byId = (id: string) => document.querySelector(`[data-testid="${id}"]`);
+  const text = (id: string) => byId(id)?.textContent ?? null;
+  const program = () => wire.filter((line) => !HOMING.includes(line));
+  const count = (line: string) => wire.filter((sent) => sent === line).length;
+
+  /** The job bar, and the Material Test window when the door is in it. */
+  function openDoor(door: Door): HTMLButtonElement {
+    const inWindow = door === "Send" || door === "Frame";
+    const view = render(
+      <>
+        <JobActionBar />
+        {inWindow && <MaterialTestDialog open onClose={vi.fn()} />}
+      </>
+    );
+    // Labels engrave real text, whose font does not load under jsdom.
+    if (inWindow) fireEvent.click(view.getByLabelText("Labels"));
+    return view.getByText(door === "Send" ? "Send to Machine" : door) as HTMLButtonElement;
+  }
+
+  /** Hold the answer to `line` until the returned function is called. */
+  function hold(line: string): (reply: string[]) => void {
+    let release!: (reply: string[]) => void;
+    const held = new Promise<string[]>((resolve) => {
+      release = resolve;
+    });
+    answers.set(line, () => held);
+    return release;
+  }
+
+  const over = (jobs = 1) =>
+    waitFor(
+      () => {
+        expect(ends).toBe(jobs);
+        expect(useStore.getState().jobRunning).toBe(false);
+      },
+      { timeout: 15_000 }
+    );
+  const arrives = (line: string) => waitFor(() => expect(wire).toContain(line));
+  /** The next status poll, as the app makes it once the job is over. */
+  const poll = () => act(() => machineConnection.pollStatus());
+  /** Long enough for anything wrongly let through to reach the wire. */
+  const settle = () => act(async () => void (await new Promise((r) => setTimeout(r, 40))));
+
+  /** The door answered and nothing at all went out. */
+  async function expectRefused(door: Door, button: HTMLButtonElement, reason: string) {
+    // Send builds its program before it asks.
+    await waitFor(() => expect(consoleTexts()).toContain(reason));
+    await settle();
+    expect(button.disabled).toBe(true);
+    expect(button.title).toBe(reason);
+    expect(begins).toBe(0);
+    if (door === "START" || door === "FRAME") expect(text("job-refusal")).toBe(reason);
+  }
+
+  // ---- What goes out, and when ----
+
+  it.each(DOORS)("D1: %s, not homed: M5, then $H, then the program", async (door) => {
+    fireEvent.click(openDoor(door));
+    await over();
+    expect(wire.slice(0, 2)).toEqual(HOMING);
+    expect(count("$H")).toBe(1);
+    expect(wire.slice(2).filter((line) => /^G[01]\b/.test(line)).length).toBeGreaterThan(0);
+    expect(stops).toBe(0);
+  });
+
+  it.each(DOORS)("D2: %s: the words are there before the press and before $H", async (door) => {
+    const atHome: (string | null)[] = [];
+    onLine = (line) => {
+      if (line === "$H") atHome.push(text("job-homing"));
+    };
+    const button = openDoor(door);
+    const inWindow = door === "Send" || door === "Frame";
+    expect(text(inWindow ? "material-test-homes-first" : "job-homing-line")).toBe(
+      inWindow ? TEST_HOMES_FIRST_LINE : HOMES_FIRST_LINE
+    );
+    expect(button.title).toBe(inWindow ? TEST_HOMES_FIRST_LINE : HOMES_FIRST_LINE);
+    fireEvent.click(button);
+    await over();
+    const what = door === "START" || door === "Send" ? "job" : "frame";
+    expect(atHome).toEqual([
+      `Homing first The ${what} starts when the head is home. STOP works now.`,
+    ]);
+    expect(byId("job-homing")).toBeNull();
+  });
+
+  it.each(
+    DOORS.flatMap((door) => [
+      [door, "a double click", [1, 2]] as const,
+      [door, "two keyboard presses", [0, 0]] as const,
+    ])
+  )("D3: %s, %s, and more during homing: one $H", async (door, _how, details) => {
+    const release = hold("$H");
+    const button = openDoor(door);
+    for (const detail of details) {
+      fireEvent.mouseDown(button);
+      fireEvent.click(button, { detail });
+    }
+    await arrives("$H");
+    for (const detail of [0, 1, 2]) {
+      fireEvent.mouseDown(button);
+      fireEvent.click(button, { detail });
+    }
+    await settle();
+    release(["ok"]);
+    await over();
+    expect(count("$H")).toBe(1);
+    expect(begins).toBe(1);
+  });
+
+  it.each(DOORS)("D7: %s, homing off: no words, no $H, the bytes of a homed machine", async (d) => {
+    const seen: (string | null)[] = [];
+    onLine = () => seen.push(text("job-homing"));
+    Object.assign(machine, { homed: true });
+    useStore.setState({ trustHomed: true });
+    fireEvent.click(openDoor(d));
+    await over();
+    const homed = wire;
+    wire = [];
+    cleanup();
+    Object.assign(machine, { homed: false, homing: "off" });
+    useStore.setState({ trustHomed: false, homingSetting: "off", motionPending: false });
+    const button = openDoor(d);
+    expect(byId("job-homing-line")).toBeNull();
+    expect(byId("material-test-homes-first")).toBeNull();
+    expect(button.title).not.toMatch(/home/i);
+    fireEvent.click(button);
+    await over(2);
+    expect(wire.length).toBeGreaterThan(0);
+    expect(wire).toEqual(homed);
+    expect(wire).not.toContain("$H");
+    expect(seen.every((words) => words === null)).toBe(true);
+  });
+
+  it("D8: FRAME, then START: one $H in all", async () => {
+    const frame = openDoor("FRAME");
+    fireEvent.click(frame);
+    await over();
+    await poll();
+    expect(byId("job-homing-line")).toBeNull();
+    fireEvent.click(frame.parentElement!.querySelector("[data-start-job]")!);
+    await over(2);
+    expect(count("$H")).toBe(1);
+    expect(wire.slice(-2)).toEqual(["G1 X10 Y20", "G1 X50 Y80"]);
+  });
+
+  // ---- What refuses ----
+
+  it.each(DOORS)("D4: %s homes out of Kerf's own reset's lock", async (door) => {
+    Object.assign(machine, { state: "alarm", resetLock: true });
+    answers.set("M5", () => (machine.state === "alarm" ? ["error:9"] : ["ok"]));
+    useStore.setState({ machineState: "alarm", resetLock: true });
+    fireEvent.click(openDoor(door));
+    await over();
+    expect(wire.slice(0, 2)).toEqual(HOMING);
+    expect(program().length).toBeGreaterThan(0);
+  });
+
+  it.each(DOORS.flatMap((door) => [1, 2, 6, 8, 9, null].map((n) => [door, n] as const)))(
+    "D4: %s does not home out of a lock after alarm %s",
+    async (door, number) => {
+      if (number !== null) useStore.getState().addConsoleLine(`ALARM:${number}`, "error");
+      useStore.setState({ machineState: "alarm", resetLock: true });
+      machine.state = "alarm";
+      const button = openDoor(door);
+      // Not in act: the click lands before the button has been drawn disabled.
+      useStore.setState({ resetLock: false });
+      fireEvent.click(button);
+      await expectRefused(door, button, LOCKED);
+      expect(wire).toEqual([]);
+    }
+  );
+
+  it.each(DOORS)("D4: %s: the lock is judged again on the report just read", async (door) => {
+    // The store still says Kerf's own reset did it.
+    useStore.setState({ machineState: "alarm", resetLock: true });
+    machine.state = "alarm";
+    fireEvent.click(openDoor(door));
+    await over();
+    expect(wire).toEqual([]);
+    expect(consoleTexts()).toContain(`The job was not started: ${LOCKED}`);
+  });
+
+  it("D4: with homing off the reason names Unlock, and Unlock can be pressed", async () => {
+    useStore.setState({ machineState: "alarm", resetLock: true, homingSetting: "off" });
+    const { getByText } = render(
+      <>
+        <MachinePanel />
+        <JobActionBar />
+      </>
+    );
+    expect(text("job-refusal")).toBe(
+      "The machine is locked. Check it, then press Unlock in the Machine panel."
+    );
+    const unlock = getByText("Unlock ($X)") as HTMLButtonElement;
+    expect(unlock.disabled).toBe(false);
+    fireEvent.click(unlock);
+    await arrives("$X");
+  });
+
+  it.each(DOORS)("D5: %s refuses the alarm Kerf shows after a failed stop", async (door) => {
+    useStore.setState({ resetLock: true });
+    machine.stopSent = false;
+    const button = openDoor(door);
+    await act(async () => void (await machineConnection.emergencyStop()));
+    expect(useStore.getState().machineState).toBe("alarm");
+    expect(button.disabled).toBe(true);
+    expect(button.title).toBe(LOCKED);
+    fireEvent.click(button);
+    await settle();
+    expect(begins).toBe(0);
+    expect(wire).toEqual([]);
+  });
+
+  it.each(DOORS)("D6: %s asks about an origin set before homing, and homes nothing", async (d) => {
+    const button = openDoor(d);
+    useStore.setState({ originQuestion: "beforeHome" });
+    fireEvent.click(button);
+    await expectRefused(
+      d,
+      button,
+      "Your work origin was set before homing. In the Machine panel, press Home, then set it again."
+    );
+    expect(wire).toEqual([]);
+  });
+
+  it.each(DOORS)("D12: %s while Home is still going: still moving, and no job", async (door) => {
+    const release = hold("$H");
+    const button = openDoor(door);
+    void machineConnection.home();
+    fireEvent.click(button);
+    await expectRefused(door, button, MOVING);
+    expect(wire).toEqual(["$H"]);
+    release(["ok"]);
+    await settle();
+    expect(wire).toEqual(["$H"]);
+  });
+
+  it.each(DOORS)("D14: %s, homing unread: refuses, and nothing is sent", async (door) => {
+    machine.homing = "unread";
+    const button = openDoor(door);
+    useStore.setState({ homingSetting: "unread" });
+    fireEvent.click(button);
+    await expectRefused(door, button, UNREAD);
+    expect(wire).toEqual([]);
+  });
+
+  it.each(DOORS)("D14: %s, unread in the report though the store says homed", async (door) => {
+    machine.homing = "unread";
+    useStore.setState({ trustHomed: true });
+    fireEvent.click(openDoor(door));
+    await over();
+    expect(wire).toEqual([]);
+    expect(consoleTexts()).toContain(`The job was not started: ${UNREAD}`);
+    expect(text("job-homing-line")).toBe(UNREAD);
+  });
+
+  // ---- The same program, judged twice ----
+
+  it.each([
+    ["START", "a new result", () => ({ gcodeResult: gcodeWithMoves(), gcodeStale: false })],
+    ["START", "an edit", () => ({ gcodeStale: true })],
+    ["FRAME", "a new result", () => ({ gcodeResult: gcodeWithMoves(), gcodeStale: false })],
+    ["FRAME", "an edit", () => ({ gcodeStale: true })],
+    ["Send", "$30", () => ({ grblSValueMax: 255 })],
+    ["Send", "Origin", () => ({ originTop: true })],
+    ["Frame", "$30", () => ({ grblSValueMax: 255 })],
+    ["Frame", "Origin", () => ({ originTop: true })],
+  ] as const)("D11: %s, %s during homing: no program line", async (door, what, change) => {
+    const release = hold("$H");
+    fireEvent.click(openDoor(door));
+    await arrives("$H");
+    act(() => useStore.setState(change()));
+    release(["ok"]);
+    await over();
+    expect(wire).toEqual(HOMING);
+    expect(stops).toBe(0);
+    expect(consoleTexts()).toContain(`The job was not started: ${changed(door)}`);
+    // The gate would pass the new result, so only these words say what happened.
+    if (what === "a new result") expect(text("job-homing-line")).toBe(changed(door));
+  });
+
+  it.each(DOORS)("D13: %s, the bed unconfirmed during homing: no program line", async (door) => {
+    const release = hold("$H");
+    fireEvent.click(openDoor(door));
+    await arrives("$H");
+    act(() => useStore.setState({ workspaceVerified: false }));
+    release(["ok"]);
+    await over();
+    expect(wire).toEqual(HOMING);
+    const reason = "Confirm bed size first — Machine panel, Set bed size";
+    expect(consoleTexts()).toContain(`The job was not started: ${reason}`);
+    expect(text("job-homing-line")).toBe(reason);
+  });
+
+  // ---- STOP, and the words after a job that was not started ----
+
+  it("STOP during homing: one reset, and its answer takes the slot at once", async () => {
+    const release = hold("$H");
+    const start = openDoor("START");
+    fireEvent.click(start);
+    await waitFor(() => expect(byId("job-homing")).not.toBeNull());
+    await arrives("$H");
+    fireEvent.click(start.parentElement!.querySelector("[data-stop-variant]")!);
+    // `$H` has no answer yet, so the notice itself is still up.
+    expect(getHomingNotice()).not.toBeNull();
+    expect(byId("job-homing")).toBeNull();
+    expect(text("stop-outcome")).toMatch(/^Stopp/);
+    release(["Grbl 1.1h ['$' for help]"]);
+    await over();
+    await settle();
+    expect(stops).toBe(1);
+    expect(wire).toEqual(HOMING);
+    expect(getLastHoming()?.stoppedBy).toBe("person");
+    expect(text("job-reason")).not.toContain("nothing was started");
+  });
+
+  it.each(DOORS)("%s, STOP while the job is being opened: a stop, and no line", async (door) => {
+    let admit!: () => void;
+    opening = new Promise((resolve) => {
+      admit = resolve;
+    });
+    fireEvent.click(openDoor(door));
+    await waitFor(() => expect(begins).toBe(1));
+    fireEvent.click(document.querySelector("[data-stop-variant]")!);
+    // The stop has its answer before the job is admitted.
+    await settle();
+    admit();
+    await over();
+    await settle();
+    expect(stops).toBe(1);
+    expect(wire).toEqual([]);
+    expect(getLastHoming()?.stoppedBy).toBe("person");
+    expect(text("job-reason")).not.toContain("interrupted");
+    // The stop's own answer is still on show.
+    expect(text("stop-outcome")).not.toBe("");
+  });
+
+  it("an alarm that ends the job takes Homing first away before $H is answered", async () => {
+    const release = hold("$H");
+    fireEvent.click(openDoor("START"));
+    await arrives("$H");
+    await waitFor(() => expect(byId("job-homing")).not.toBeNull());
+    act(
+      () =>
+        void consumeStatusOutcome({
+          status: "",
+          events: ["ALARM:1"],
+          kind: "busy",
+          snapshot: null,
+        })
+    );
+    // No stop was pressed, so no answer hides the box: only the job flag takes it away.
+    expect(useStore.getState().jobRunning).toBe(false);
+    expect(text("stop-outcome")).toBe("");
+    expect(getHomingNotice()).not.toBeNull();
+    expect(byId("job-homing")).toBeNull();
+    release(["ALARM:1"]);
+    await over();
+  });
+
+  // ---- A reason of the gate's own goes when the gate changes ----
+
+  it("a jog at the press: the reason goes when the jog ends, and is news the next time", async () => {
+    const RUNNING = "Machine is running — wait for Ready";
+    // The store still says idle; the report just read says it moves.
+    Object.assign(machine, { state: "run", homed: true });
+    useStore.setState({ trustHomed: true });
+    const start = openDoor("START");
+    fireEvent.click(start);
+    await over();
+    expect(wire).toEqual([]);
+    expect(text("job-homing-line")).toBe(RUNNING);
+    expect(byId("job-homing-line")!.getAttribute("role")).toBeNull();
+    machine.state = "idle";
+    await poll();
+    expect(start.disabled).toBe(false);
+    expect(text("job-reason")).toBe("");
+    expect(getLastHoming()).toBeNull();
+    machine.state = "run";
+    await poll();
+    expect(text("job-refusal")).toBe(RUNNING);
+    expect(byId("job-refusal")!.getAttribute("role")).toBe("status");
+  });
+
+  it("the bed unconfirmed during homing: the reason goes when the bed is confirmed", async () => {
+    const release = hold("$H");
+    const start = openDoor("START");
+    fireEvent.click(start);
+    await arrives("$H");
+    act(() => useStore.setState({ workspaceVerified: false }));
+    release(["ok"]);
+    await over();
+    expect(text("job-reason")).toContain("Confirm bed size first");
+    act(() => useStore.setState({ workspaceVerified: true }));
+    expect(start.disabled).toBe(false);
+    expect(text("job-reason")).not.toContain("Confirm bed size first");
+  });
+
+  it("homing unread at the press: after $$ the line says only that the next press homes", async () => {
+    machine.homing = "unread";
+    useStore.setState({ trustHomed: true });
+    const start = openDoor("START");
+    fireEvent.click(start);
+    await over();
+    expect(text("job-reason")).toBe(UNREAD);
+    machine.homing = "on";
+    await poll();
+    expect(start.disabled).toBe(false);
+    expect(text("job-reason")).toBe(HOMES_FIRST_LINE);
+  });
+
+  it("native will not home out of the lock: the reason goes with Unlock", async () => {
+    answers.set("$H", () => {
+      throw "refused: job-locked: the machine is locked";
+    });
+    const start = openDoor("START");
+    fireEvent.click(start);
+    await over();
+    expect(getLastHoming()?.outcome).toBe("locked");
+    machine.state = "alarm";
+    await poll();
+    expect(text("job-reason")).toBe(LOCKED);
+    machine.state = "idle";
+    await poll();
+    expect(start.disabled).toBe(false);
+    expect(text("job-reason")).toBe(HOMES_FIRST_LINE);
+  });
+
+  // ---- The status bar and the Machine header ----
+
+  const WORDS = /Homing first|Job running|Framing|Material test running|Checking status/;
+  /** What the status bar and the Machine header say about the job. */
+  function openReadouts(): () => (string | null)[] {
+    render(
+      <>
+        <div data-testid="readout-bar">
+          <StatusBar />
+        </div>
+        <div data-testid="readout-panel">
+          <MachinePanel />
+        </div>
+      </>
+    );
+    return () =>
+      ["readout-bar", "readout-panel"].map((id) => WORDS.exec(text(id) ?? "")?.[0] ?? null);
+  }
+
+  it.each([
+    ["START", "Job running"],
+    ["FRAME", "Framing"],
+    ["Send", "Material test running"],
+    ["Frame", "Framing"],
+  ] as const)("%s: both say Homing first while it homes, then %s", async (door, running) => {
+    const button = openDoor(door);
+    const says = openReadouts();
+    const during: (string | null)[][] = [];
+    onLine = (line) => {
+      if (!HOMING.includes(line)) during.push(says());
+    };
+    const release = hold("$H");
+    fireEvent.click(button);
+    await arrives("$H");
+    await waitFor(() => expect(says()).toEqual(["Homing first", "Homing first"]));
+    release(["ok"]);
+    await over();
+    // From the first line of the program on.
+    expect(during.length).toBeGreaterThan(0);
+    for (const words of during) expect(words).toEqual([running, running]);
+  });
+
+  it("STOP takes Homing first out of both before $H is answered", async () => {
+    const start = openDoor("START");
+    const says = openReadouts();
+    const release = hold("$H");
+    fireEvent.click(start);
+    await arrives("$H");
+    await waitFor(() => expect(says()).toEqual(["Homing first", "Homing first"]));
+    fireEvent.click(start.parentElement!.querySelector("[data-stop-variant]")!);
+    expect(getHomingNotice()).not.toBeNull();
+    expect(says()).not.toContain("Homing first");
+    release(["Grbl 1.1h ['$' for help]"]);
+    await over();
+    await settle();
+    expect(says()).not.toContain("Homing first");
+  });
+
+  it.each([
+    [
+      "ALARM:8",
+      ["ALARM:8"],
+      "alarm",
+      "Homing failed, so nothing was started. Check the machine, then press Home.",
+    ],
+    [
+      "error:5",
+      ["error:5"],
+      "idle",
+      `Homing was refused. Press Home in the Machine panel. ${SHORT}`,
+    ],
+    [
+      "a restart nobody asked for",
+      ["Grbl 1.1h ['$' for help]"],
+      "alarm",
+      // Short, so that the way out stays in view. The whole sentence is in the console.
+      `The machine restarted. ${LOCKED}`,
+    ],
+  ] as const)("$H answered by %s: says why, until a good home", async (_n, reply, state, words) => {
+    answers.set("$H", () => [...reply]);
+    fireEvent.click(openDoor("START"));
+    await over();
+    machine.state = state;
+    await poll();
+    expect(text("job-homing-line")).toBe(words);
+    // The whole sentence, once.
+    expect(consoleTexts().filter((line) => line.includes("nothing was started"))).toHaveLength(1);
+    // Announced through the one voice, so the line itself is not a live region.
+    expect(byId("job-homing-line")!.getAttribute("role")).toBeNull();
+    expect(stops).toBe(0);
+    // A press of Home, and the poll after it.
+    Object.assign(machine, { homed: true, state: "idle" });
+    await poll();
+    expect(byId("job-homing-line")).toBeNull();
+    expect(getLastHoming()).toBeNull();
+  });
+
+  it("the words go at the next press", async () => {
+    answers.set("$H", () => ["error:5"]);
+    const start = openDoor("START");
+    fireEvent.click(start);
+    await over();
+    await poll();
+    expect(text("job-homing-line")).toContain("Homing was refused.");
+    const release = hold("$H");
+    fireEvent.click(start);
+    await waitFor(() => expect(count("$H")).toBe(2));
+    expect(getLastHoming()).toBeNull();
+    release(["ok"]);
+    await over(2);
+    expect(byId("job-homing-line")).toBeNull();
+  });
+
+  it("they are announced once", async () => {
+    const happened = "The machine refused to home, so nothing was started.";
+    const words = `${happened} Press Home in the Machine panel.`;
+    const REFUSAL = "Design changed -- regenerate G-code";
+    const said = (what = words) =>
+      [...document.querySelectorAll("[data-announce] > div")].filter(
+        (line) => line.textContent === what
+      ).length;
+    answers.set("$H", () => ["error:5"]);
+    fireEvent.click(openDoor("START"));
+    await over();
+    await waitFor(() => expect(said()).toBe(1), { timeout: 5000 });
+    await poll();
+    act(() => useStore.setState({ gcodeStale: true }));
+    expect(text("job-homing-line")).toBe(`${happened} ${REFUSAL}`);
+    // The new part is news, and is said by itself, when its turn comes: one message a second.
+    await waitFor(() => expect(said(REFUSAL)).toBe(1), { timeout: 5000 });
+    // Long enough for a second one to have come.
+    await act(async () => void (await new Promise((r) => setTimeout(r, 1300))));
+    expect(said(REFUSAL)).toBe(1);
+    expect(said()).toBe(1);
+    expect(byId("job-homing-line")!.getAttribute("role")).toBeNull();
+    // A good home takes the words. What is left was said already, so no live region says it again.
+    machine.homed = true;
+    await poll();
+    expect(text("job-refusal")).toBe(REFUSAL);
+    expect(byId("job-refusal")!.getAttribute("role")).toBeNull();
+    expect(said(REFUSAL)).toBe(1);
+  });
+
+  it.each([
+    ["the send answers for it", false],
+    ["a store listener throws on the way", true],
+  ])("a port lost during $H: one stop, and the words stay (%s)", async (_n, faulty) => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    let armed = false;
+    const unsubscribe = useStore.subscribe(() => {
+      if (!armed) return;
+      armed = false;
+      throw new Error("listener");
+    });
+    try {
+      answers.set("$H", () => {
+        machine.lost = true;
+        armed = faulty;
+        throw "disconnected: device gone";
+      });
+      fireEvent.click(openDoor("START"));
+      await waitFor(() => expect(disconnects).toBe(1), { timeout: 5000 });
+      await over();
+      expect(armed).toBe(false);
+      expect(getLastHoming()?.outcome).toBe("noAnswer");
+      expect(stops).toBe(1);
+      expect(wire).toEqual(HOMING);
+      expect(text("job-homing-line")).toBe(
+        "The machine stopped answering while homing. Check it before you connect again."
+      );
+      act(() => useStore.getState().setMachineConnected(true));
+      expect(getLastHoming()).toBeNull();
+    } finally {
+      unsubscribe();
+      logged.mockRestore();
+    }
+  });
+
+  it("no report that says homed: says so. After 45 s of homing the words change", async () => {
+    vi.useFakeTimers();
+    const pass = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+    machine.homeWorks = false;
+    const release = hold("$H");
+    fireEvent.click(openDoor("START"));
+    await pass(100);
+    expect(wire).toEqual(HOMING);
+    const slot = byId("job-slot")!;
+    expect(slot.textContent).toBe(
+      "Homing first The job starts when the head is home. STOP works now."
+    );
+    await pass(44_000);
+    expect(slot.textContent).toContain("The job starts when the head is home.");
+    await pass(1500);
+    expect(slot.textContent).toBe("Homing first This is taking longer than usual. STOP works now.");
+    // No percentage and no clock.
+    expect(byId("job-progress")).toBeNull();
+    expect(slot.textContent).not.toMatch(/%|\d/);
+    release(["ok"]);
+    await pass(6000);
+    expect(useStore.getState().jobRunning).toBe(false);
+    expect(wire).toEqual(HOMING);
+    expect(stops).toBe(0);
+    expect(text("job-homing-line")).toBe(
+      `The machine didn't report ready. Press Home in the Machine panel. ${SHORT}`
+    );
+  });
+
+  // ---- The bar ----
+
+  it("D9: the bar and its buttons keep their sizes and places in every state", async () => {
+    const start = openDoor("START");
+    const bar = byId("job-bar") as HTMLElement;
+    const row = start.parentElement!;
+    const buttons = [...row.querySelectorAll("button")];
+    const geometry = () => {
+      expect([...row.querySelectorAll("button")]).toEqual(buttons);
+      expect(bar.childElementCount).toBe(3);
+      return [
+        ...[bar, ...bar.children, byId("stop-outcome")!].map((el) => el.getAttribute("style")),
+        ...buttons.map(({ style: s }) => [s.flex, s.minWidth, s.height, s.padding].join("|")),
+      ];
+    };
+    const atEveryWidth = () =>
+      [1280, 933, 700].map((width) => {
+        window.innerWidth = width;
+        fireEvent(window, new Event("resize"));
+        return geometry();
+      });
+    const width = window.innerWidth;
+    try {
+      const before = geometry();
+      const same = () => atEveryWidth().forEach((now) => expect(now).toEqual(before));
+      expect(bar.style.height).toBe("172px");
+      // It will home first.
+      expect(byId("job-homing-line")).not.toBeNull();
+      expect((byId("job-homing-line") as HTMLElement).style.maxHeight).toBe("32px");
+      same();
+      // Homing. The box lies over the slot, so it takes no room of its own.
+      const release = hold("$H");
+      fireEvent.click(start);
+      await waitFor(() => expect(byId("job-homing")).not.toBeNull());
+      const box = byId("job-homing") as HTMLElement;
+      expect(box.style.position).toBe("absolute");
+      expect(box.style.height).toBe((byId("job-slot") as HTMLElement).style.height);
+      same();
+      // Not started, and why.
+      await arrives("$H");
+      release(["error:5"]);
+      await over();
+      await poll();
+      expect(text("job-homing-line")).toContain("Homing was refused.");
+      same();
+      // Refused, and homed with nothing to say.
+      act(() => useStore.setState({ homingSetting: "unread" }));
+      same();
+      act(() => useStore.setState({ homingSetting: "on", trustHomed: true }));
+      expect(byId("job-homing-line")).toBeNull();
+      same();
+    } finally {
+      window.innerWidth = width;
+    }
   });
 });

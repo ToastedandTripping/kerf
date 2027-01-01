@@ -15,6 +15,7 @@ export const GENERATION_INPUT_KEYS = [
   "startCorner",
   "grblSValueMax",
   "grblLaserMode",
+  "powerScaleUnread",
   "grblAccelX",
   "grblAccelY",
   "grblMaxFeedRateX",
@@ -24,7 +25,7 @@ export const GENERATION_INPUT_KEYS = [
 export type GenerationInputKey = (typeof GENERATION_INPUT_KEYS)[number];
 export type GenerationInputs = Pick<AppState, GenerationInputKey>;
 
-/** Copies the twelve input references (no cloning). */
+/** Copies the input references (no cloning). */
 export function selectGenerationInputs(state: GenerationInputs): GenerationInputs {
   const out = {} as Record<GenerationInputKey, unknown>;
   for (const k of GENERATION_INPUT_KEYS) out[k] = state[k];

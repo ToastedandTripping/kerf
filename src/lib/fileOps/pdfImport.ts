@@ -31,15 +31,18 @@ interface SubPath {
  * Extract vector paths from a pdfjs page using getOperatorList().
  *
  * Supports: moveTo, lineTo, curveTo (cubic bezier), closePath, rectangle,
- * transform matrix, save/restore, stroke/fill color (for layer assignment).
+ * transform matrix, nested form and annotation matrices, save/restore,
+ * stroke/fill color (for layer assignment).
  *
  * Skips: text, images, clipping, gradients, shading.
  *
+ * @param pageTransform The page viewport's transform at scale 1. It carries the
+ *   page's turn, crop offset and Y flip, so paths land where the preview shows them.
  * @returns Array of DesignObjects (paths), or empty array if no vectors found.
  */
 export async function extractVectorPaths(
   page: any,
-  pageHeightPt: number,
+  pageTransform: ReadonlyArray<number>,
   generateId: () => string,
   layerIndex: number
 ): Promise<DesignObject[]> {
@@ -53,7 +56,7 @@ export async function extractVectorPaths(
   const objects: DesignObject[] = [];
 
   // Current graphics state
-  let ctm: number[] = [1, 0, 0, 1, 0, 0]; // current transform matrix
+  let ctm: number[] = [...pageTransform]; // current transform matrix
   const stateStack: Array<{ ctm: number[]; strokeColor: string }> = [];
   let strokeColor = "#000000";
 
@@ -68,13 +71,10 @@ export async function extractVectorPaths(
     }
   }
 
-  /** Convert a PDF-space point to Kerf-space (mm, Y-up to Y-down) */
+  /** Convert a PDF-space point to Kerf-space (mm, Y down; the page transform did the flip) */
   function toKerf(px: number, py: number): PathPoint {
     const t = applyMatrix2x3(ctm, px, py);
-    return {
-      x: t.x * PT_TO_MM,
-      y: (pageHeightPt - t.y) * PT_TO_MM, // flip Y: PDF is bottom-up, Kerf is top-down
-    };
+    return { x: t.x * PT_TO_MM, y: t.y * PT_TO_MM };
   }
 
   function emitPaths(pathList: SubPath[]) {
@@ -137,12 +137,29 @@ export async function extractVectorPaths(
         stateStack.push({ ctm: [...ctm], strokeColor });
         break;
 
+      // A nested form draws in its own space: pdfjs saves, applies the form's
+      // matrix (null when it has none), and restores at the end.
+      case OPS.paintFormXObjectBegin:
+        stateStack.push({ ctm: [...ctm], strokeColor });
+        if (arg?.[0]) ctm = multiplyMatrix2x3(ctm, arg[0]);
+        break;
+
       case OPS.restore:
+      case OPS.paintFormXObjectEnd:
         if (stateStack.length > 0) {
           const state = stateStack.pop()!;
           ctm = state.ctm;
           strokeColor = state.strokeColor;
         }
+        break;
+
+      // Stamps, shapes and form fields come after the page's own artwork. Each
+      // starts afresh from the page, whatever was left in force before it, so
+      // there is nothing to put back at its end.
+      // Args: [id, rect, transform, matrix, hasOwnCanvas].
+      case OPS.beginAnnotation:
+        ctm = multiplyMatrix2x3(multiplyMatrix2x3(pageTransform, arg[2]), arg[3]);
+        strokeColor = "#000000";
         break;
 
       case OPS.transform:

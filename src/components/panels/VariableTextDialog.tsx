@@ -216,7 +216,7 @@ export function VariableTextDialog({ open, onClose }: Props) {
                   fontSize: "11px",
                   borderRadius: "var(--radius-sm)",
                   border: mode === m ? "none" : "1px solid var(--border)",
-                  background: mode === m ? "var(--accent-warm)" : "transparent",
+                  background: mode === m ? "var(--accent-strong)" : "transparent",
                   color: mode === m ? "#fff" : "var(--text-secondary)",
                   fontWeight: mode === m ? 600 : 400,
                   cursor: "pointer",
@@ -537,7 +537,7 @@ export function VariableTextDialog({ open, onClose }: Props) {
             onClick={handleGenerate}
             disabled={!canGenerate}
             style={{
-              background: canGenerate ? "var(--accent-warm)" : "var(--bg-input)",
+              background: canGenerate ? "var(--accent-strong)" : "var(--bg-input)",
               border: "none",
               color: canGenerate ? "#fff" : "var(--text-muted)",
               padding: "6px 16px",

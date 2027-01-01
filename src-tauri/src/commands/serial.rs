@@ -11,11 +11,11 @@
 //! |-------|--------------|---------|----------|
 //! | leaf  | `session.admitted_job` | `serial_job_begin` (under `submit`), `serial_job_end`, `serial_stop_inner` (under `submit`), `admit_and_write` (under `submit`) | Microseconds (check+set) |
 //! | leaf  | `session.snapshot` | snapshot publish/read/invalidate (below `trust` and `admitted_job`) | Microseconds |
-//! | 1.5   | `session.trust` | every motion-trust transition (`SerialSession::trust()`), under `submit` in `close_admission`, `serial_job_begin` and a job line's write; under `command` + `realtime` at connect install; under `submit` in jog admission (`admit_jog_and_write`); under `realtime` for `send_byte`'s connection check; under `command` for the send and status connection checks | Microseconds; never held across I/O |
-//! | 2.5   | `session.submit` | `admit_and_write` (admission check + one `write()` of a job line), `admit_jog_and_write` (jog admission check + one `write()` of the jog line), `serial_stop_inner` Step 2 (admission close), `send_byte_inner` for `0x18`/`0x85` (trust bump only, released before the write), `serial_job_begin` | Microseconds; at most one `write(2)` enqueue, bounded by the port timeout (1000 ms) |
-//! | leaf  | `session.last_stop` | `serial_stop_inner` (result write), joiner (result read) | Microseconds |
+//! | 1.5   | `session.trust` | every motion-trust transition (`SerialSession::trust()`), under `submit` in `close_admission`, `serial_job_begin` and a job line's write; under `command` + `realtime` at connect install; under `submit` in jog admission (`admit_jog_and_write`); under `realtime` for `send_byte`'s connection check and the stamp of an outgoing `0x18`; under `submit` for the exit stop's condition; under `command` for the send and status connection checks | Microseconds; never held across I/O |
+//! | 2.5   | `session.submit` | `admit_and_write` (admission check + one `write()` of a job line), `admit_jog_and_write` (jog admission check + one `write()` of the jog line), `serial_send_inner` for a console line that moves or lights (trust note + its one `write()`, never refused), `serial_stop_inner` Step 2 (admission close), `serial_stop_if_unsettled` (condition, claim and admission close), `send_byte_inner` for `0x18`/`0x85` (trust only, released before the write), `serial_job_begin` | Microseconds; at most one `write(2)` enqueue, bounded by the port timeout (1000 ms) |
+//! | leaf  | `session.last_stop` | `send_claimed_stop` (result write), joiner (result read) | Microseconds |
 //! | leaf  | `session.observer` | test setup, session event emission | Microseconds |
-//! | 2     | `realtime` | `send_byte_inner`, `serial_stop_inner` (for `0x18`), `disconnect_inner_with_job`, connect install (then `trust`) | Microseconds (one byte + flush) |
+//! | 2     | `realtime` | `send_byte_inner` and `send_claimed_stop` (for `0x18`; both then `trust`), `disconnect_inner_with_job`, connect install (then `trust`) | Microseconds (one byte + flush) |
 //! | 3     | `command` | `serial_send_inner`, `serial_stream_job_inner`, `serial_connect_inner`, `disconnect_inner_with_job` (with the trust teardown under it), the status poll and its observation barrier (`try_lock`) | Seconds to minutes (pump duration); the barrier holds it for at most `OBSERVE_QUIESCE_MS` + one read tick + `OBSERVE_PROBE_MS` |
 //!
 //! In tests, `serial_session::lock_rank` tracks every blocking acquisition of
@@ -46,8 +46,8 @@
 //!   across a read, a flush, a drain, a pump wait, or an observer emit. Every
 //!   acquisition recovers from poison. **Every job-epoch write goes through
 //!   `SerialSession::admit_and_write`** (the `serial_send` job line,
-//!   buffered Phase A via `JobPermit::admit_write`), which
-//!   checks admission and makes the one `write()` under `submit`; the flush
+//!   buffered Phase A via `JobPermit::admit_line`), which checks admission and
+//!   homing and makes the one `write()` under `submit`; the flush
 //!   follows outside it. `permit_precheck` (before the `command` wait) and
 //!   `try_permit_begin` (under `command`, before the drain) are
 //!   non-authoritative fast-fails. The stop closes admission under `submit`,
@@ -72,8 +72,8 @@ use super::serial_session::lock_rank;
 #[cfg(test)]
 use super::serial_session::PHASE_STOPPING;
 use super::serial_session::{
-    self, Outbound, SerialSession, StopGuard, StopResult, OBSERVE_PROBE_MS, OBSERVE_QUIESCE_MS,
-    PHASE_ACTIVE, PHASE_DISCONNECTED, PHASE_IDLE, PHASE_UNKNOWN,
+    self, JobLine, LaserWord, Outbound, SerialSession, StopGuard, StopResult, OBSERVE_PROBE_MS,
+    OBSERVE_QUIESCE_MS, PHASE_ACTIVE, PHASE_DISCONNECTED, PHASE_IDLE, PHASE_UNKNOWN,
 };
 
 /// Type alias for the port-factory parameter to avoid clippy::type_complexity.
@@ -94,6 +94,8 @@ pub struct PortInfo {
 /// was already buffered BEFORE the command was written (pre-write drain). Drained
 /// lines are kept separate so a stale banner/ack can never be attributed to the
 /// new command; only console-meaningful drained lines (ALARM, [MSG:]) are included.
+/// A line refused after such a drain comes back here too, with the refusal as
+/// its one response, so that what the drain read is not lost with it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendOutcome {
@@ -284,6 +286,16 @@ pub(crate) fn drain_startup_banner(channel: &mut CommandChannel) -> String {
     drain_startup_banner_noted(channel, &mut serial_pump::no_note)
 }
 
+/// A line the banner drain gives up on half way: handed over as unreadable
+/// text, never as the banner or alarm it might have become.
+fn give_up_line(pending: &mut Vec<u8>, on_line: serial_pump::OnLine<'_>) {
+    let text = String::from_utf8_lossy(pending).trim().to_string();
+    pending.clear();
+    if !text.is_empty() {
+        on_line(&text, LineClass::Other);
+    }
+}
+
 /// `drain_startup_banner` with the line hook (the production entry point).
 pub(crate) fn drain_startup_banner_noted(
     channel: &mut CommandChannel,
@@ -293,7 +305,7 @@ pub(crate) fn drain_startup_banner_noted(
     for _ in 0..5 {
         match channel.reader.read_until(b'\n', &mut channel.pending) {
             Ok(0) => {
-                channel.pending.clear();
+                give_up_line(&mut channel.pending, on_line);
                 break;
             }
             Ok(_) => {
@@ -310,7 +322,7 @@ pub(crate) fn drain_startup_banner_noted(
                 }
             }
             Err(_) => {
-                channel.pending.clear();
+                give_up_line(&mut channel.pending, on_line);
                 break;
             }
         }
@@ -343,6 +355,7 @@ pub(crate) fn serial_connect_inner(
     // connect DTR to RESET through a 100nF cap — the falling edge (assert)
     // pulses the MCU reset line. Deassert first to guarantee an edge
     // regardless of the adapter's initial DTR state.
+    inner.session.trust_note_connect_reset();
     let _ = port.write_data_terminal_ready(false);
     sleeper(Duration::from_millis(50));
     let _ = port.write_data_terminal_ready(true);
@@ -363,7 +376,10 @@ pub(crate) fn serial_connect_inner(
 
     // Soft-reset fallback for non-Arduino boards (STM32, ESP32, etc.)
     // that lack the DTR-to-RESET capacitor circuit.
-    let _ = channel.writer.write_all(b"\x18");
+    let earlier = inner.session.trust_note_reset_sent();
+    if channel.writer.write_all(b"\x18").is_err() {
+        inner.session.trust_note_reset_failed(earlier);
+    }
     let _ = channel.writer.flush();
     sleeper(Duration::from_millis(500));
     let soft_banner = drain_startup_banner_noted(&mut channel, &mut { note });
@@ -420,22 +436,32 @@ pub async fn serial_connect(
     port_name: String,
     baud_rate: u32,
 ) -> Result<ConnectOutcome, String> {
+    use super::serial_recorder as recorder;
     let inner = state.0.clone();
-    tokio::task::spawn_blocking(move || {
-        serial_connect_inner(
-            &inner,
-            &port_name,
-            baud_rate,
-            &std::thread::sleep,
-            &|name, baud| {
-                serialport::new(name, baud)
-                    .timeout(Duration::from_millis(1000))
-                    .open()
-            },
-        )
-    })
-    .await
-    .map_err(|e| format!("Task join error: {}", e))?
+    let port = port_name.clone();
+    let (task, watch) = recorder::spawn_watched(
+        recorder::global(),
+        recorder::Op::Connect,
+        move || port,
+        move || {
+            serial_connect_inner(
+                &inner,
+                &port_name,
+                baud_rate,
+                &std::thread::sleep,
+                &|name, baud| {
+                    recorder::open_recorded(recorder::global(), || {
+                        serialport::new(name, baud)
+                            .timeout(Duration::from_millis(1000))
+                            .open()
+                    })
+                },
+            )
+        },
+    );
+    let result = task.await.map_err(|e| format!("Task join error: {}", e))?;
+    watch.connected(&result);
+    result
 }
 
 /// Disconnect from serial port.
@@ -455,12 +481,18 @@ pub async fn serial_disconnect(
     state: State<'_, SerialState>,
     job_active: Option<bool>,
 ) -> Result<(), String> {
+    use super::serial_recorder as recorder;
     let inner = state.0.clone();
-    tokio::task::spawn_blocking(move || {
-        disconnect_inner_with_job(&inner, job_active.unwrap_or(false))
-    })
-    .await
-    .map_err(|e| format!("Task join error: {}", e))?
+    // Watched only once the body, and any reset it sends, is under way.
+    let (task, watch) = recorder::spawn_watched(
+        recorder::global(),
+        recorder::Op::Disconnect,
+        String::new,
+        move || disconnect_inner_with_job(&inner, job_active.unwrap_or(false)),
+    );
+    let result = task.await.map_err(|e| format!("Task join error: {}", e))?;
+    watch.disconnected(&result);
+    result
 }
 
 /// Disconnect body (backwards-compatible wrapper). See `disconnect_inner_with_job`.
@@ -498,7 +530,10 @@ pub(crate) fn disconnect_inner_with_job(
             .command
             .lock()
             .map_err(|e| format!("Lock failed: {}", e))?;
-        *cmd_guard = None;
+        if let Some(channel) = cmd_guard.take() {
+            // A half line left here may have been an alarm.
+            inner.session.trust_note_cut_off(&channel.pending);
+        }
         inner.session.trust_on_disconnect();
     }
     {
@@ -527,9 +562,14 @@ pub(crate) fn disconnect_inner_with_job(
 /// under the command lock before the drain (non-authoritative: spares a
 /// refused send the drain), and `admit_and_write` for the write itself (the
 /// check that counts, atomic with the write against the stop's admission
-/// close). The flush follows outside the `submit` lock.
-/// Refusals are `refused:`-prefixed contract strings (see `serial_session`).
-/// When `None` (console command, `$H`, jog, settings), no permit check.
+/// close, and the one that asks whether the machine is homed). The flush
+/// follows outside the `submit` lock.
+/// Refusals are `refused:`-prefixed contract strings (see `serial_session`): an
+/// `Err`, or, when the drain read lines the console must show, the one response
+/// of an `Ok` that carries those lines. Nothing was written either way.
+/// A job that homes first sends its own `M5` and `$H` as job lines, so they are
+/// fenced like any other, and that `$H` can earn `homed`. When `None` (console
+/// command, the Home button's `$H`, jog, settings), no permit check.
 ///
 /// `conn` (B2+B3) must be the current connection id, checked under `command`
 /// before anything is drained or written (`refused: stale-connection`). A
@@ -549,6 +589,11 @@ pub(crate) fn serial_send_inner(
     let is_jog = job_epoch.is_none() && class == Outbound::Jog;
     let class = Some(class);
     let is_motion = job_epoch.is_some() || class.is_none_or(|c| c.is_motion());
+    // A job's laser is the job's own; only a console line's is kept as `lit`.
+    let laser = match job_epoch {
+        Some(_) => None,
+        None => serial_session::laser_word(command),
+    };
 
     // Pre-lock fast-fail (optimisation only; never parks a stale send behind
     // a long pump).
@@ -608,17 +653,19 @@ pub(crate) fn serial_send_inner(
     // The trust transition for this write is recorded immediately before
     // it (inside `submit` for a job line, after admission).
     let mut note = None;
-    let write_result = match job_epoch {
-        // Job line: admission check + the one write, atomic under `submit`.
-        Some(epoch) => inner.session.admit_and_write(epoch, || {
+    let job_line = JobLine::of(command);
+    let admitted = match job_epoch {
+        // Job line: admission and homing check + the one write, atomic under
+        // `submit`, after the drain above.
+        Some(epoch) => inner.session.admit_and_write(epoch, job_line, || {
             note = Some(inner.session.trust_note_write(class, true));
             channel.writer.write_all(cmd.as_bytes())
-        })?,
+        }),
         // Jog: admission, the write count and the one write, under `submit`.
         None if is_jog => {
             let r = inner
                 .session
-                .admit_jog_and_write(jog_basis, || channel.writer.write_all(cmd.as_bytes()))?;
+                .admit_jog_and_write(jog_basis, || channel.writer.write_all(cmd.as_bytes()));
             note = Some(serial_session::WriteNote {
                 home_at: None,
                 motion: true,
@@ -626,9 +673,36 @@ pub(crate) fn serial_send_inner(
             r
         }
         None => {
+            // A console line that moves or lights is noted and written in one
+            // hold of `submit`, so a stop's clear falls before both or after
+            // both. It is never refused here, and it makes a stop wait for
+            // this one write at most, as a job line does.
+            let ordered = is_motion || laser == Some(LaserWord::On);
+            #[cfg(test)]
+            let _rk = ordered.then(|| lock_rank::hold(lock_rank::SUBMIT, "submit"));
+            let _submit = ordered.then(|| {
+                let submit = &inner.session.submit;
+                submit.lock().unwrap_or_else(|e| e.into_inner())
+            });
             note = Some(inner.session.trust_note_write(class, false));
-            channel.writer.write_all(cmd.as_bytes())
+            if laser == Some(LaserWord::On) {
+                inner.session.trust_note_laser(LaserWord::On);
+            }
+            Ok(channel.writer.write_all(cmd.as_bytes()))
         }
+    };
+    let write_result = match admitted {
+        Ok(written) => written,
+        // Refused: nothing was written. The drain has already taken its lines
+        // from the port, so an alarm among them goes out with the refusal.
+        Err(refusal) if !drain.surfaced.is_empty() => {
+            return Ok(SendOutcome {
+                responses: vec![refusal],
+                drained: drain.surfaced,
+                conn_id: conn,
+            })
+        }
+        Err(refusal) => return Err(refusal),
     };
     let wrote_motion = note.is_some_and(|n| n.motion);
     if let Err(e) = write_result {
@@ -672,6 +746,9 @@ pub(crate) fn serial_send_inner(
     if let Some(h) = note.and_then(|n| n.home_at) {
         inner.session.trust_note_home(h, ok_terminal);
     }
+    if ok_terminal && laser == Some(LaserWord::Off) {
+        inner.session.trust_note_laser(LaserWord::Off);
+    }
     if class == Some(Outbound::SettingsRead) {
         let lines = match pump_result {
             Ok(ref out) if ok_terminal => Some(out.lines.as_slice()),
@@ -708,9 +785,10 @@ pub(crate) fn serial_send_inner(
 /// `ALARM…` / reset banner). See `serial_pump` for the protocol design.
 #[tauri::command]
 ///
-/// `job_epoch` (IPC key `jobEpoch`): present for job lines, absent for console,
-/// `$H`, jog and settings writes. A renamed key would deserialize to `None` and
-/// silently unfence the job; `rf15_ipc_serial_send_carries_job_epoch` pins it.
+/// `job_epoch` (IPC key `jobEpoch`): present for job lines, a job's own `$H`
+/// included; absent for the console, the Home button's `$H`, jog and settings
+/// writes. A renamed key would deserialize to `None` and silently unfence the
+/// job; `rf15_ipc_serial_send_carries_job_epoch` pins it.
 ///
 /// `conn` (IPC key `conn`) is REQUIRED from B2+B3: an omitted key is
 /// rejected by Tauri's argument deserialization. `jog_basis` (IPC key
@@ -722,12 +800,17 @@ pub async fn serial_send(
     conn: u64,
     jog_basis: Option<u64>,
 ) -> Result<SendOutcome, String> {
+    use super::serial_recorder as recorder;
     let inner = state.0.clone();
-    tokio::task::spawn_blocking(move || {
+    let after = inner.clone();
+    let result = tokio::task::spawn_blocking(move || {
         serial_send_inner(&inner, &command, job_epoch, conn, jog_basis)
     })
     .await
-    .map_err(|e| format!("Task join error: {}", e))?
+    .map_err(|e| format!("Task join error: {}", e))?;
+    let phase = after.session.phase.load(Ordering::SeqCst);
+    recorder::note_send(recorder::global(), job_epoch.is_some(), phase, &result);
+    result
 }
 
 /// Tests: the session's current connection id (what TS would pass as `conn`).
@@ -776,7 +859,11 @@ pub(crate) fn send_byte_inner(inner: &SerialInner, conn: u64, byte: u8) -> Resul
             .submit
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        inner.session.trust_bump();
+        if byte == 0x18 {
+            inner.session.trust_note_raw_reset();
+        } else {
+            inner.session.trust_bump();
+        }
     }
     #[cfg(test)]
     inner.session.test_point("send_byte_before_realtime");
@@ -790,8 +877,13 @@ pub(crate) fn send_byte_inner(inner: &SerialInner, conn: u64, byte: u8) -> Resul
         inner.session.check_conn(conn)?;
     }
     let port = rt.as_mut().ok_or("Not connected")?;
-    port.write_all(&[byte])
-        .map_err(|e| format!("Write error: {}", e))?;
+    let earlier = (byte == 0x18).then(|| inner.session.trust_note_reset_sent());
+    if let Err(e) = port.write_all(&[byte]) {
+        if let Some(earlier) = earlier {
+            inner.session.trust_note_reset_failed(earlier);
+        }
+        return Err(format!("Write error: {}", e));
+    }
     port.flush().map_err(|e| format!("Flush error: {}", e))
 }
 
@@ -801,12 +893,24 @@ struct JobPermit<'a> {
     epoch: u64,
 }
 
+impl JobPermit<'_> {
+    fn admit_line(
+        &self,
+        line: JobLine,
+        write: &mut dyn FnMut() -> std::io::Result<()>,
+    ) -> Result<std::io::Result<()>, String> {
+        self.session.admit_and_write(self.epoch, line, write)
+    }
+}
+
+/// This gate does not see which line it is asked for, so it gives none of them
+/// the exemption `M5` and `$H` have.
 impl serial_pump::SubmissionGate for JobPermit<'_> {
     fn admit_write(
         &self,
         write: &mut dyn FnMut() -> std::io::Result<()>,
     ) -> Result<std::io::Result<()>, String> {
-        self.session.admit_and_write(self.epoch, write)
+        self.admit_line(JobLine::Other, write)
     }
 }
 
@@ -815,6 +919,8 @@ impl serial_pump::SubmissionGate for JobPermit<'_> {
 /// The pump writes lines in order and calls the gate once per line.
 struct TrustedJobPermit<'a> {
     permit: JobPermit<'a>,
+    /// What each job line is to the homing rule, by index.
+    kinds: Vec<JobLine>,
     /// `classify_outbound` of each job line, by index (`None` = malformed).
     classes: Vec<Option<Outbound>>,
     /// Index of the next line to be written.
@@ -826,8 +932,9 @@ impl serial_pump::SubmissionGate for TrustedJobPermit<'_> {
         &self,
         write: &mut dyn FnMut() -> std::io::Result<()>,
     ) -> Result<std::io::Result<()>, String> {
-        self.permit.admit_write(&mut || {
-            let i = self.next.get();
+        let i = self.next.get();
+        let kind = self.kinds.get(i).copied().unwrap_or(JobLine::Other);
+        self.permit.admit_line(kind, &mut || {
             self.next.set(i + 1);
             let class = self.classes.get(i).copied().flatten();
             self.permit.session.trust_note_write(class, true);
@@ -1077,10 +1184,13 @@ pub async fn serial_get_status(
     state: State<'_, SerialState>,
     conn: u64,
 ) -> Result<StatusOutcome, String> {
+    use super::serial_recorder as recorder;
     let inner = state.0.clone();
-    tokio::task::spawn_blocking(move || serial_get_status_inner(&inner, conn))
+    let result = tokio::task::spawn_blocking(move || serial_get_status_inner(&inner, conn))
         .await
-        .map_err(|e| format!("Task join error: {}", e))?
+        .map_err(|e| format!("Task join error: {}", e))?;
+    recorder::note_status(recorder::global(), &result);
+    result
 }
 
 /// Check if connected (atomic read — cannot block, but still async so no serial
@@ -1136,8 +1246,9 @@ pub(crate) const LASER_MODE_UNVERIFIED: &str = "$32=1 not verified -- laser mode
 /// the laser-mode check, still before the drain: `laser_mode_verified == false`
 /// → `Err(LASER_MODE_UNVERIFIED)`, nothing read or written, `pump_in_flight`
 /// never raised. Admission refusals win over it. No setting is ever written.
-/// Every job line goes through `JobPermit::admit_write`, and a refused line's
-/// outcome string (`Ok`) is the refusal contract text.
+/// Every job line goes through `JobPermit::admit_line`, and a refused line's
+/// outcome string (`Ok`) is the refusal contract text, or `alarm: …` when an
+/// alarm read before the first line is why the machine is not homed.
 pub(crate) fn serial_stream_job_inner(
     inner: &SerialInner,
     gcode: &str,
@@ -1184,7 +1295,11 @@ pub(crate) fn serial_stream_job_inner(
     for line in &drain.dropped {
         eprintln!("[serial] stream job drained: {}", line);
     }
+    let mut waiting_alarm = None;
     for line in &drain.surfaced {
+        if serial_pump::classify_line(line) == LineClass::Alarm {
+            waiting_alarm = Some(line.clone());
+        }
         let _ = on_event(JobEvent::Console { text: line.clone() });
     }
 
@@ -1226,6 +1341,9 @@ pub(crate) fn serial_stream_job_inner(
         &mut |l: &str, c: LineClass| inner.session.trust_note_line(l, c),
     );
     for line in &drain.surfaced {
+        if serial_pump::classify_line(line) == LineClass::Alarm {
+            waiting_alarm = Some(line.clone());
+        }
         let _ = on_event(JobEvent::Console { text: line.clone() });
     }
 
@@ -1243,6 +1361,7 @@ pub(crate) fn serial_stream_job_inner(
                 session: &inner.session,
                 epoch: job_epoch,
             },
+            kinds: lines.iter().map(|l| JobLine::of(l)).collect(),
             classes,
             next: std::cell::Cell::new(0),
         },
@@ -1313,7 +1432,13 @@ pub(crate) fn serial_stream_job_inner(
         Ok(BufferedPumpOutcome::Alarm { alarm_text }) => format!("alarm: {}", alarm_text),
         Ok(BufferedPumpOutcome::Aborted) => "aborted".to_string(),
         Ok(BufferedPumpOutcome::Disconnected(msg)) => format!("disconnected: {}", msg),
-        Ok(BufferedPumpOutcome::Refused { reason, .. }) => reason.clone(),
+        // An alarm read before the first line is why that line was refused for
+        // the home position, so the job ended as an alarm. Told here and not by
+        // the console event, which may reach the page after this result.
+        Ok(BufferedPumpOutcome::Refused { reason, .. }) => match &waiting_alarm {
+            Some(alarm) if reason.starts_with("refused: job-") => format!("alarm: {}", alarm),
+            _ => reason.clone(),
+        },
         Err(PumpFailure::Disconnected(msg)) => format!("disconnected: {}", msg),
         Err(PumpFailure::Io(msg)) => format!("io error: {}", msg),
     };
@@ -1353,8 +1478,10 @@ pub async fn serial_stream_job(
     laser_mode_verified: bool,
     channel: Channel<JobEvent>,
 ) -> Result<String, String> {
+    use super::serial_recorder as recorder;
     let inner = state.0.clone();
-    tokio::task::spawn_blocking(move || {
+    let after = inner.clone();
+    let result = tokio::task::spawn_blocking(move || {
         serial_stream_job_inner(&inner, &gcode, job_epoch, laser_mode_verified, &|event| {
             channel
                 .send(event)
@@ -1362,7 +1489,10 @@ pub async fn serial_stream_job(
         })
     })
     .await
-    .map_err(|e| format!("Task join error: {}", e))?
+    .map_err(|e| format!("Task join error: {}", e))?;
+    let phase = after.session.phase.load(Ordering::SeqCst);
+    recorder::note_stream(recorder::global(), phase, &result);
+    result
 }
 
 /// Abort a running job: routes through `serial_stop_inner` which sets `job_abort`
@@ -1395,30 +1525,8 @@ pub(crate) fn serial_stop_inner(inner: &SerialInner, sleeper: &dyn Fn(Duration))
     let epoch_before = session.epoch.load(Ordering::SeqCst);
 
     // Step 1: RAII guard + single-flight observation.
-    let _guard = match StopGuard::begin(&session.stop_in_flight) {
-        Some(g) => g,
-        None => {
-            // Another stop is in the observation phase. Join it: poll until
-            // stop_in_flight clears, then read last_stop.
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            while session.stop_in_flight.load(Ordering::SeqCst)
-                && std::time::Instant::now() < deadline
-            {
-                sleeper(Duration::from_millis(50));
-            }
-            let result = session
-                .last_stop
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            return result.unwrap_or(StopResult::SubmittedUnconfirmed {
-                epoch: epoch_before,
-                messages: vec![
-                    "STOP: joined existing stop operation. Beam state unqualified — verify visually."
-                        .to_string(),
-                ],
-            });
-        }
+    let Some(claim) = StopGuard::begin(&session.stop_in_flight) else {
+        return join_stop(inner, sleeper, epoch_before);
     };
     #[cfg(test)]
     session.test_point("stop_entered");
@@ -1435,6 +1543,91 @@ pub(crate) fn serial_stop_inner(inner: &SerialInner, sleeper: &dyn Fn(Duration))
         let submit = session.submit.lock().unwrap_or_else(|e| e.into_inner());
         session.close_admission(&submit);
     }
+    send_claimed_stop(inner, sleeper, epoch_before, claim)
+}
+
+/// The exit's last resort: `serial_stop_inner` with one condition. It stops
+/// the machine only when something Kerf sent may still be going
+/// (`SerialSession::unsettled`); otherwise it writes nothing and returns
+/// `None`. When a stop is already going it waits for that one, writes nothing
+/// and returns its result.
+///
+/// The condition, the claim and the admission close are one hold of `submit`.
+/// Every stop clears the condition in its own hold, so one that waited here
+/// finds nothing left to stop: two stops can never both pass. **The claim
+/// comes only after the condition holds.** A declined exit that held it would
+/// let the person's own STOP join it and send nothing.
+#[allow(dead_code)] // The window's close (B3a) is its first caller.
+pub(crate) fn serial_stop_if_unsettled(
+    inner: &SerialInner,
+    sleeper: &dyn Fn(Duration),
+) -> Option<StopResult> {
+    let session = &inner.session;
+    let epoch_before = session.epoch.load(Ordering::SeqCst);
+    #[cfg(test)]
+    session.test_point("exit_stop_before_submit");
+    let claim = {
+        #[cfg(test)]
+        let _rk = lock_rank::hold(lock_rank::SUBMIT, "submit");
+        let submit = session.submit.lock().unwrap_or_else(|e| e.into_inner());
+        if session.unsettled() {
+            let claim = StopGuard::begin(&session.stop_in_flight);
+            if claim.is_some() {
+                session.close_admission(&submit);
+            }
+            claim
+        } else if session.stop_in_flight.load(Ordering::SeqCst) {
+            None
+        } else {
+            #[cfg(test)]
+            session.test_point("exit_stop_declining");
+            return None;
+        }
+    };
+    // `submit` is free again: the stop being joined may be waiting for it.
+    Some(match claim {
+        Some(claim) => {
+            #[cfg(test)]
+            session.test_point("exit_stop_claimed");
+            send_claimed_stop(inner, sleeper, epoch_before, claim)
+        }
+        None => join_stop(inner, sleeper, epoch_before),
+    })
+}
+
+/// Another stop is in the observation phase. Join it: poll until
+/// `stop_in_flight` clears, then read `last_stop`. Sends nothing.
+fn join_stop(inner: &SerialInner, sleeper: &dyn Fn(Duration), epoch_before: u64) -> StopResult {
+    let session = &inner.session;
+    #[cfg(test)]
+    session.test_point("stop_joining");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while session.stop_in_flight.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        sleeper(Duration::from_millis(50));
+    }
+    let result = session
+        .last_stop
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    result.unwrap_or(StopResult::SubmittedUnconfirmed {
+        epoch: epoch_before,
+        messages: vec![
+            "STOP: joined existing stop operation. Beam state unqualified — verify visually."
+                .to_string(),
+        ],
+    })
+}
+
+/// The stop itself, once claimed and with admission closed: the one `0x18`,
+/// then the bounded wait for its banner. The claim is held to the end.
+fn send_claimed_stop(
+    inner: &SerialInner,
+    sleeper: &dyn Fn(Duration),
+    epoch_before: u64,
+    _claim: StopGuard<'_>,
+) -> StopResult {
+    let session = &inner.session;
     session.emit("admission_closed");
 
     // Invalidate the status snapshot: post-stop snapshots must not carry
@@ -1460,6 +1653,7 @@ pub(crate) fn serial_stop_inner(inner: &SerialInner, sleeper: &dyn Fn(Duration))
             Err(e) => e.into_inner(),
         };
         if let Some(port) = rt.as_mut() {
+            let earlier = session.trust_note_reset_sent();
             match port.write_all(&[0x18]) {
                 Ok(()) => {
                     let _ = port.flush();
@@ -1472,7 +1666,10 @@ pub(crate) fn serial_stop_inner(inner: &SerialInner, sleeper: &dyn Fn(Duration))
                             let _ = port.flush();
                             Ok(())
                         }
-                        Err(e) => Err(format!("{}", e)),
+                        Err(e) => {
+                            session.trust_note_reset_failed(earlier);
+                            Err(format!("{}", e))
+                        }
                     }
                 }
             }
@@ -1492,7 +1689,7 @@ pub(crate) fn serial_stop_inner(inner: &SerialInner, sleeper: &dyn Fn(Duration))
         };
         session.phase.store(PHASE_UNKNOWN, Ordering::SeqCst);
         *session.last_stop.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
-        // _guard drops here, clearing stop_in_flight
+        // _claim drops here, clearing stop_in_flight
         return result;
     }
 
@@ -1513,18 +1710,32 @@ pub(crate) fn serial_stop_inner(inner: &SerialInner, sleeper: &dyn Fn(Duration))
             #[cfg(test)]
             let _rk = lock_rank::hold_try(lock_rank::COMMAND, "command");
             if let Some(channel) = guard.as_mut() {
-                // Bounded read: look for a Banner line.
-                let mut read_buf = Vec::new();
-                match channel.reader.read_until(b'\n', &mut read_buf) {
+                // Bounded read: look for a Banner line. A line cut by the
+                // timeout stays in `pending`, as on every other read path, so
+                // the first half of an `ALARM:1` is not lost.
+                let kept = channel.pending.len();
+                match channel.reader.read_until(b'\n', &mut channel.pending) {
                     Ok(n) if n > 0 => {
-                        let line = String::from_utf8_lossy(&read_buf).trim().to_string();
-                        let class = serial_pump::classify_line(&line);
+                        let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+                        let line = text(&channel.pending);
+                        let fresh = text(&channel.pending[kept..]);
+                        channel.pending.clear();
+                        let mut class = serial_pump::classify_line(&line);
                         // Motion trust: every line this read takes is noted
                         // (a reset's `ALARM:3` as well as the banner).
                         if !line.is_empty() {
                             session.trust_note_line(&line, class);
                         }
-                        if class == serial_pump::LineClass::Banner {
+                        // A reset can cut a line off with no line end, and the
+                        // banner then follows the kept half directly. It
+                        // still confirms the stop.
+                        if class != LineClass::Banner
+                            && serial_pump::classify_line(&fresh) == LineClass::Banner
+                        {
+                            class = LineClass::Banner;
+                            session.trust_note_line(&fresh, class);
+                        }
+                        if class == LineClass::Banner {
                             session.banner_observed.store(true, Ordering::SeqCst);
                             break;
                         }
@@ -1578,7 +1789,7 @@ pub(crate) fn serial_stop_inner(inner: &SerialInner, sleeper: &dyn Fn(Duration))
 
     *session.last_stop.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
 
-    // _guard drops here, clearing stop_in_flight
+    // _claim drops here, clearing stop_in_flight
     result
 }
 
@@ -1586,10 +1797,19 @@ pub(crate) fn serial_stop_inner(inner: &SerialInner, sleeper: &dyn Fn(Duration))
 /// (2026-09-20): no feed hold, no M5, no ack wait.
 #[tauri::command]
 pub async fn serial_stop(state: State<'_, SerialState>) -> Result<StopResult, String> {
+    use super::serial_recorder as recorder;
     let inner = state.0.clone();
-    tokio::task::spawn_blocking(move || Ok(serial_stop_inner(&inner, &std::thread::sleep)))
-        .await
-        .map_err(|e| format!("Task join error: {}", e))?
+    // Watched only once the stop is under way: nothing of the recorder's runs
+    // ahead of the reset.
+    let (task, watch) = recorder::spawn_watched(
+        recorder::global(),
+        recorder::Op::Stop,
+        String::new,
+        move || Ok(serial_stop_inner(&inner, &std::thread::sleep)),
+    );
+    let result = task.await.map_err(|e| format!("Task join error: {}", e))?;
+    watch.stopped(&result);
+    result
 }
 
 /// Begin a per-line job: set phase to active, store epoch in admitted_job,
@@ -1665,10 +1885,13 @@ pub(crate) fn serial_job_end_inner(inner: &SerialInner, job_id: u64) -> Result<(
 /// Tauri command: begin a per-line job.
 #[tauri::command]
 pub async fn serial_job_begin(state: State<'_, SerialState>) -> Result<u64, String> {
+    use super::serial_recorder as recorder;
     let inner = state.0.clone();
-    tokio::task::spawn_blocking(move || serial_job_begin_inner(&inner))
+    let result = tokio::task::spawn_blocking(move || serial_job_begin_inner(&inner))
         .await
-        .map_err(|e| format!("Task join error: {}", e))?
+        .map_err(|e| format!("Task join error: {}", e))?;
+    recorder::note_job_begin(recorder::global(), &result);
+    result
 }
 
 /// Tauri command: end a per-line job.
@@ -2462,7 +2685,7 @@ mod tests {
         // Admission is closed: a job write for the old epoch is refused
         // without the write being invoked.
         let mut called = false;
-        let r = inner.session.admit_and_write(1, || {
+        let r = inner.session.admit_and_write(1, JobLine::Other, || {
             called = true;
             Ok(())
         });
@@ -3606,6 +3829,8 @@ mod sim_integration {
             motion_pending: false,
             observed_seq: None,
             observed_pos: None,
+            homing: Default::default(),
+            reset_lock: false,
         };
         let status_outcome = StatusOutcome {
             status: snapshot.raw.clone(),
@@ -4007,6 +4232,7 @@ mod sim_integration {
         }
         inner.session.epoch.store(1, Ordering::SeqCst);
         inner.session.phase.store(PHASE_IDLE, Ordering::SeqCst);
+        inner.session.state_no_homing();
         inner
     }
 
@@ -4114,6 +4340,7 @@ mod rf15 {
         });
         inner.session.epoch.store(1, Ordering::SeqCst);
         inner.session.phase.store(PHASE_IDLE, Ordering::SeqCst);
+        inner.session.state_no_homing();
         *inner.session.observer.lock().unwrap() = Some(make_session_observer(base.brain_arc()));
         (inner, base)
     }
@@ -4944,6 +5171,7 @@ mod rf15 {
     fn rf15_u2_job_permit_refuses_without_writing() {
         use serial_pump::SubmissionGate;
         let session = SerialSession::default();
+        session.state_no_homing();
         let permit = JobPermit {
             session: &session,
             epoch: 1,

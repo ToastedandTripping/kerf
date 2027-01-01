@@ -57,7 +57,10 @@ export function exportSvgContent(): string {
 
     switch (obj.type) {
       case "rectangle": {
-        const rx = obj.cornerRadius ? ` rx="${obj.cornerRadius}"` : "";
+        // The cut limits a radius to half the shorter side. SVG limits each axis on
+        // its own, so a larger number would be read back as oval corners.
+        const radius = Math.min(obj.cornerRadius || 0, t.width / 2, t.height / 2);
+        const rx = radius > 0 ? ` rx="${radius}"` : "";
         elements += `  <rect x="${t.x}" y="${t.y}" width="${t.width}" height="${t.height}"${rx} fill="${fill}" stroke="${stroke}" stroke-width="${sw}"${opacity}${rotTransform}/>\n`;
         break;
       }

@@ -187,7 +187,11 @@ function seed() {
     grblMaxFeedRateY: 0,
     workspaceVerified: true,
     grblLaserMode: true,
+    powerScaleUnread: false,
     statusStale: false,
+    // Homing read as off: START refuses a machine whose homing is unread.
+    homingSetting: "off",
+    trustHomed: false,
     isDirty: false,
   });
 }
@@ -405,6 +409,12 @@ const ROWS: Row[] = [
     keys: ["grblLaserMode"],
     change: () => useStore.getState().setGrblLaserMode(false),
     noop: () => useStore.getState().setGrblLaserMode(true),
+  },
+  {
+    name: "setPowerScaleUnread",
+    keys: ["powerScaleUnread"],
+    change: () => useStore.getState().setPowerScaleUnread(true),
+    noop: () => useStore.getState().setPowerScaleUnread(false),
   },
   {
     name: "setGrblAccel",

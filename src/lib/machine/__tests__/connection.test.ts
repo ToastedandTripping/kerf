@@ -15,6 +15,7 @@ import {
   isGrblSettingsWrite,
   getBedSource,
 } from "../connection";
+import { POWER_SCALE_TEXT } from "../canStartJob";
 import {
   JOG_REASON_AXIS,
   JOG_REASON_JOB,
@@ -25,6 +26,7 @@ import {
   JOG_REASON_STALE,
   JOG_REASON_TARGET,
 } from "../jogBounds";
+import { canStartJob } from "../canStartJob";
 import { _testResetJobEvidence } from "../lastSentLine";
 import { resetStatusConsumer } from "../machineStatus";
 import { SerialTraceRecorder } from "../../../lib/machine/__tests__/serialTraceHarness";
@@ -47,6 +49,7 @@ function seedConnectedStore() {
     machineState: "idle",
     machinePosition: { x: 0, y: 0, z: 0 },
     grblLaserMode: false,
+    powerScaleUnread: false,
     grblSValueMax: 1000,
     grblMaxFeedRateX: 0,
     grblMaxFeedRateY: 0,
@@ -433,6 +436,20 @@ describe("connection.ts (TN3)", () => {
       const texts = consoleTexts();
       expect(texts.some((t) => t.includes("laser mode ($32) is disabled"))).toBe(false);
       expect(texts.some((t) => t.includes("settings unverified"))).toBe(false);
+      await machineConnection.disconnect();
+    });
+
+    it("W3-6: on connect, $32=1 with no $30 names the power scale, not laser mode", async () => {
+      vi.useFakeTimers();
+      mockMachine(["$22=1", "$32=1"]);
+
+      const connectPromise = machineConnection.connect("/dev/ttyUSB0", 115200);
+      await vi.advanceTimersByTimeAsync(2000);
+      await connectPromise;
+      const texts = consoleTexts();
+      expect(useStore.getState().grblLaserMode).toBe(false);
+      expect(texts).toContain(POWER_SCALE_TEXT);
+      expect(texts.some((t) => t.includes("laser mode ($32) is disabled"))).toBe(false);
       await machineConnection.disconnect();
     });
 
@@ -887,7 +904,7 @@ describe("S1 — readback-only laser-mode flag", () => {
   });
 
   it("S1-C2: enableLaserMode — ok and a $32=1 readback leaves the flag true", async () => {
-    mockReadback(["$32=1", "ok"]);
+    mockReadback(["$30=1000", "$32=1", "ok"]);
     const result = await machineConnection.enableLaserMode();
     expect(result).toBe(true);
     expect(useStore.getState().grblLaserMode).toBe(true);
@@ -899,7 +916,7 @@ describe("S1 — readback-only laser-mode flag", () => {
 
   it("S1-C4: enableLaserMode leaves machineHomed unchanged", async () => {
     useStore.setState({ machineHomed: true });
-    mockReadback(["$32=1", "ok"]);
+    mockReadback(["$30=1000", "$32=1", "ok"]);
     await machineConnection.enableLaserMode();
     expect(useStore.getState().machineHomed).toBe(true);
     expect(useStore.getState().grblLaserMode).toBe(true);
@@ -926,7 +943,7 @@ describe("S1 — readback-only laser-mode flag", () => {
     );
     const readback = machineConnection.readbackGrblSettings();
     await machineConnection.send("$1=25");
-    pending.resolve({ responses: ["$32=1", "ok"], drained: [] });
+    pending.resolve({ responses: ["$30=1000", "$32=1", "ok"], drained: [] });
     await readback;
     expect(useStore.getState().grblLaserMode).toBe(false);
   });
@@ -938,7 +955,7 @@ describe("S1 — readback-only laser-mode flag", () => {
     );
     const readback = machineConnection.send("$$");
     await machineConnection.send("$32=0");
-    pending.resolve({ responses: ["$32=1", "ok"], drained: [] });
+    pending.resolve({ responses: ["$30=1000", "$32=1", "ok"], drained: [] });
     await readback;
     expect(useStore.getState().grblLaserMode).toBe(false);
   });
@@ -965,7 +982,7 @@ describe("S1 — readback-only laser-mode flag", () => {
     );
     const w = machineConnection.send("$32=0");
     const r = machineConnection.send("$$");
-    read.resolve({ responses: ["$32=1", "ok"], drained: [] });
+    read.resolve({ responses: ["$30=1000", "$32=1", "ok"], drained: [] });
     await r;
     write.resolve({ responses: ["ok"], drained: [] });
     await w;
@@ -989,7 +1006,7 @@ describe("S1 — readback-only laser-mode flag", () => {
     const r = machineConnection.send("$$");
     write.resolve({ responses: ["ok"], drained: [] });
     expect(await e).toBe(false);
-    consoleRead.resolve({ responses: ["$32=1", "ok"], drained: [] });
+    consoleRead.resolve({ responses: ["$30=1000", "$32=1", "ok"], drained: [] });
     await r;
     expect(useStore.getState().grblLaserMode).toBe(false);
   });
@@ -1014,9 +1031,9 @@ describe("S1 — readback-only laser-mode flag", () => {
     }
   });
 
-  it("S1-W3: a console $$ applies $32 only — workspace and verification untouched", async () => {
+  it("S1-W3: a console $$ applies $32 and $30 only — workspace and verification untouched", async () => {
     useStore.setState({ workspaceWidth: 400, workspaceHeight: 300, workspaceVerified: false });
-    mockReadback(["$130=999", "$131=999", "$32=1", "ok"]);
+    mockReadback(["$30=1000", "$130=999", "$131=999", "$32=1", "ok"]);
     await machineConnection.send("$$");
     const st = useStore.getState();
     expect(st.workspaceWidth).toBe(400);
@@ -1025,9 +1042,9 @@ describe("S1 — readback-only laser-mode flag", () => {
     expect(st.grblLaserMode).toBe(true);
   });
 
-  it("S1-W3b: enableLaserMode applies $32 only — workspace and verification untouched", async () => {
+  it("S1-W3b: enableLaserMode applies $32 and $30 only — workspace and verification untouched", async () => {
     useStore.setState({ workspaceWidth: 400, workspaceHeight: 300, workspaceVerified: false });
-    mockReadback(["$130=999", "$131=999", "$32=1", "ok"]);
+    mockReadback(["$30=1000", "$130=999", "$131=999", "$32=1", "ok"]);
     expect(await machineConnection.enableLaserMode()).toBe(true);
     const st = useStore.getState();
     expect(st.workspaceWidth).toBe(400);
@@ -1043,12 +1060,74 @@ describe("S1 — readback-only laser-mode flag", () => {
     );
     const readback = machineConnection.send("$$");
     await machineConnection.send("$1=25");
-    pending.resolve({ responses: ["$32=1", "ok"], drained: [] });
+    pending.resolve({ responses: ["$30=1000", "$32=1", "ok"], drained: [] });
     await readback;
     expect(consoleTexts()).toContain(
       "$32=1 (laser mode readback stale -- a settings write overlapped it; re-verify)"
     );
     expect(consoleTexts()).not.toContain("$32=1 (laser mode enabled)");
+  });
+
+  // ── W3: the power scale ($30) is part of what turns START back on ──
+
+  /** A generated job, so that a changed scale has something to mark out of date. */
+  function seedGeneratedJob() {
+    useStore.setState({
+      gcodeResult: { gcode: "G21" } as unknown as ReturnType<
+        typeof useStore.getState
+      >["gcodeResult"],
+      gcodeStale: false,
+    });
+  }
+
+  it("W3-1: enableLaserMode takes $30 from its own readback and marks the G-code out of date", async () => {
+    seedGeneratedJob();
+    mockReadback(["$30=255", "$32=1", "ok"]);
+    expect(await machineConnection.enableLaserMode()).toBe(true);
+    expect(useStore.getState().grblSValueMax).toBe(255);
+    expect(useStore.getState().gcodeStale).toBe(true);
+  });
+
+  it("W3-2: a console $$ takes $30 and marks the G-code out of date", async () => {
+    seedGeneratedJob();
+    mockReadback(["$30=255", "$32=1", "ok"]);
+    await machineConnection.send("$$");
+    expect(useStore.getState().grblSValueMax).toBe(255);
+    expect(useStore.getState().gcodeStale).toBe(true);
+    expect(useStore.getState().grblLaserMode).toBe(true);
+  });
+
+  it.each([
+    ["no $30 line", ["$32=1", "ok"]],
+    ["a $30 of 0", ["$30=0", "$32=1", "ok"]],
+  ])("W3-3: %s leaves laser mode unconfirmed and keeps the old scale", async (_name, reply) => {
+    useStore.setState({ grblLaserMode: true });
+    mockReadback(reply);
+    await machineConnection.send("$$");
+    expect(useStore.getState().grblLaserMode).toBe(false);
+    expect(useStore.getState().grblSValueMax).toBe(1000);
+  });
+
+  it("W3-4: with $32=1 and no $30, enableLaserMode names the power scale and does not blame $32", async () => {
+    mockReadback(["$32=1", "ok"]);
+    expect(await machineConnection.enableLaserMode()).toBe(false);
+    const texts = consoleTexts();
+    expect(texts).toContain(POWER_SCALE_TEXT);
+    expect(texts.some((t) => t.startsWith("$32=1 may not have been accepted"))).toBe(false);
+    expect(texts).not.toContain("$32=1 (laser mode enabled)");
+  });
+
+  it("W3-5: a $$ overtaken by a settings write does not bring its old $30 back", async () => {
+    const pending = deferred<{ responses: string[]; drained: string[] }>();
+    mockInvoke.mockImplementation((_cmd: string, args?: { command?: string }) =>
+      args?.command === "$$" ? pending.promise : Promise.resolve({ responses: ["ok"], drained: [] })
+    );
+    const readback = machineConnection.queryGrblSettings();
+    await machineConnection.send("$30=255");
+    pending.resolve({ responses: ["$30=500", "$32=1", "ok"], drained: [] });
+    await readback;
+    expect(useStore.getState().grblSValueMax).toBe(1000);
+    expect(useStore.getState().grblLaserMode).toBe(false);
   });
 
   it("S1-N3: disconnect clears grblLaserMode", async () => {
@@ -1444,5 +1523,285 @@ describe("S3 — remembered bed", () => {
     expect(consoleTexts().some((t) => t === JOG_REASON_HOME || t === JOG_REASON_NO_HOMING)).toBe(
       true
     );
+  });
+
+  it("F5-1: after a connect the work origin is unknown until this machine reports it", async () => {
+    const settings = [
+      "$13=0",
+      "$30=1000",
+      "$32=1",
+      "$100=80",
+      "$101=80",
+      "$130=400",
+      "$131=400",
+      "ok",
+    ];
+    const job = { minX: 0, minY: 0, maxX: 300, maxY: 100 };
+    const gate = () => canStartJob(useStore.getState(), job);
+    const reports: unknown[] = [];
+    const report = (wco: string) =>
+      makeStatusOutcome(`<Idle|MPos:0.000,0.000,0.000|FS:0,0${wco}>`, [], {
+        // Homing read as off: a job is refused while it is unread.
+        trust: { unitsMm: true, homing: "off", motionPending: false },
+      });
+    async function connectBusy() {
+      // The first answer, with the WCO in it, is lost: the port was busy with `$$`.
+      reports.push(makeStatusOutcome("", [], { busy: true }));
+      mockMachine(settings);
+      const machine = mockInvoke.getMockImplementation() as (
+        c: string,
+        a?: unknown
+      ) => Promise<unknown>;
+      mockInvoke.mockImplementation(async (cmd: string, args?: { command?: string }) =>
+        cmd === "serial_get_status" && reports.length > 0 ? reports.shift() : machine(cmd, args)
+      );
+      const p = machineConnection.connect("/dev/ttyUSB0", 115200);
+      await vi.advanceTimersByTimeAsync(0);
+      await p;
+    }
+    // A zero left in the store, as at launch, and no origin set by hand: Kerf remembers one over a
+    // reconnect, and would ask about it first.
+    useStore.setState({
+      workCoordOffset: { x: 0, y: 0 },
+      originMemory: null,
+      originQuestion: null,
+      originTop: false,
+      jobRunning: false,
+    });
+    await connectBusy();
+    reports.push(report(""));
+    await machineConnection.pollStatus();
+    expect(useStore.getState().statusStale).toBe(false);
+    expect(gate().reason).toContain("The work origin isn't known yet");
+
+    reports.push(report("|WCO:200.000,0.000,0.000"));
+    await machineConnection.pollStatus();
+    expect(gate().reason).toContain("The work origin puts this grid off the bed");
+    reports.push(report("|WCO:0.000,0.000,0.000"));
+    await machineConnection.pollStatus();
+    expect(gate()).toEqual({ ok: true });
+
+    // The last machine's zero does not carry over to the next connection.
+    await machineConnection.disconnect();
+    await connectBusy();
+    reports.push(report(""));
+    await machineConnection.pollStatus();
+    expect(gate().reason).toContain("The work origin isn't known yet");
+  });
+});
+
+describe("readStatusNow: one read for a running job (B1a)", () => {
+  const IDLE = "<Idle|MPos:1.000,2.000,0.000|FS:0,0>";
+  const statusReads = () => mockInvoke.mock.calls.filter((c) => c[0] === "serial_get_status");
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    _testResetPollFailures();
+    resetStatusConsumer();
+    snapshotSeq = 0;
+    mockInvoke.mockReset();
+    localStorage.clear();
+    seedConnectedStore();
+    useStore.setState({ jobRunning: false, trustHomed: false, statusStale: true });
+  });
+
+  afterEach(async () => {
+    useStore.setState({ jobRunning: false });
+    await machineConnection.disconnect();
+    vi.useRealTimers();
+  });
+
+  it("returns an accepted report and writes it to the store", async () => {
+    const outcome = makeStatusOutcome(IDLE, [], { trust: { homed: true } });
+    mockInvoke.mockResolvedValueOnce(outcome);
+    expect(await machineConnection.readStatusNow()).toBe(outcome.snapshot);
+    expect(useStore.getState().trustHomed).toBe(true);
+    expect(useStore.getState().machinePosition).toEqual({ x: 1, y: 2, z: 0 });
+    expect(useStore.getState().statusStale).toBe(false);
+  });
+
+  it("runs while a job has the poll switched off", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "serial_connect") return CONNECTED;
+      if (cmd === "serial_send") return { responses: ["ok"], drained: [] };
+      if (cmd === "serial_get_status") return makeStatusOutcome(IDLE);
+      return undefined;
+    });
+    const connected = machineConnection.connect("/dev/ttyUSB0", 115200);
+    await vi.advanceTimersByTimeAsync(0);
+    await connected;
+    useStore.setState({ jobRunning: true });
+    const before = statusReads().length;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(statusReads()).toHaveLength(before);
+    expect(await machineConnection.readStatusNow()).not.toBeNull();
+    expect(statusReads()).toHaveLength(before + 1);
+  });
+
+  it("gives null for a busy answer, though it carries a homed snapshot", async () => {
+    const outcome = makeStatusOutcome(IDLE, [], { trust: { homed: true } });
+    mockInvoke.mockResolvedValueOnce({ ...outcome, status: "", kind: "busy" });
+    expect(await machineConnection.readStatusNow()).toBeNull();
+    expect(useStore.getState().trustHomed).toBe(false);
+  });
+
+  it("gives null for no answer, a report with no snapshot, and no kind", async () => {
+    const outcome = makeStatusOutcome(IDLE);
+    for (const answer of [
+      makeStatusOutcome("", [], { noResponse: true }),
+      { ...outcome, snapshot: null },
+      { ...outcome, kind: undefined },
+      undefined,
+    ]) {
+      mockInvoke.mockResolvedValueOnce(answer);
+      expect(await machineConnection.readStatusNow()).toBeNull();
+    }
+  });
+
+  it.each([
+    ["cut off, with the last snapshot attached", "<Idle|MPos:1.000,2.0", {}],
+    ["two frames run together", "<Idle|MPos:0.0<Run|MPos:1.000,2.000,0.000>", { sameRaw: true }],
+    ["a state that is no state", "<Idl|MPos:1.000,2.000,0.000>", { state: { unknown: "Idl" } }],
+    ["no position", "<Idle|MPos:1.000,2.0>", { position: null, positionKind: null }],
+  ])("gives null for a malformed frame, and writes nothing: %s", async (_n, status, broken) => {
+    const outcome = makeStatusOutcome(IDLE, ["ALARM:1"], { trust: { homed: true } });
+    // Only the first case carries another frame's snapshot.
+    const raw = Object.keys(broken).length === 0 ? IDLE : status;
+    mockInvoke.mockResolvedValueOnce({
+      ...outcome,
+      status,
+      snapshot: { ...outcome.snapshot, raw, ...broken },
+    });
+    expect(await machineConnection.readStatusNow()).toBeNull();
+    expect(useStore.getState().trustHomed).toBe(false);
+    expect(useStore.getState().statusStale).toBe(true);
+    // What came with it still counts.
+    expect(consoleTexts()).toContain("ALARM:1");
+  });
+
+  it("gives null for a report the consumer rejects as old", async () => {
+    const older = makeStatusOutcome(IDLE, [], { trust: { homed: true } });
+    mockInvoke.mockResolvedValueOnce(makeStatusOutcome(IDLE));
+    expect(await machineConnection.readStatusNow()).not.toBeNull();
+    mockInvoke.mockResolvedValueOnce(older);
+    expect(await machineConnection.readStatusNow()).toBeNull();
+    expect(useStore.getState().trustHomed).toBe(false);
+  });
+
+  it("gives null for a report from another connection, and writes nothing", async () => {
+    mockInvoke.mockResolvedValueOnce(
+      makeStatusOutcome(IDLE, [], { trust: { homed: true }, connId: 99 })
+    );
+    expect(await machineConnection.readStatusNow()).toBeNull();
+    expect(useStore.getState().trustHomed).toBe(false);
+  });
+
+  it("a failed read is null and never a strike against the link", async () => {
+    const gone = new Error("gone");
+    for (let i = 0; i < 5; i++) {
+      mockInvoke.mockRejectedValueOnce(gone);
+      expect(await machineConnection.readStatusNow()).toBeNull();
+    }
+    // Two real strikes on top still do not make three.
+    mockInvoke.mockRejectedValueOnce(gone);
+    await machineConnection.pollStatus();
+    mockInvoke.mockRejectedValueOnce(gone);
+    await machineConnection.pollStatus();
+    expect(useStore.getState().machineConnected).toBe(true);
+    expect(mockInvoke.mock.calls.some((c) => c[0] === "serial_disconnect")).toBe(false);
+  });
+});
+
+describe("what a reset and a new connection leave unknown (B2a)", () => {
+  const WITH_ORIGIN = "<Idle|MPos:1.000,2.000,0.000|FS:0,0|WCO:200.000,100.000,0.000>";
+  const offset = () => useStore.getState().workCoordOffset;
+  const unknown = { x: NaN, y: NaN };
+  let stopReply: Record<string, unknown>;
+  let atDispatch: unknown;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    _testResetPollFailures();
+    resetStatusConsumer();
+    snapshotSeq = 0;
+    localStorage.clear();
+    seedConnectedStore();
+    useStore.setState({ jobRunning: false, originMemory: null, originQuestion: null });
+    stopReply = { outcome: "confirmed", messages: [], epochBefore: 1, epochAfter: 2 };
+    atDispatch = null;
+    mockInvoke.mockReset();
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "serial_connect") return CONNECTED;
+      if (cmd === "serial_send") return { responses: ["error:8"], drained: [] };
+      if (cmd === "serial_stop") {
+        atDispatch = offset();
+        return stopReply;
+      }
+      if (cmd === "serial_get_status") return makeStatusOutcome("", [], { busy: true });
+      return undefined;
+    });
+    mockInvoke.mockResolvedValueOnce(
+      makeStatusOutcome(WITH_ORIGIN, [], { trust: { homing: "on", resetLock: true } })
+    );
+    await machineConnection.pollStatus();
+    expect(offset()).toEqual({ x: 200, y: 100 });
+  });
+
+  afterEach(async () => {
+    await machineConnection.disconnect();
+    vi.useRealTimers();
+  });
+
+  it.each(["confirmed", "submittedUnconfirmed"])(
+    "O7: after a STOP (%s) the offset is unknown, and not before the dispatch",
+    async (outcome) => {
+      stopReply = { outcome, messages: [], epochBefore: 1, epochAfter: 2, epoch: 1 };
+      await machineConnection.emergencyStop();
+      expect(atDispatch).toEqual({ x: 200, y: 100 });
+      expect(offset()).toEqual(unknown);
+    }
+  );
+
+  it("O7: a STOP that could not be sent leaves the offset", async () => {
+    stopReply = { outcome: "submissionFailed", messages: [], epoch: 1, error: "gone" };
+    await machineConnection.emergencyStop();
+    expect(offset()).toEqual({ x: 200, y: 100 });
+  });
+
+  it("O7: after a soft reset the offset is unknown; one that failed leaves it", async () => {
+    mockInvoke.mockRejectedValueOnce(new Error("gone"));
+    await machineConnection.softReset();
+    expect(offset()).toEqual({ x: 200, y: 100 });
+    await machineConnection.softReset();
+    expect(offset()).toEqual(unknown);
+  });
+
+  it("O11: homing read as on is unread on the next connection until it is read there", async () => {
+    expect(useStore.getState().homingSetting).toBe("on");
+    expect(useStore.getState().resetLock).toBe(true);
+    await machineConnection.disconnect();
+    expect(useStore.getState().homingSetting).toBe("unread");
+    expect(useStore.getState().resetLock).toBe(false);
+
+    // A connect clears them too, whatever the store still holds.
+    useStore.setState({ homingSetting: "on", resetLock: true });
+    const connected = machineConnection.connect("/dev/ttyUSB0", 115200);
+    await vi.advanceTimersByTimeAsync(0);
+    await connected;
+    expect(useStore.getState().homingSetting).toBe("unread");
+    expect(useStore.getState().resetLock).toBe(false);
+  });
+
+  it("a report without the two fields says unread and not locked by Kerf", async () => {
+    mockInvoke.mockResolvedValueOnce(makeStatusOutcome(WITH_ORIGIN));
+    await machineConnection.pollStatus();
+    expect(useStore.getState().homingSetting).toBe("unread");
+    expect(useStore.getState().resetLock).toBe(false);
+  });
+
+  it("a STOP takes back what was known of the lock, and not what homes", async () => {
+    await machineConnection.emergencyStop();
+    expect(useStore.getState().resetLock).toBe(false);
+    expect(useStore.getState().homingSetting).toBe("on");
   });
 });

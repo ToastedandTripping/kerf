@@ -1,9 +1,21 @@
 import { useEffect } from "react";
 import { useStore } from "../app/store";
 import { fileOperations } from "./fileOps";
+import * as tools from "./tools/toolHandler";
 import { handleViewportKeyDown, switchTool } from "./tools/toolHandler";
 import { FOCUSABLE_SELECTORS } from "./hooks/useFocusTrap";
 import { movePartial } from "./geometry";
+import { isModalOpen } from "./openModal";
+import {
+  installKeyScope,
+  isMenuTitle,
+  isMotionPanel,
+  keyScope,
+  menuWasOpen,
+  previewCovers,
+  shortcutMayRun,
+  tabStaysInPanel,
+} from "./keyScope";
 import { MIN_ZOOM, MAX_ZOOM } from "./constants";
 import {
   copySelection,
@@ -62,6 +74,24 @@ function containTab(e: KeyboardEvent, modal: Element) {
   }
 }
 
+/** True while a canvas drag is live. Looked up, so it holds from the day toolHandler has it. */
+function gestureLive(): boolean {
+  const check: unknown = "isGestureLive" in tools ? Reflect.get(tools, "isGestureLive") : null;
+  return typeof check === "function" && check() === true;
+}
+
+/**
+ * A live drag takes the key first, in any scope, and Preview's own Escape does not see it. On
+ * `window` in capture, and installed before Preview can open, so it runs first.
+ */
+function handleDragKey(e: KeyboardEvent) {
+  // STOP first, before anything else is decided: Space and Enter on it always press it.
+  const presses = e.code === "Space" || e.key === " " || e.key === "Enter";
+  if (presses && e.target instanceof Element && e.target.matches("[data-stop-variant]")) return;
+  if (!gestureLive() || isModalOpen()) return;
+  if (handleViewportKeyDown(e)) e.stopImmediatePropagation();
+}
+
 export function useKeyboardShortcuts() {
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -86,19 +116,41 @@ export function useKeyboardShortcuts() {
         return;
       }
 
-      // Tool-context key events (pen Enter/Escape, node Delete)
-      if (handleViewportKeyDown(e)) return;
-
-      // Don't handle shortcuts when typing in inputs
+      // The element that had focus when the key was pressed decides who it is for (keyScope.ts).
       const target = e.target as HTMLElement;
-      if (
-        target.tagName === "INPUT" ||
-        target.tagName === "TEXTAREA" ||
-        target.tagName === "SELECT" ||
-        target.isContentEditable
-      ) {
+      const scope = keyScope(target);
+
+      // Tool-context key events (pen Enter/Escape, node Delete): not under Preview, and not from
+      // a button. On a menu title, Enter and Escape are the menu's.
+      const title = scope === "canvas" && isMenuTitle(target);
+      // The menu bar's arrows move the menu, not the shape. It takes all but Up.
+      if (title && (e.defaultPrevented || e.key === "ArrowUp")) return;
+      const toolKeys =
+        (scope === "canvas" && !(title && (e.key === "Enter" || e.key === "Escape"))) ||
+        (scope === "field" && !previewCovers());
+      if (toolKeys && handleViewportKeyDown(e)) return;
+
+      // From a motion panel Tab is the browser's, and goes on to the next control.
+      if (e.key === "Tab" && isMotionPanel(target)) return;
+      // So is Tab from a Properties button with another of the panel's controls to go to.
+      if (e.key === "Tab" && scope === "control" && tabStaysInPanel(target, e.shiftKey)) return;
+
+      // Tab does nothing under Preview. Escape takes focus off a button and changes nothing else.
+      // Shift+Escape is a Stop chord, not that Escape.
+      if (scope === "preview" && e.key === "Tab") {
+        e.preventDefault();
         return;
       }
+      if (scope === "control" && e.key === "Escape" && !e.shiftKey) {
+        target.blur();
+        return;
+      }
+      // On a menu title, Escape closes an open menu and nothing else; with none open it lets go.
+      if (title && e.key === "Escape" && !e.shiftKey) {
+        if (!menuWasOpen()) target.blur();
+        return;
+      }
+      if (!shortcutMayRun(scope, e)) return;
 
       const ctrl = e.ctrlKey || e.metaKey;
       const shift = e.shiftKey;
@@ -258,7 +310,7 @@ export function useKeyboardShortcuts() {
         if (ctrl) {
           for (const id of s.selectedIds) s.moveObjectToFront(id);
         } else {
-          for (const id of s.selectedIds) s.moveObjectForward(id);
+          s.moveSelectionInOrder("forward");
         }
         return;
       }
@@ -268,7 +320,7 @@ export function useKeyboardShortcuts() {
         if (ctrl) {
           for (const id of [...s.selectedIds].reverse()) s.moveObjectToBack(id);
         } else {
-          for (const id of [...s.selectedIds].reverse()) s.moveObjectBackward(id);
+          s.moveSelectionInOrder("backward");
         }
         return;
       }
@@ -393,7 +445,13 @@ export function useKeyboardShortcuts() {
       }
     }
 
+    window.addEventListener("keydown", handleDragKey, true);
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    const uninstallKeyScope = installKeyScope();
+    return () => {
+      window.removeEventListener("keydown", handleDragKey, true);
+      window.removeEventListener("keydown", handleKeyDown);
+      uninstallKeyScope();
+    };
   }, []);
 }

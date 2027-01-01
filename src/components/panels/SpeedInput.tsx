@@ -53,7 +53,8 @@ export function SpeedInput({ label, value, onChange, raster = false }: SpeedInpu
         value={sliderPos}
         {...slide.ends}
         onChange={handleSlider}
-        style={{ flex: 1, accentColor: "var(--accent)" }}
+        // Without minWidth the slider keeps its own width and pushes the unit off the edge.
+        style={{ flex: 1, minWidth: 0, accentColor: "var(--accent)" }}
       />
       <NumberField
         label={label}

@@ -1,4 +1,11 @@
-import { useState, useEffect, useCallback, useRef, useSyncExternalStore } from "react";
+import {
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useCallback,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 import { useStore } from "../../app/store";
 import {
   machineConnection,
@@ -6,8 +13,12 @@ import {
   subscribeBedSource,
   getLinkNotice,
   subscribeLinkNotice,
+  linkToken,
   type ConnectionError,
 } from "../../lib/machine/connection";
+import { stopsPosted } from "../../lib/machine/activityLedger";
+import { getStreamingMode } from "../../lib/machine/jobStream";
+import { operatorStop } from "../../lib/machine/operatorStop";
 import { JOG_REASON_MOTION, jogBlockReason } from "../../lib/machine/jogBounds";
 
 const JOG_FLASH_MS = 2000;
@@ -20,13 +31,93 @@ export const JOG_HOLD_POSITION =
 export const JOG_HOLD_STALE =
   "Kerf hasn't had a status report from the machine for a few seconds, so the status reads Stale. If it doesn't recover on its own, reconnect.";
 export const JOG_HOLD_STATE = "The machine isn't reporting Idle. Kerf jogs only from Idle.";
+/** Why a machine button is off. */
+const OFF_JOB = "Off while a job is running";
+const OFF_STOP = "Off until the STOP is answered";
+const OFF_MOVING = "Off until the machine finishes its last move";
+const OFF_STALE = "Off until the machine reports its status again";
+const OFF_LINK = "Machine not connected";
+const OFF_ALARM = "Off while the machine is in alarm";
+const OFF_POSITION = "Off until the machine reports its position";
+const OFF_HOMING = "Home disabled — homing is off ($22=0)";
+const BED_CORNER_BURNS = "Use the Bed Corner burns the job where it's drawn on the bed.";
+/** What to do while the work origin is in doubt. */
+const ORIGIN_SET_AGAIN = "Move the laser to your start point, then set it again.";
+const ORIGIN_HOME_FIRST = "Press Home, move the laser to your start point, then set it again.";
+/** The same on the Set Origin button, which may have no earlier origin to set "again". */
+const SET_ORIGIN_HOME_FIRST =
+  "Press Home, move the laser to your start point, then press Set Origin.";
+/** Homing unread, where Fire's line leaves room for one line only. */
+const SET_ORIGIN_UNREAD = "Set Origin: homing isn't read yet. Reconnect.";
+const ORIGIN_TAKEN = "Sent. Waiting for the machine to report the origin.";
+const ORIGIN_SETTLED = "Origin settled.";
+const OFFSET_GONE = "No work origin is set now.";
+const ORIGIN_NOT_CLEARED = "The machine didn't clear the origin. Try again, or reconnect.";
+const ORIGIN_NOT_SET = "The machine didn't confirm the new origin. Try again, or reconnect.";
+/** How long the box stays after its question closes. Without it the machine's buttons would
+ *  move up under the second click of a double click. */
+const ORIGIN_SETTLED_MS = 700;
+
+/** Why neither answer about the work origin can be sent now, or null. */
+function originHeld(
+  jobRunning: boolean,
+  stopPending: boolean,
+  alarm: boolean,
+  moving: boolean
+): string | null {
+  if (jobRunning) return OFF_JOB;
+  if (stopPending) return OFF_STOP;
+  // The controller refuses both lines until it is unlocked.
+  if (alarm) return OFF_ALARM;
+  return moving ? OFF_MOVING : null;
+}
+
+/** Set before homing, an origin is measured from a zero that Home then moves. */
+function originCanBeSet(trustHomed: boolean, homingSetting: "on" | "off" | "unread"): boolean {
+  return trustHomed || homingSetting === "off";
+}
+
+/** Why a new work origin can't be set now, or null. Set It Again and Set Origin both ask this,
+ *  as drawn and again at the press. */
+function originSetHeld(s: {
+  jobRunning: boolean;
+  stopPending: boolean;
+  machineState: string;
+  motionPending: boolean;
+  positionKind: string | null;
+  trustHomed: boolean;
+  homingSetting: "on" | "off" | "unread";
+}): string | null {
+  const alarm = s.machineState === "alarm";
+  const held = originHeld(s.jobRunning, s.stopPending, alarm, s.motionPending);
+  if (held !== null) return held;
+  // Connecting clears `positionKind`; the first report accepted on this connection fills it. An
+  // origin set before that has nothing to be judged by, so it would always be in doubt.
+  if (s.positionKind === null) return OFF_POSITION;
+  if (originCanBeSet(s.trustHomed, s.homingSetting)) return null;
+  // Unread, this machine may have no homing to do, so the way out has to work for it too.
+  return s.homingSetting === "unread" ? HOMING_UNREAD_TEXT : ORIGIN_HOME_FIRST;
+}
+
+/** `originSetHeld` on the store as it is now, not as last drawn. */
+function originSetHeldNow(): string | null {
+  const now = useStore.getState();
+  return originSetHeld({ ...now, stopPending: now.stopOutcome?.phase === "pending" });
+}
+
+import { alarmWords } from "../../lib/machine/alarmWords";
+import { canStartJob, HOMING_UNREAD_TEXT, originDoubt } from "../../lib/machine/canStartJob";
+import type { OriginMemory } from "../../app/store/storeTypes";
 import { generateGcode } from "../../lib/machine/gcodeGen";
 import type { GenerationLog } from "../../lib/machine/gcodeGen";
 import {
   MACHINE_STATE_COLORS,
-  GRBL_ALARM_DESCRIPTIONS,
+  MACHINE_STATE_LABELS,
+  KERF_STATES,
   displayMachineState,
 } from "../../lib/machine/machineStateDisplay";
+import { getActiveSession } from "../../lib/machine/jobSession";
+import { getHomingNotice, subscribeHomingNotice } from "../../lib/machine/homeBeforeJob";
 import { CollapsibleSection } from "./CollapsibleSection";
 import type { StartCorner } from "../../app/types";
 import { formatTime } from "../../lib/constants";
@@ -97,9 +188,23 @@ export function MachinePanel() {
   const trustObserved = useStore((s) => s.trustObserved);
   const softLimitsActive = useStore((s) => s.softLimitsActive);
   const grblLaserMode = useStore((s) => s.grblLaserMode);
+  const powerScaleUnread = useStore((s) => s.powerScaleUnread);
+  const stopPending = useStore((s) => s.stopOutcome?.phase === "pending");
+  const laserModeOff = jobRunning ? OFF_JOB : stopPending ? OFF_STOP : null;
   const workCoordOffset = useStore((s) => s.workCoordOffset);
+  const homingSetting = useStore((s) => s.homingSetting);
+  const originQuestion = useStore((s) => s.originQuestion);
+  const originMemory = useStore((s) => s.originMemory); // whole-object ref (replaced on change)
+  const resetLock = useStore((s) => s.resetLock);
+  const connectMark = useStore((s) => s.connectMark); // a stored line, replaced on connect
+  // The alarm box offers START only where START's own gate, on this same store, would home
+  // first. A boolean, and asked only in an alarm.
+  const startHomesFirst = useStore(
+    (s) => s.machineState === "alarm" && canStartJob(s).homesFirst === true
+  );
   const workspaceVerified = useStore((s) => s.workspaceVerified);
   const statusStale = useStore((s) => s.statusStale);
+  const statusAwaited = useStore((s) => s.statusAwaited);
   const positionKind = useStore((s) => s.positionKind);
   const bedSource = useSyncExternalStore(subscribeBedSource, getBedSource);
   const workspaceWidth = useStore((s) => s.workspaceWidth);
@@ -128,9 +233,66 @@ export function MachinePanel() {
   const [softLimitsConfirmOpen, setSoftLimitsConfirmOpen] = useState(false);
   const [softLimitsEnabling, setSoftLimitsEnabling] = useState(false);
   const [enablingLaserMode, setEnablingLaserMode] = useState(false);
+  // The last answer about the origin that the machine did not confirm: over which origin, on
+  // which connection. Its words go when either changes.
+  const [originRefused, setOriginRefused] = useState<{
+    memory: OriginMemory | null;
+    link: number;
+    words: string;
+  } | null>(null);
+
+  const homingNotice = useSyncExternalStore(subscribeHomingNotice, getHomingNotice);
+  // The connection the origin's question has just closed on, noted while rendering, so there is
+  // no frame without the box. Null once the box may go.
+  const [questionSeen, setQuestionSeen] = useState(originQuestion);
+  const [settledOn, setSettledOn] = useState<number | null>(null);
+  const [settledOffset, setSettledOffset] = useState(false);
+  if (questionSeen !== originQuestion) {
+    setQuestionSeen(originQuestion);
+    setSettledOn(originQuestion === null ? linkToken() : null);
+    setSettledOffset(false);
+  }
+  // An offset going to zero takes the box away as well, from under Clear offset.
+  const offsetSet = machineConnected && (workCoordOffset.x !== 0 || workCoordOffset.y !== 0);
+  const [offsetSeen, setOffsetSeen] = useState(offsetSet);
+  if (offsetSeen !== offsetSet) {
+    setOffsetSeen(offsetSet);
+    if (offsetSeen && originQuestion === null && questionSeen === null && machineConnected) {
+      setSettledOn(linkToken());
+      setSettledOffset(true);
+    }
+  }
+  const originSettling = machineConnected && settledOn !== null && settledOn === linkToken();
+  useEffect(() => {
+    if (!originSettling) return;
+    const t = setTimeout(() => setSettledOn(null), ORIGIN_SETTLED_MS);
+    return () => clearTimeout(t);
+  }, [originSettling]);
+  // Its height as last drawn, and kept until it goes.
+  const originBox = useRef<HTMLDivElement>(null);
+  const originBoxHeight = useRef("");
+  useLayoutEffect(() => {
+    const box = originBox.current;
+    if (box === null) return;
+    if (!originSettling) originBoxHeight.current = getComputedStyle(box).height;
+    else {
+      box.style.height = originBoxHeight.current;
+      return () => {
+        box.style.height = "";
+      };
+    }
+  });
 
   // S3 (Jen C3): a stale status never shows its last state as if it were live.
-  const shownState = displayMachineState(machineState, machineConnected, statusStale);
+  const shownState = displayMachineState(
+    machineState,
+    machineConnected,
+    statusStale,
+    jobRunning,
+    statusAwaited,
+    getActiveSession()?.label,
+    homingNotice !== null
+  );
   // S3: the jog buttons' disabled state and visible reason come from the same
   // gate connection.jog() runs (display only; the handler re-gates).
   const jogBlocked = jogBlockReason(
@@ -204,14 +366,142 @@ export function MachinePanel() {
     else if (!trustObserved) holdNote = JOG_HOLD_STATE;
   }
   const jogNote = jogFlash ?? holdNote ?? jogBlocked;
-  // Both Home keys (pad and action row) share one guard and one reason (P70, Stage 2.8 C2).
+  // Only when the machine said so. Unread, Home works: a completed Home proves that it homes.
+  const homingOff = homingSetting === "off";
+  // The Home keys (pad, action row and origin box) share one action, one guard and one reason
+  // (P70, Stage 2.8 C2).
+  const homeOff = !machineConnected || jobRunning || motionPending || homingOff;
+  const goHome = () => machineConnection.home();
   const homeTitle = !machineConnected
     ? "Home disabled — machine not connected"
     : jobRunning
       ? "Home disabled — a job is running"
-      : grblHoming
-        ? "Home ($H)"
-        : "Home disabled — machine has no limit switches ($22=0)";
+      : homingOff
+        ? OFF_HOMING
+        : motionPending
+          ? OFF_MOVING
+          : "Home ($H)";
+  // A line sent now would wait behind the job or the move and act later.
+  const lineHeld = jobRunning || motionPending;
+  // The connection comes first: motionPending outlives it.
+  const heldTitle = !machineConnected
+    ? OFF_LINK
+    : jobRunning
+      ? OFF_JOB
+      : motionPending
+        ? OFF_MOVING
+        : undefined;
+  const originSettable = originCanBeSet(trustHomed, homingSetting);
+  const originSetOff = originSetHeld({
+    jobRunning,
+    stopPending,
+    machineState,
+    motionPending,
+    positionKind,
+    trustHomed,
+    homingSetting,
+  });
+  // The lines under the button row. Fire's and Home's cover every way their `disabled` can hold.
+  // Each names its button, so that none can be read as a statement about the beam.
+  const heldWhy = jobRunning ? "during a job" : motionPending ? "until the move ends" : null;
+  const alarmed = machineState === "alarm" && !jobRunning;
+  const fireWhy = alarmed
+    ? "while the machine is in alarm"
+    : (heldWhy ??
+      (statusStale
+        ? "until the machine reports its status"
+        : machineState !== "idle"
+          ? "until the machine is Ready"
+          : null));
+  const homeWhy = homingOff ? "while homing is off ($22=0)" : heldWhy;
+  const offLines: string[] = [];
+  if (!machineConnected) offLines.push("Connect the machine to use Fire and Home.");
+  else if (fireWhy !== null && fireWhy === homeWhy)
+    offLines.push(`Fire and Home can't be used ${fireWhy}.`);
+  else {
+    if (alarmed) {
+      // The long words take both lines, so beside Home's they are shortened.
+      const why = homeWhy === null ? fireWhy : "while in alarm";
+      offLines.push(`Fire and Set Origin can't be used ${why}.`);
+    } else if (fireWhy !== null) offLines.push(`Fire can't be used ${fireWhy}.`);
+    if (homeWhy !== null) offLines.push(`Home can't be used ${homeWhy}.`);
+  }
+  // Set Origin, where something holds it that doesn't hold Fire and Home with it. Two lines are
+  // all there is room for, and the button's title still says why.
+  if (machineConnected && heldWhy === null && !alarmed && offLines.length < 2) {
+    if (stopPending) offLines.push("Set Origin can't be used until the STOP is answered.");
+    else if (positionKind !== null && !originSettable) {
+      // Never "until homed" while unread: this machine may have no homing to do.
+      if (homingSetting === "on")
+        offLines.push("Set Origin can't be used until the machine is homed.");
+      else offLines.push(offLines.length === 0 ? HOMING_UNREAD_TEXT : SET_ORIGIN_UNREAD);
+    }
+  }
+
+  // The work origin box. It shows an offset, a question about the origin, or both.
+  const offsetShown = !originSettling && (workCoordOffset.x !== 0 || workCoordOffset.y !== 0);
+  const originOff = originSettling
+    ? ORIGIN_SETTLED
+    : originHeld(jobRunning, stopPending, machineState === "alarm", motionPending);
+  const originNext = originSettable
+    ? ORIGIN_SET_AGAIN
+    : homingSetting === "unread"
+      ? HOMING_UNREAD_TEXT
+      : ORIGIN_HOME_FIRST;
+  const setAgainOff = originSettling ? ORIGIN_SETTLED : originSetOff;
+  // An answer the machine took, which its next report can confirm. Only that report closes the
+  // question (workOrigin.ts).
+  const originTaken =
+    originMemory?.waiting === true &&
+    (originMemory.line === "clear" ||
+      (originMemory.line === "set" && (homingOff || !originMemory.setUnhomed)));
+  const originFailed =
+    originRefused !== null &&
+    originRefused.memory === originMemory &&
+    originRefused.link === linkToken()
+      ? originRefused.words
+      : null;
+  const originNote = originSettling ? null : (originOff ?? originFailed);
+
+  /** One of the two answers about the origin. Neither moves the head or starts anything. */
+  async function answerOrigin(answer: "setAgain" | "bedCorner") {
+    const now = useStore.getState(); // not as last drawn
+    const stopOpen = now.stopOutcome?.phase === "pending";
+    const alarm = now.machineState === "alarm";
+    if (originHeld(now.jobRunning, stopOpen, alarm, now.motionPending) !== null) return;
+    setOriginRefused(null);
+    const link = linkToken();
+    if (answer === "setAgain") {
+      if (originSetHeldNow() !== null) return;
+      await machineConnection.setOrigin();
+      // A line the machine took leaves a new memory (workOrigin.ts).
+      const memory = useStore.getState().originMemory;
+      if (memory === now.originMemory) setOriginRefused({ memory, link, words: ORIGIN_NOT_SET });
+      return;
+    }
+    if (await machineConnection.useBedCorner()) return;
+    const memory = useStore.getState().originMemory;
+    setOriginRefused({ memory, link, words: ORIGIN_NOT_CLEARED });
+  }
+  // Line by line, nothing writes the position during a job. A buffered job does.
+  const positionFrozen = jobRunning && getStreamingMode() === "perLine";
+
+  /** One short pulse. If the machine never says it took the laser-off line, STOP.
+   *  One stop sends one reset (DECISIONS 2026-09-24), so a STOP or a new
+   *  connection since the press means this one sends none. */
+  async function fireTest() {
+    const stops = stopsPosted();
+    const link = linkToken();
+    const sVal = Math.round((5 / 1000) * useStore.getState().grblSValueMax);
+    // F17 Fix 2.3: three awaited sends. A single 3-line send's pump
+    // stops at the FIRST ok, leaving two unread acks to misattribute
+    // to later commands.
+    const on = await machineConnection.send(`M3 S${sVal}`);
+    if (on.includes("ok")) await machineConnection.send("G4 P0.5");
+    const off = await machineConnection.send("M5");
+    if (off.includes("ok")) return;
+    if (stopsPosted() === stops && linkToken() === link) await operatorStop();
+  }
 
   // Jen B4 §5.6: every refusal a click produces is answered in the slot.
   async function jogAndReport(axis: "X" | "Y", distance: number) {
@@ -287,7 +577,7 @@ export function MachinePanel() {
             fontSize: "9px",
             padding: "2px 8px",
             cursor: "pointer",
-            background: "var(--accent)",
+            background: "var(--accent-strong)",
             border: "none",
             color: "#fff",
             borderRadius: "var(--radius-sm)",
@@ -319,7 +609,7 @@ export function MachinePanel() {
           style={{
             fontSize: "10px",
             fontWeight: 600,
-            color: "var(--danger)",
+            color: "var(--danger-text)",
             marginTop: "4px",
           }}
         >
@@ -496,7 +786,12 @@ export function MachinePanel() {
   }
 
   return (
-    <div style={{ borderBottom: "1px solid var(--border)" }}>
+    <div
+      data-motion-panel
+      role="group"
+      aria-label="Machine controls"
+      style={{ borderBottom: "1px solid var(--border)" }}
+    >
       <div
         onClick={() => setExpanded(!expanded)}
         onKeyDown={(e) => {
@@ -544,7 +839,11 @@ export function MachinePanel() {
             textTransform: "capitalize",
           }}
         >
-          {shownState}
+          {KERF_STATES.has(shownState) ? (
+            <span style={{ textTransform: "none" }}>{MACHINE_STATE_LABELS[shownState]}</span>
+          ) : (
+            shownState
+          )}
         </span>
       </div>
 
@@ -553,12 +852,16 @@ export function MachinePanel() {
           {/* Alarm recovery */}
           {machineState === "alarm" &&
             (() => {
-              // U15: Parse last ALARM line from console to show alarm code
-              const alarmLine = [...consoleLines].reverse().find((l) => l.text.includes("ALARM:"));
-              const alarmCode = alarmLine?.text.match(/ALARM:(\d+)/)?.[1];
-              const alarmDesc = alarmCode ? GRBL_ALARM_DESCRIPTIONS[alarmCode] : null;
+              const words = alarmWords({
+                consoleLines,
+                connectMark,
+                resetLock,
+                homingSetting,
+                startHomesFirst,
+              });
               return (
                 <div
+                  data-testid="alarm-box"
                   style={{
                     background: "rgba(220,50,50,0.1)",
                     border: "1px solid rgba(220,50,50,0.3)",
@@ -570,22 +873,31 @@ export function MachinePanel() {
                   <div
                     style={{
                       fontWeight: 600,
-                      color: "var(--danger, #dc3232)",
+                      color: "var(--danger-text)",
                       marginBottom: "4px",
                     }}
                   >
-                    Machine in ALARM state{alarmCode ? ` (ALARM:${alarmCode})` : ""}
+                    {words.title}
                   </div>
-                  <div style={{ color: "var(--text-secondary)", marginBottom: "6px" }}>
-                    {alarmDesc || "A limit switch was triggered or motion was lost."} Unlock and
-                    re-home to resume.
+                  {/* Two lines kept: sending $H or $X shortens the sentence, and the buttons
+                      under it must not move up under the pointer. */}
+                  <div
+                    style={{
+                      color: "var(--text-secondary)",
+                      marginBottom: "6px",
+                      lineHeight: "16px",
+                      minHeight: "32px",
+                    }}
+                  >
+                    {words.cause === null ? words.next : `${words.cause} ${words.next}`}
                   </div>
                   <div style={{ display: "flex", gap: "4px" }}>
                     <button
                       onClick={() => machineConnection.send("$X")}
                       style={{
                         padding: "3px 8px",
-                        fontSize: "10px",
+                        fontSize: "var(--text-xs)",
+                        minHeight: "24px",
                         background: "var(--bg-input)",
                         border: "1px solid var(--border)",
                         borderRadius: "3px",
@@ -596,15 +908,20 @@ export function MachinePanel() {
                       Unlock ($X)
                     </button>
                     <button
+                      data-motion
                       onClick={() => machineConnection.send("$H")}
+                      disabled={motionPending || homingOff}
+                      title={homingOff ? OFF_HOMING : motionPending ? OFF_MOVING : undefined}
                       style={{
                         padding: "3px 8px",
-                        fontSize: "10px",
+                        fontSize: "var(--text-xs)",
+                        minHeight: "24px",
                         background: "var(--bg-input)",
                         border: "1px solid var(--border)",
                         borderRadius: "3px",
                         color: "var(--text-primary)",
-                        cursor: "pointer",
+                        cursor: motionPending || homingOff ? "not-allowed" : "pointer",
+                        opacity: motionPending || homingOff ? 0.4 : 1,
                       }}
                     >
                       Home ($H)
@@ -665,7 +982,7 @@ export function MachinePanel() {
                 fontWeight: 600,
                 cursor: "pointer",
                 background: machineConnected ? "rgba(226,74,74,0.2)" : "rgba(74,226,138,0.2)",
-                color: machineConnected ? "var(--danger)" : "var(--success)",
+                color: machineConnected ? "var(--danger-text)" : "var(--success)",
                 minWidth: "60px",
                 flexShrink: 0,
               }}
@@ -685,9 +1002,7 @@ export function MachinePanel() {
                 fontSize: "11px",
               }}
             >
-              <div
-                style={{ fontWeight: 600, color: "var(--danger, #dc3232)", marginBottom: "4px" }}
-              >
+              <div style={{ fontWeight: 600, color: "var(--danger-text)", marginBottom: "4px" }}>
                 {shownError.message}
               </div>
               <ul style={{ margin: "0", paddingLeft: "16px", color: "var(--text-secondary)" }}>
@@ -709,9 +1024,16 @@ export function MachinePanel() {
               fontFamily: "var(--font-mono)",
               fontSize: "12px",
               display: "flex",
+              flexWrap: "wrap",
               justifyContent: "space-between",
+              color: positionFrozen ? "var(--text-muted)" : undefined,
             }}
           >
+            {positionFrozen && (
+              <span style={{ flexBasis: "100%", fontFamily: "var(--font-sans)", fontSize: "11px" }}>
+                Position before the job
+              </span>
+            )}
             <span>
               X: <strong>{machinePosition.x.toFixed(2)}</strong>
             </span>
@@ -759,6 +1081,8 @@ export function MachinePanel() {
                       addConsoleLine("$20=0 — soft limits disabled", "info");
                       await machineConnection.queryGrblSettings();
                     }}
+                    disabled={lineHeld}
+                    title={heldTitle}
                     style={{
                       alignSelf: "flex-start",
                       fontSize: "9px",
@@ -767,7 +1091,8 @@ export function MachinePanel() {
                       border: "1px solid var(--border)",
                       borderRadius: "var(--radius-sm)",
                       color: "var(--text-muted)",
-                      cursor: "pointer",
+                      cursor: lineHeld ? "not-allowed" : "pointer",
+                      opacity: lineHeld ? 0.4 : 1,
                     }}
                   >
                     Disable soft limits ($20=0)
@@ -831,11 +1156,14 @@ export function MachinePanel() {
                           setSoftLimitsEnabling(false);
                         }
                       }}
+                      disabled={lineHeld}
+                      title={heldTitle}
                       style={{
                         fontSize: "9px",
                         padding: "2px 8px",
-                        cursor: "pointer",
-                        background: "var(--accent)",
+                        cursor: lineHeld ? "not-allowed" : "pointer",
+                        opacity: lineHeld ? 0.4 : 1,
+                        background: "var(--accent-strong)",
                         border: "none",
                         color: "#fff",
                         borderRadius: "var(--radius-sm)",
@@ -873,40 +1201,54 @@ export function MachinePanel() {
                 border: "3px solid var(--danger)",
                 borderLeft: "3px solid var(--danger)",
                 background: "rgba(226,74,74,0.08)",
-                color: "var(--danger)",
+                color: "var(--danger-text)",
                 display: "flex",
                 flexDirection: "column",
                 gap: "4px",
               }}
             >
               <span style={{ fontWeight: 600 }}>
-                Laser mode ($32) is off — M4 dynamic power won't work and the laser can fire during
-                travel
+                {powerScaleUnread
+                  ? "The machine sent no usable power scale ($30). Read it again, or set it in Machine Settings."
+                  : "Laser mode ($32) is off. Variable power (M4) won't follow the head's speed, and the laser can fire during travel."}
               </span>
               {!enablingLaserMode ? (
                 <button
+                  disabled={laserModeOff !== null}
+                  title={laserModeOff ?? undefined}
                   onClick={async () => {
+                    const now = useStore.getState(); // not as last drawn
+                    if (now.jobRunning || now.stopOutcome?.phase === "pending") return;
                     setEnablingLaserMode(true);
-                    await machineConnection.enableLaserMode();
+                    // Laser mode is already on when only $30 is missing: read, write nothing.
+                    if (powerScaleUnread) {
+                      await machineConnection.readbackGrblSettings({ laserModeOnly: true });
+                    } else {
+                      await machineConnection.enableLaserMode();
+                    }
                     setEnablingLaserMode(false);
                   }}
                   style={{
                     alignSelf: "flex-start",
-                    fontSize: "9px",
+                    fontSize: "var(--text-xs)",
+                    minHeight: "24px",
                     padding: "2px 8px",
-                    background: "var(--danger)",
+                    background: "var(--danger-strong)",
                     border: "none",
                     borderRadius: "var(--radius-sm)",
                     color: "#fff",
-                    cursor: "pointer",
+                    cursor: laserModeOff !== null ? "not-allowed" : "pointer",
                     fontWeight: 600,
                   }}
                 >
-                  Enable Laser Mode ($32=1)
+                  {powerScaleUnread ? "Read $30 Again" : "Enable Laser Mode ($32=1)"}
                 </button>
               ) : (
-                <span style={{ color: "var(--text-muted)", fontSize: "9px" }}>Sending $32=1…</span>
+                <span style={{ color: "var(--text-muted)", fontSize: "9px" }}>
+                  {powerScaleUnread ? "Reading $30…" : "Sending $32=1…"}
+                </span>
               )}
+              {laserModeOff !== null && <span>{laserModeOff}</span>}
             </div>
           )}
           {machineConnected && grblLaserMode && (
@@ -924,46 +1266,148 @@ export function MachinePanel() {
             </div>
           )}
 
-          {/* Workstream B: work coordinate offset warning */}
-          {machineConnected && (workCoordOffset.x !== 0 || workCoordOffset.y !== 0) && (
+          {/* Workstream B: work coordinate offset warning, and the question about a lost origin */}
+          {machineConnected && (offsetShown || originQuestion !== null || originSettling) && (
             <div
+              ref={originBox}
+              data-testid="origin-box"
               style={{
-                fontSize: "10px",
+                flexShrink: originSettling ? 0 : undefined,
+                overflow: originSettling ? "hidden" : undefined,
+                fontSize: "var(--text-xs)",
                 padding: "5px 8px",
                 borderRadius: "var(--radius-sm)",
                 border: "1px solid rgba(226,160,74,0.3)",
                 background: "rgba(226,160,74,0.06)",
-                color: "var(--accent-warm)",
+                color: "var(--warning)",
                 display: "flex",
                 flexDirection: "column",
                 gap: "3px",
               }}
             >
-              <span>
-                {Number.isFinite(workCoordOffset.x) && Number.isFinite(workCoordOffset.y) ? (
-                  <>
-                    Work origin offset: X{workCoordOffset.x.toFixed(3)} Y
-                    {workCoordOffset.y.toFixed(3)} from machine zero
-                  </>
-                ) : (
-                  "Work origin offset set — the machine hasn't reported how much yet."
+              {(originQuestion !== null || originSettling) && (
+                <div
+                  data-testid="origin-question"
+                  style={{ display: "flex", flexDirection: "column", gap: "3px" }}
+                >
+                  {originSettling ? (
+                    <span role={settledOffset ? undefined : "status"}>
+                      {settledOffset ? OFFSET_GONE : ORIGIN_SETTLED}
+                    </span>
+                  ) : originTaken ? (
+                    <span>{ORIGIN_TAKEN}</span>
+                  ) : (
+                    <>
+                      <span style={{ fontWeight: 600 }}>
+                        {originDoubt(originQuestion, originMemory).what}
+                      </span>
+                      {/* Two lines kept: what to do changes as `$22` is read. */}
+                      <span
+                        style={{
+                          color: "var(--text-secondary)",
+                          lineHeight: "16px",
+                          minHeight: "32px",
+                        }}
+                      >
+                        {originNext}
+                      </span>
+                    </>
+                  )}
+                  <div
+                    style={{
+                      display: settledOffset ? "none" : "flex",
+                      gap: "4px",
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    {/* Always here. Homed, or on a machine that doesn't home, it is hidden and
+                        keeps its place, so that no button beside it ever slides. */}
+                    <OriginButton
+                      label="Home"
+                      motion
+                      hidden={originSettable}
+                      off={originSettling ? ORIGIN_SETTLED : homeOff ? homeTitle : null}
+                      title={homeTitle}
+                      onClick={goHome}
+                    />
+                    <OriginButton
+                      label="Set It Again"
+                      off={setAgainOff}
+                      onClick={() => answerOrigin("setAgain")}
+                    />
+                    <OriginButton
+                      label="Use the Bed Corner"
+                      off={originOff}
+                      onClick={() => answerOrigin("bedCorner")}
+                    />
+                  </div>
+                  {/* Always two lines tall: a jog turns both buttons off for a moment, and the
+                      jog pad below must not move under the pointer. */}
+                  <div
+                    data-testid="origin-note"
+                    style={{
+                      flexShrink: 0,
+                      height: "32px",
+                      lineHeight: "16px",
+                      color: "var(--text-secondary)",
+                      overflow: "hidden",
+                    }}
+                  >
+                    {originNote !== null ? (
+                      <span role={originOff === null ? "alert" : undefined}>{originNote}</span>
+                    ) : originSettling ? null : (
+                      <span>{BED_CORNER_BURNS}</span>
+                    )}
+                  </div>
+                </div>
+              )}
+              {offsetShown && (
+                <span>
+                  {Number.isFinite(workCoordOffset.x) && Number.isFinite(workCoordOffset.y) ? (
+                    <>
+                      Work origin offset: X{workCoordOffset.x.toFixed(3)} Y
+                      {workCoordOffset.y.toFixed(3)} from machine zero
+                    </>
+                  ) : (
+                    "The machine hasn't reported where its work origin is yet."
+                  )}
+                </span>
+              )}
+              {/* What the short reason above START leaves out. */}
+              {offsetShown &&
+                Number.isFinite(workCoordOffset.x) &&
+                Number.isFinite(workCoordOffset.y) && (
+                  <span
+                    data-testid="offset-detail"
+                    style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}
+                  >
+                    {trustUnitsMm
+                      ? "If a job lands off the bed, press Clear offset, set the origin somewhere else, or move or resize the design."
+                      : "These numbers may be in inches, because Kerf hasn't read $13=0 (positions in mm) from the machine. Send $13=0 and then $$ in the console, or press Clear offset."}{" "}
+                    Clear offset doesn't remove an origin stored in the controller (G54).
+                  </span>
                 )}
-              </span>
-              <button
-                onClick={() => machineConnection.send("G92.1")}
-                style={{
-                  alignSelf: "flex-start",
-                  fontSize: "9px",
-                  padding: "2px 6px",
-                  background: "var(--bg-input)",
-                  border: "1px solid var(--border)",
-                  borderRadius: "var(--radius-sm)",
-                  color: "var(--text-muted)",
-                  cursor: "pointer",
-                }}
-              >
-                Clear offset (G92.1)
-              </button>
+              {offsetShown && (
+                <button
+                  onClick={() => machineConnection.send("G92.1")}
+                  disabled={lineHeld}
+                  title={heldTitle}
+                  style={{
+                    alignSelf: "flex-start",
+                    fontSize: "var(--text-xs)",
+                    minHeight: "24px",
+                    padding: "2px 6px",
+                    background: "var(--bg-input)",
+                    border: "1px solid var(--border)",
+                    borderRadius: "var(--radius-sm)",
+                    color: "var(--text-muted)",
+                    cursor: lineHeld ? "not-allowed" : "pointer",
+                    opacity: lineHeld ? 0.4 : 1,
+                  }}
+                >
+                  Clear offset (G92.1)
+                </button>
+              )}
             </div>
           )}
 
@@ -976,7 +1420,7 @@ export function MachinePanel() {
                 borderRadius: "var(--radius-sm)",
                 border: "1px solid rgba(226,74,74,0.35)",
                 background: "rgba(226,74,74,0.06)",
-                color: "var(--danger)",
+                color: "var(--danger-text)",
                 display: "flex",
                 flexDirection: "column",
                 gap: "4px",
@@ -984,8 +1428,8 @@ export function MachinePanel() {
             >
               <span style={{ fontWeight: 600 }}>Bed size unconfirmed</span>
               <span style={{ color: "var(--text-secondary)" }}>
-                Kerf couldn't read the bed size from the machine. Confirm it before jogging or
-                cutting.
+                Check the bed size, and Origin below, before jogging or cutting. The size offered
+                may come from the project you opened.
               </span>
               {!confirmBedOpen ? (
                 <button
@@ -1072,20 +1516,24 @@ export function MachinePanel() {
               max="65535"
               value={grblSValueMax}
               onChange={(e) => setGrblSValueMax(Math.max(1, Number(e.target.value)))}
+              aria-label="Power max ($30)"
+              // Connected, the machine's own $30 is the only right number.
+              readOnly={machineConnected}
+              title={machineConnected ? "While connected, set this in Machine Settings" : undefined}
               style={{
                 width: "60px",
                 background: "var(--bg-input)",
                 border: "1px solid var(--border)",
                 borderRadius: "var(--radius-sm)",
-                color: "var(--text-primary)",
+                color: machineConnected ? "var(--text-secondary)" : "var(--text-primary)",
                 padding: "3px 6px",
                 fontSize: "11px",
                 textAlign: "right",
               }}
             />
             {!machineConnected && (
-              <span style={{ fontSize: "10px", color: "var(--text-muted)", whiteSpace: "nowrap" }}>
-                offline default — connect to read from machine
+              <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>
+                Used until you connect
               </span>
             )}
           </div>
@@ -1151,10 +1599,10 @@ export function MachinePanel() {
                 />
                 <JogButton
                   label="&#x2302;"
-                  onClick={() => machineConnection.home()}
+                  onClick={goHome}
                   title={homeTitle}
-                  accent={grblHoming && machineConnected && !jobRunning}
-                  disabled={!machineConnected || jobRunning || !grblHoming}
+                  accent={!homeOff}
+                  disabled={homeOff}
                 />
                 <JogButton
                   label="&#x25B6;"
@@ -1183,7 +1631,7 @@ export function MachinePanel() {
                       fontSize: "9px",
                       border: `1px solid ${jogStep === s ? "var(--accent)" : "var(--border)"}`,
                       background: jogStep === s ? "rgba(74,144,226,0.15)" : "transparent",
-                      color: jogStep === s ? "var(--accent)" : "var(--text-muted)",
+                      color: jogStep === s ? "var(--accent-text)" : "var(--text-muted)",
                       cursor: "pointer",
                       fontWeight: 600,
                     }}
@@ -1198,31 +1646,35 @@ export function MachinePanel() {
           {/* Action buttons */}
           <div style={{ display: "flex", gap: "4px", flexWrap: "wrap" }}>
             <ActionButton
+              motion
               label="Fire"
               color="var(--accent-warm)"
-              disabled={!machineConnected || machineState !== "idle" || jobRunning}
-              onClick={async () => {
-                const sVal = Math.round((5 / 1000) * useStore.getState().grblSValueMax);
-                // F17 Fix 2.3: three awaited sends. A single 3-line send's pump
-                // stops at the FIRST ok, leaving two unread acks to misattribute
-                // to later commands.
-                await machineConnection.send(`M3 S${sVal}`);
-                await machineConnection.send("G4 P0.5");
-                await machineConnection.send("M5");
-              }}
+              disabled={!machineConnected || machineState !== "idle" || lineHeld || statusStale}
+              title={heldTitle ?? (machineConnected && statusStale ? OFF_STALE : undefined)}
+              onClick={fireTest}
             />
             <ActionButton
+              motion
               label="Home"
-              color="var(--accent)"
-              disabled={!machineConnected || jobRunning || !grblHoming}
+              color="var(--accent-text)"
+              disabled={homeOff}
               title={homeTitle}
-              onClick={() => machineConnection.home()}
+              onClick={goHome}
             />
             <ActionButton
               label="Set Origin"
               color="var(--text-secondary)"
-              disabled={!machineConnected || jobRunning}
-              onClick={() => machineConnection.setOrigin()}
+              disabled={!machineConnected || originSetOff !== null}
+              title={
+                !machineConnected
+                  ? OFF_LINK
+                  : originSetOff === ORIGIN_HOME_FIRST
+                    ? SET_ORIGIN_HOME_FIRST
+                    : (originSetOff ?? undefined)
+              }
+              onClick={() => {
+                if (originSetHeldNow() === null) machineConnection.setOrigin();
+              }}
             />
             <button
               onClick={() =>
@@ -1238,7 +1690,7 @@ export function MachinePanel() {
                   activeTool === "positionLaser"
                     ? "rgba(74,144,226,0.25)"
                     : "rgba(74,144,226,0.08)",
-                color: positionBlocked !== null ? "var(--text-muted)" : "var(--accent)",
+                color: positionBlocked !== null ? "var(--text-muted)" : "var(--accent-text)",
                 fontSize: "10px",
                 fontWeight: 600,
                 cursor: positionBlocked !== null ? "not-allowed" : "pointer",
@@ -1248,6 +1700,34 @@ export function MachinePanel() {
             >
               Position
             </button>
+          </div>
+
+          {/* Why Fire, Home and Set Origin can't be used, a line each where the reasons differ.
+              Always two lines tall, so nothing below it moves. A line alone may wrap into both. */}
+          <div
+            data-testid="machine-off-line"
+            style={{
+              flexShrink: 0,
+              height: "32px",
+              lineHeight: "16px",
+              fontSize: "var(--text-xs)",
+              color: "var(--text-secondary)",
+              overflow: "hidden",
+            }}
+          >
+            {offLines.map((line) => (
+              <div
+                key={line}
+                title={line}
+                style={{
+                  whiteSpace: offLines.length === 1 ? "normal" : "nowrap",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                }}
+              >
+                {line}
+              </div>
+            ))}
           </div>
 
           {/* Start Corner selector */}
@@ -1328,7 +1808,7 @@ export function MachinePanel() {
                 fontWeight: 600,
                 cursor: "pointer",
                 background: gcodeStale ? "rgba(196,165,123,0.15)" : "rgba(74,144,226,0.1)",
-                color: gcodeStale ? "var(--accent-warm)" : "var(--accent)",
+                color: gcodeStale ? "var(--accent-warm)" : "var(--accent-text)",
                 textTransform: "uppercase",
                 opacity: generating ? 0.5 : 1,
               }}
@@ -1445,6 +1925,60 @@ export function MachinePanel() {
   );
 }
 
+/** A button of the origin box: Home, or an answer to the question about the work origin. `off` is
+ *  why it can't be used now. A `hidden` one keeps its place and can't be pressed. */
+function OriginButton({
+  label,
+  off,
+  onClick,
+  title,
+  motion,
+  hidden,
+}: {
+  label: string;
+  off: string | null;
+  onClick: () => void;
+  /** Shown on hover while it can be used. */
+  title?: string;
+  /** Moves the head or fires. */
+  motion?: boolean;
+  hidden?: boolean;
+}) {
+  const enterHeld = useRef(false);
+  return (
+    <button
+      data-motion={motion || undefined}
+      onClick={onClick}
+      // A held Enter clicks again and again. Space clicks once, on its release. The note is
+      // needed because WebKitGTK can mark a first press as a repeat (lib/stopKey).
+      onKeyDown={(e) => {
+        if (e.key !== "Enter") return;
+        if (e.repeat && enterHeld.current) e.preventDefault();
+        enterHeld.current = true;
+      }}
+      onKeyUp={(e) => {
+        if (e.key === "Enter") enterHeld.current = false;
+      }}
+      disabled={hidden || off !== null}
+      title={off ?? title}
+      style={{
+        visibility: hidden ? "hidden" : undefined,
+        fontSize: "var(--text-xs)",
+        minHeight: "24px",
+        padding: "2px 8px",
+        background: "var(--bg-input)",
+        border: "1px solid var(--border)",
+        borderRadius: "var(--radius-sm)",
+        color: "var(--text-primary)",
+        cursor: off !== null ? "not-allowed" : "pointer",
+        opacity: off !== null ? 0.4 : 1,
+      }}
+    >
+      {label}
+    </button>
+  );
+}
+
 function JogButton({
   label,
   onClick,
@@ -1460,6 +1994,7 @@ function JogButton({
 }) {
   return (
     <button
+      data-motion
       onClick={disabled ? undefined : onClick}
       title={title}
       disabled={disabled}
@@ -1472,7 +2007,7 @@ function JogButton({
         background: accent ? "rgba(74,144,226,0.15)" : "var(--bg-input)",
         border: `1px solid ${accent ? "var(--accent)" : "var(--border)"}`,
         borderRadius: "var(--radius-sm)",
-        color: accent ? "var(--accent)" : "var(--text-primary)",
+        color: accent ? "var(--accent-text)" : "var(--text-primary)",
         cursor: disabled ? "not-allowed" : "pointer",
         fontSize: "14px",
         opacity: disabled ? 0.4 : 1,
@@ -1527,7 +2062,7 @@ function StartCornerButton({
         background: isActive ? "rgba(74,144,226,0.15)" : "var(--bg-input)",
         fontSize: 0,
         transition: "background 100ms ease, border-color 100ms ease",
-        color: isActive ? "var(--accent)" : "var(--text-muted)",
+        color: isActive ? "var(--accent-text)" : "var(--text-muted)",
       }}
       onMouseEnter={(e) => {
         if (!isActive) {
@@ -1565,15 +2100,19 @@ function ActionButton({
   onClick,
   disabled,
   title,
+  motion,
 }: {
   label: string;
   color: string;
   onClick: () => void;
   disabled?: boolean;
   title?: string;
+  /** Moves the head or fires. */
+  motion?: boolean;
 }) {
   return (
     <button
+      data-motion={motion || undefined}
       onClick={onClick}
       disabled={disabled}
       title={title}

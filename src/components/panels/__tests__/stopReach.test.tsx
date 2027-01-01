@@ -15,7 +15,7 @@ const h = vi.hoisted(() => ({ Null: () => null }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(() => new Promise(() => {})) }));
 vi.mock("pdfjs-dist", () => ({
   GlobalWorkerOptions: {},
-  getDocument: () => ({ promise: new Promise(() => {}) }),
+  getDocument: () => ({ promise: new Promise(() => {}), destroy: () => Promise.resolve() }),
 }));
 vi.mock("../../../lib/machine/operatorStop", () => ({
   operatorStop: vi.fn(() => Promise.resolve()),

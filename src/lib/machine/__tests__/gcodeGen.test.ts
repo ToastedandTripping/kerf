@@ -911,14 +911,7 @@ describe("WS2 — generateGcode layer ordering", () => {
       .getState()
       .consoleLines.filter((l) => l.type === "warning")
       .map((l) => l.text);
-    const hasRiskyWarn = warnings.some(
-      (t) =>
-        t.toLowerCase().includes("cut") ||
-        t.toLowerCase().includes("freed") ||
-        t.toLowerCase().includes("engrave") ||
-        t.toLowerCase().includes("line")
-    );
-    expect(hasRiskyWarn).toBe(true);
+    expect(warnings.filter((t) => t.includes("fires before an Engrave"))).toHaveLength(1);
   });
 
   it("risky warning does NOT fire when engrave is above cut (default safe order)", async () => {
@@ -1426,36 +1419,56 @@ describe("Text auto-conversion at G-code generation", () => {
     expect(layer.power).toBe(80);
   });
 
-  it("adds a warning and skips when font fails to load", async () => {
-    const textObj: DesignObject = {
-      id: "txt-fail",
-      type: "text",
-      name: "Bad Font",
-      transform: { x: 0, y: 0, width: 50, height: 12, rotation: 0, scaleX: 1, scaleY: 1 },
-      layerIndex: 0,
-      visible: true,
-      locked: false,
-      fill: null,
-      stroke: "#ffffff",
-      strokeWidth: 0,
-      opacity: 1,
-      text: "X",
-      fontSize: 10,
-      fontFamily: "sans-serif",
-    };
+  describe("text whose font fails to load", () => {
+    function badText(layerIndex = 0): DesignObject {
+      return {
+        ...makeRect("txt-fail", 0, 0, 50, 12),
+        type: "text",
+        name: "Bad Font",
+        layerIndex,
+        text: "X",
+        fontSize: 10,
+        fontFamily: "sans-serif",
+      };
+    }
 
-    mockTextObjectToPaths.mockRejectedValue(new Error("Font load failed"));
-    mockRustEngine();
+    beforeEach(() => {
+      mockTextObjectToPaths.mockRejectedValue(new Error("Font load failed"));
+      mockRustEngine();
+      useStore.getState().addObject(makeRect("border", 0, 0, 60, 20));
+    });
 
-    useStore.getState().addObject(textObj);
-    await generateGcode();
+    it("refuses the job and names the text", async () => {
+      useStore.getState().addObject(badText());
+      await expect(generateGcode()).rejects.toThrow(/Text "Bad Font".*font failed to load/);
+      expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "generate_gcode")).toHaveLength(0);
+    });
 
-    // Warning was surfaced in console
-    const store = useStore.getState();
-    const fontWarnings = store.consoleLines.filter(
-      (l) => typeof l === "object" && "text" in l && l.text.includes("font failed to load")
-    );
-    expect(fontWarnings).toHaveLength(1);
+    it("refuses the job when the text is inside a group", async () => {
+      const group: DesignObject = {
+        ...makeRect("g", 0, 0, 60, 20),
+        type: "group",
+        children: [badText()],
+      };
+      useStore.getState().addObject(group);
+      await expect(generateGcode()).rejects.toThrow(/Text "Bad Font"/);
+    });
+
+    it.each([
+      ["hidden", { visible: false }],
+      ["output off", { output: false }],
+    ])("does not block the job when its layer is %s", async (_, off) => {
+      useStore.getState().updateLayer(1, off);
+      useStore.getState().addObject(badText(1));
+      await generateGcode();
+      expect(sentCutObjects().map((o) => o.id)).toEqual(["border"]);
+    });
+
+    it("does not block the job when the text itself is hidden", async () => {
+      useStore.getState().addObject({ ...badText(), visible: false });
+      await generateGcode();
+      expect(sentCutObjects().map((o) => o.id)).toEqual(["border"]);
+    });
   });
 
   it("passes scanMotion metadata on valid machine acceleration and rapid rates", async () => {
@@ -1746,5 +1759,195 @@ describe("E1a — Fill+Line sharp rectangle is filled and outlined; no fillLine 
     const modes = sent.map((o) => (o.layer as { mode: string }).mode);
     expect(modes).toContain("line");
     expect(modes).not.toContain("fillLine");
+  });
+});
+
+describe("K7: shapes too small for the kerf", () => {
+  const WORDS = /kerf set there/;
+  const cutPos = DEFAULT_LAYERS.findIndex((l) => l.name === "Cut");
+  const cutIndex = DEFAULT_LAYERS[cutPos].index;
+
+  function seed(objects: DesignObject[], cut: Partial<Layer>) {
+    mockInvoke.mockReset();
+    mockRustEngine();
+    useStore.setState({
+      objects,
+      objectsById: new Map(objects.map((o) => [o.id, o])),
+      consoleLines: [],
+      layers: DEFAULT_LAYERS.map((l, i) => (i === cutPos ? { ...l, ...cut } : l)),
+    });
+  }
+
+  const onCut = (id: string, w: number, h: number): DesignObject => ({
+    ...makeRect(id, 10, 10, w, h),
+    layerIndex: cutIndex,
+  });
+
+  /** A closed or open path through these points. */
+  const pathOnCut = (id: string, pts: Array<[number, number]>, closed: boolean): DesignObject => ({
+    ...onCut(id, 10, 10),
+    type: "path",
+    points: pts.map(([x, y]) => ({ x, y })),
+    closed,
+  });
+
+  const warnings = () =>
+    useStore
+      .getState()
+      .consoleLines.filter((l) => WORDS.test(l.text))
+      .map((l) => [l.type, l.text]);
+
+  it("a 0.1 mm hole at 0.15 Inside warns, and is asked for exactly as before", async () => {
+    seed([onCut("hole", 0.1, 0.1)], { kerfOffset: -0.075 });
+    await generateGcode();
+    expect(warnings()).toEqual([
+      [
+        "warning",
+        "1 shape on Cut is 0.1 mm wide, too small for the 0.15 mm kerf set there. " +
+          "Its edges crossed over, so they will be cut 0.05 mm apart. " +
+          "With a cut 0.15 mm wide, it comes out 0.2 mm wide.",
+      ],
+    ]);
+    // Turned inside out, as it always was: each corner lands past its opposite.
+    const [hole] = sentCutObjects();
+    const paths = hole.paths as Array<{ points: Array<{ x: number; y: number }> }>;
+    expect(paths).toHaveLength(1);
+    const expected = [
+      [10.075, 10.075],
+      [10.025, 10.075],
+      [10.025, 10.025],
+      [10.075, 10.025],
+    ];
+    expect(paths[0].points).toHaveLength(4);
+    paths[0].points.forEach((p, i) => {
+      expect(p.x).toBeCloseTo(expected[i][0], 9);
+      expect(p.y).toBeCloseTo(expected[i][1], 9);
+    });
+  });
+
+  it("says it once for each size on a layer", async () => {
+    const objects = [onCut("a", 0.1, 5), onCut("b", 5, 0.1), onCut("c", 5, 0.05), onCut("d", 5, 5)];
+    seed(objects, { kerfOffset: -0.075 });
+    await generateGcode();
+    expect(warnings()).toEqual([
+      [
+        "warning",
+        "2 shapes on Cut are 0.1 mm wide, too small for the 0.15 mm kerf set there. " +
+          "Their edges crossed over, so they will be cut 0.05 mm apart. " +
+          "With a cut 0.15 mm wide, each one comes out 0.2 mm wide.",
+      ],
+      [
+        "warning",
+        "1 shape on Cut is 0.05 mm wide, too small for the 0.15 mm kerf set there. " +
+          "Its edges crossed over, so they will be cut 0.1 mm apart. " +
+          "With a cut 0.15 mm wide, it comes out 0.25 mm wide.",
+      ],
+    ]);
+  });
+
+  // The slot's two long edges, as they are sent: 0.15 more is what comes out.
+  it.each([
+    [0.1, -0.075, 0.05, 1],
+    [0.15, -0.075, 0, 0],
+    [0.2, -0.075, 0.05, 0],
+    [0.1, 0.075, 0.25, 0],
+    [0.15, 0.075, 0.3, 0],
+    [0.2, 0.075, 0.35, 0],
+  ])("a %s mm slot at %s is cut %s apart, with %s warnings", async (width, kerf, apart, count) => {
+    seed([onCut("slot", 5, width)], { kerfOffset: kerf });
+    await generateGcode();
+    const [slot] = sentCutObjects();
+    const [{ points }] = slot.paths as Array<{ points: Array<{ x: number; y: number }> }>;
+    expect(Math.abs(points[2].y - points[1].y)).toBeCloseTo(apart, 9);
+    expect(warnings()).toHaveLength(count);
+  });
+
+  it("says so when the engine will find nothing left to cut", async () => {
+    seed([onCut("hole", 0.15, 0.15)], { kerfOffset: -0.075 });
+    await generateGcode();
+    expect(warnings()).toEqual([
+      [
+        "warning",
+        "1 shape on Cut is too small for the 0.15 mm kerf set there. " +
+          "Almost nothing is left of its outline once the kerf is taken off, so Kerf won't cut it.",
+      ],
+    ]);
+  });
+
+  it.each([
+    ["a lead-in", { leadIn: 2, leadOut: 0 }, "The lead-in set"],
+    ["a lead-out", { leadIn: 0, leadOut: 2 }, "The lead-out set"],
+    ["both", { leadIn: 2, leadOut: 2 }, "The lead-in and lead-out set"],
+  ])("does not say that nothing burns when the layer has %s", async (_name, leads, which) => {
+    seed([onCut("hole", 0.14, 0.14)], { kerfOffset: -0.075, ...leads });
+    await generateGcode();
+    expect(warnings()).toEqual([
+      [
+        "warning",
+        "1 shape on Cut is too small for the 0.15 mm kerf set there. " +
+          "Almost nothing is left of its outline once the kerf is taken off, so Kerf won't cut " +
+          `that outline. ${which} there may still burn beside it.`,
+      ],
+    ]);
+  });
+
+  it("gives no size for a shape that is not a rectangle", async () => {
+    const wedge: Array<[number, number]> = [
+      [10, 10],
+      [15, 10],
+      [10, 10.1],
+    ];
+    seed([pathOnCut("wedge", wedge, true)], { kerfOffset: -0.075 });
+    await generateGcode();
+    expect(warnings()).toEqual([
+      [
+        "warning",
+        "1 shape on Cut is too small for the 0.15 mm kerf set there. " +
+          "Its edges crossed over, so it comes out wider than drawn.",
+      ],
+    ]);
+  });
+
+  it("measures a thin slot drawn at an angle across its width", async () => {
+    // 10 mm long at 45 degrees, 0.1 mm across.
+    const a = 10 / Math.SQRT2;
+    const t = 0.1 / Math.SQRT2;
+    const slot: Array<[number, number]> = [
+      [0, 0],
+      [a, a],
+      [a - t, a + t],
+      [-t, t],
+    ];
+    seed([pathOnCut("slot", slot, true)], { kerfOffset: -0.075 });
+    await generateGcode();
+    expect(warnings()).toHaveLength(1);
+  });
+
+  it.each([
+    ["Outside", [onCut("hole", 0.1, 0.1)], { kerfOffset: 0.075 }],
+    ["Off", [onCut("hole", 0.1, 0.1)], { kerfOffset: 0 }],
+    ["a shape wider than the kerf", [onCut("hole", 0.2, 0.2)], { kerfOffset: -0.075 }],
+    ["a slot exactly the kerf wide", [onCut("slot", 5, 0.15)], { kerfOffset: -0.075 }],
+    ["a fill layer", [onCut("hole", 0.1, 0.1)], { kerfOffset: -0.075, mode: "fill" as const }],
+    ["a layer that is not sent", [onCut("hole", 0.1, 0.1)], { kerfOffset: -0.075, output: false }],
+    ["a hidden shape", [{ ...onCut("hole", 0.1, 0.1), visible: false }], { kerfOffset: -0.075 }],
+  ])("says nothing for %s", async (_name, objects, cut) => {
+    seed(objects, cut);
+    await generateGcode();
+    expect(warnings()).toEqual([]);
+  });
+
+  it.each([-0.075, 0.075])("K8: an open line is untouched at %s", async (kerfOffset) => {
+    const line: Array<[number, number]> = [
+      [10, 10],
+      [20, 10],
+      [20, 10.1],
+    ];
+    seed([pathOnCut("open", line, false)], { kerfOffset });
+    await generateGcode();
+    expect(sentCutObjects()[0].paths).toEqual([
+      { points: line.map(([x, y]) => ({ x, y })), closed: false },
+    ]);
+    expect(warnings()).toEqual([]);
   });
 });

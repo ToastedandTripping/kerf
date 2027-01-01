@@ -1,9 +1,10 @@
 /**
  * START, FRAME and RESUME move the head. A mouse click on one counts only if its mousedown came
  * while the button was already available, and only as a single click: a press that began before the
- * button enabled, and the second click of a double click, do nothing. A keyboard or assistive click
- * (detail 0) always counts. STOP and PAUSE use no guard, and a press that began on PAUSE pauses
- * even if it is released on RESUME (JobActionBar).
+ * button enabled, and the second click of a double click, do nothing. Only the primary button's
+ * mousedown is noted. A keyboard or assistive click (detail 0) always counts. STOP and PAUSE use no
+ * guard, and a press that began on PAUSE pauses even if it is released on RESUME
+ * (usePauseResumePress).
  */
 import { useLayoutEffect, useRef, type MouseEvent } from "react";
 
@@ -18,8 +19,8 @@ export function usePressGuard(available: boolean) {
 
   return {
     /** React does not call this on a disabled button. */
-    onMouseDown: () => {
-      pressedIn.current = period.current;
+    onMouseDown: (e: MouseEvent) => {
+      if (e.button === 0) pressedIn.current = period.current;
     },
     accepts: (e: MouseEvent) => {
       const began = pressedIn.current;

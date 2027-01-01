@@ -144,7 +144,7 @@
 
   // Surfaces the store opens: [name, openDialogs key, what to set first].
   var STORE_SURFACES = [
-    ["Settings", "settings"],
+    ["Preferences", "settings"],
     ["GRBL settings", "grbl"],
     ["Project notes", "notes"],
     ["QR code", "qr"],
@@ -193,6 +193,8 @@
 
   async function openPowerCurve() {
     var useStore = await store();
+    // The curve is offered only on a layer that holds a picture.
+    selectImage(useStore);
     var layer = useStore.getState().layers[0];
     useStore.getState().updateLayer(layer.index, { mode: "fill" });
     await wait(100);

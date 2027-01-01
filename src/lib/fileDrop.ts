@@ -1,27 +1,10 @@
 import { useEffect, useState } from "react";
 import { useStore } from "../app/store";
 import { detectImageDpi } from "./fileOps/imageImport";
+import { isBusy, queueImports, warn } from "./importQueue";
 
 const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "bmp", "gif", "webp"]);
 const OTHER_EXTENSIONS = new Set(["svg", "dxf", "pdf"]);
-
-/** True while the machine may be moving, so nothing may come between the
- *  operator and STOP. */
-const isBusy = (s: ReturnType<typeof useStore.getState>): boolean =>
-  s.jobRunning ||
-  s.motionPending ||
-  s.machineState === "run" ||
-  s.machineState === "hold" ||
-  s.machineState === "door";
-
-const machineBusy = (): boolean => isBusy(useStore.getState());
-
-/** The status line clears itself, so the console keeps the sentence. */
-function warn(message: string): void {
-  const store = useStore.getState();
-  store.addConsoleLine(message, "warning");
-  store.setStatusMessage(message);
-}
 
 function refuseImport(name: string): void {
   warn(`Kerf can't import while the machine is running. Drop ${name} again when it stops.`);
@@ -59,59 +42,69 @@ const extensionOf = (file: File): string => file.name.split(".").pop()?.toLowerC
 const canImport = (file: File): boolean =>
   IMAGE_EXTENSIONS.has(extensionOf(file)) || OTHER_EXTENSIONS.has(extensionOf(file));
 
-// The window is handed only a drawing's text, so the drop keeps its name, and
-// the names of the files dropped with it.
-let lastDrawing: { text: string; name: string; others: readonly string[] } | null = null;
-
-const NO_FILES: readonly string[] = [];
+// The window is handed only a drawing's text, so the drop keeps its name.
+let lastDrawing: { text: string; name: string } | null = null;
 
 export const droppedName = (text: string | null): string | null =>
   lastDrawing && lastDrawing.text === text ? lastDrawing.name : null;
 
 /** Called as the window closes, so the same drawing opened later by another
- *  road shows no name and no left-out files from an old drop. */
+ *  road shows no name from an old drop. */
 export function forgetDropped(text: string | null): void {
   if (lastDrawing && lastDrawing.text === text) lastDrawing = null;
 }
 
-/** The files left out of the drop that brought this drawing. */
-export const droppedOthers = (text: string | null): readonly string[] =>
-  lastDrawing && lastDrawing.text === text ? lastDrawing.others : NO_FILES;
-
 export function handleFileDrop(files: FileList) {
   if (files.length === 0) return;
   const dropped = Array.from(files);
-  if (machineBusy()) {
-    for (const file of dropped) refuseImport(file.name);
-    return;
-  }
-
-  // Each import window holds one file, so a second would replace the first.
-  const file = dropped.find(canImport);
-  if (!file) {
+  const readable = dropped.filter(canImport);
+  const unknown = dropped.filter((f) => !canImport(f)).map((f) => f.name);
+  if (readable.length === 0) {
     warn(
       dropped.length === 1
         ? `Unsupported file type: .${extensionOf(dropped[0])}`
-        : `Nothing was imported. Kerf can't read ${dropped.map((f) => f.name).join(", ")}.`
+        : `Nothing was imported. Kerf can't read ${unknown.join(", ")}.`
     );
     return;
   }
-  const others = dropped.filter((f) => f !== file).map((f) => f.name);
-  const ext = extensionOf(file);
-  if (IMAGE_EXTENSIONS.has(ext)) {
-    void importDroppedImage(file, ext);
-  } else if (ext === "pdf") {
-    importDroppedPdf(file);
-  } else {
-    importDroppedDrawing(file, others);
+  if (unknown.length > 0) {
+    warn(`Left out: ${unknown.join(", ")}. Kerf can't read that kind of file.`);
   }
+  queueImports(readable, openDropped);
+}
 
-  if (others.length > 0) {
-    const left = `${others.length} ${others.length === 1 ? "file was" : "files were"} left out`;
-    warn(
-      `${left} (${others.join(", ")}): Kerf imports one at a time. Only ${file.name} was taken.`
-    );
+/** Opens the window for one file, or says that the file could not be read. */
+async function openDropped(file: File): Promise<boolean> {
+  const ext = extensionOf(file);
+  const isImage = IMAGE_EXTENSIONS.has(ext);
+  try {
+    if (isImage) await importDroppedImage(file, ext);
+    else if (ext === "pdf") await importDroppedPdf(file);
+    else await importDroppedDrawing(file);
+    return true;
+  } catch (error) {
+    console.error(error);
+    warn(`Couldn't read ${file.name}. The ${isImage ? "image" : "file"} may be damaged.`);
+    return false;
   }
+}
+
+function readFile<T>(start: (reader: FileReader) => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as T);
+    reader.onerror = () => reject(reader.error ?? new Error("the file could not be read"));
+    start(reader);
+  });
+}
+
+function decodeImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("the image could not be decoded"));
+    img.src = src;
+  });
 }
 
 async function importDroppedImage(file: File, ext: string) {
@@ -123,46 +116,22 @@ async function importDroppedImage(file: File, ext: string) {
   } catch {
     dpi = undefined; // metadata is best-effort; the dialog falls back to "300 (assumed)"
   }
-  const reader = new FileReader();
-  reader.onload = () => {
-    const base64 = reader.result as string;
-    const img = new Image();
-    img.onload = () => {
-      import("../app/App")
-        .then(({ openImageImport }) => {
-          openImageImport(base64, file.name, img.width, img.height, undefined, undefined, dpi);
-        })
-        .catch(console.error);
-    };
-    img.src = base64;
-  };
-  reader.readAsDataURL(file);
+  const base64 = await readFile<string>((reader) => reader.readAsDataURL(file));
+  const img = await decodeImage(base64);
+  const { openImageImport } = await import("../app/App");
+  openImageImport(base64, file.name, img.width, img.height, undefined, undefined, dpi);
 }
 
 /** SVG and DXF share one window, which tells them apart from the text. */
-function importDroppedDrawing(file: File, others: readonly string[]) {
-  const reader = new FileReader();
-  reader.onload = () => {
-    const svgContent = reader.result as string;
-    lastDrawing = { text: svgContent, name: file.name, others };
-    import("../app/App")
-      .then(({ openSvgImport }) => {
-        openSvgImport(svgContent);
-      })
-      .catch(console.error);
-  };
-  reader.readAsText(file);
+async function importDroppedDrawing(file: File) {
+  const svgContent = await readFile<string>((reader) => reader.readAsText(file));
+  lastDrawing = { text: svgContent, name: file.name };
+  const { openSvgImport } = await import("../app/App");
+  openSvgImport(svgContent);
 }
 
-function importDroppedPdf(file: File) {
-  const reader = new FileReader();
-  reader.onload = () => {
-    const arrayBuffer = reader.result as ArrayBuffer;
-    import("../app/App")
-      .then(({ openPdfImport }) => {
-        openPdfImport(arrayBuffer, file.name);
-      })
-      .catch(console.error);
-  };
-  reader.readAsArrayBuffer(file);
+async function importDroppedPdf(file: File) {
+  const data = await readFile<ArrayBuffer>((reader) => reader.readAsArrayBuffer(file));
+  const { openPdfImport } = await import("../app/App");
+  openPdfImport(data, file.name);
 }

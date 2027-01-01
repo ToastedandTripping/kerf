@@ -157,7 +157,7 @@ function byStore(name: string, element: () => ReactElement): () => Promise<Mount
 
 export const SURFACES: Surface[] = [
   {
-    name: "Settings",
+    name: "Preferences",
     file: "components/panels/SettingsDialog.tsx",
     closesOnEscape: true,
     mount: byProps((onClose) => <SettingsDialog open onClose={onClose} />),
@@ -165,7 +165,7 @@ export const SURFACES: Surface[] = [
   {
     name: "GRBL settings",
     file: "components/panels/GrblSettingsDialog.tsx",
-    closesOnEscape: false,
+    closesOnEscape: true,
     mount: byProps((onClose) => <GrblSettingsDialog open onClose={onClose} />),
   },
   {

@@ -1,6 +1,6 @@
 [package]
 name = "kerf"
-version = "0.8.33"
+version = "0.8.34"
 edition = "2021"
 
 [lib]
@@ -40,6 +40,10 @@ tiny-skia = "=0.12.0"
 # exact-pin reason unrecorded; verify the RAII sleep-inhibitor still holds
 # for a full job (and releases on drop) on each target OS before bumping.
 keepawake = "=0.6.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Already in the tree through tauri. window_fit.rs asks GTK for the window's size.
+gtk = "0.18"
 
 [dev-dependencies]
 # Used only by #[cfg(test)] round-trip assertions in gcode_gen and image_gcode_gen.

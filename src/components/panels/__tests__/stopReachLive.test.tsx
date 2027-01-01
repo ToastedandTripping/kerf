@@ -18,7 +18,7 @@ vi.mock("@tauri-apps/api/core", () => {
 });
 vi.mock("pdfjs-dist", () => ({
   GlobalWorkerOptions: {},
-  getDocument: () => ({ promise: new Promise(() => {}) }),
+  getDocument: () => ({ promise: new Promise(() => {}), destroy: () => Promise.resolve() }),
 }));
 
 // App's heavy children, for the recovery-prompt entry. JobActionBar stays real.
@@ -169,7 +169,7 @@ afterEach(async () => {
 
 const cases = [
   { name: "no modal", surface: null },
-  ...["Settings", "Onboarding", "Recovery prompt"].map((name) => ({
+  ...["Preferences", "Onboarding", "Recovery prompt"].map((name) => ({
     name,
     surface: SURFACES.find((s) => s.name === name)!,
   })),

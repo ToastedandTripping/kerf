@@ -10,6 +10,16 @@ import {
   type RowChoice,
 } from "./importLayers";
 import { PREVIEW_INK, showsOnPaper } from "./importPreview";
+import {
+  CURVE_TOLERANCE,
+  compose,
+  ellipsePoints,
+  placePoint,
+  splinePoints,
+  stretchOf,
+  type Curve,
+  type Matrix,
+} from "./dxfCurves";
 
 /** Opens the import window on a DXF. Nothing is added until it is accepted. */
 export function importDxfDirect(content: string) {
@@ -29,7 +39,8 @@ function bulgeToArcPoints(
   y1: number,
   x2: number,
   y2: number,
-  bulge: number
+  bulge: number,
+  tolerance: number
 ): Array<{ x: number; y: number }> {
   if (Math.abs(bulge) < 1e-10) return [{ x: x2, y: y2 }];
 
@@ -59,7 +70,6 @@ function bulgeToArcPoints(
   if (bulge < 0) sweep = -Math.abs(alpha);
 
   // Adaptive step count: same chord-deviation formula as svgImport
-  const tolerance = 0.05;
   const thetaPerSeg = 2 * Math.acos(Math.max(-1, Math.min(1, 1 - tolerance / r)));
   const steps = Math.max(4, Math.min(360, Math.ceil(Math.abs(sweep) / thetaPerSeg)));
 
@@ -75,11 +85,16 @@ type Point = { x: number; y: number };
 
 /** Vertices and their bulges to the points that are cut. LWPOLYLINE and
  *  POLYLINE both come through here. */
-function expandPolyline(pts: Point[], bulges: number[], closed: boolean): Point[] {
+function expandPolyline(
+  pts: Point[],
+  bulges: number[],
+  closed: boolean,
+  tolerance: number
+): Point[] {
   const expanded: Point[] = [pts[0]];
   for (let vi = 0; vi < pts.length - 1; vi++) {
-    const b = bulges[vi] ?? 0;
-    const arcPts = bulgeToArcPoints(pts[vi].x, pts[vi].y, pts[vi + 1].x, pts[vi + 1].y, b);
+    const [p, q] = [pts[vi], pts[vi + 1]];
+    const arcPts = bulgeToArcPoints(p.x, p.y, q.x, q.y, bulges[vi] ?? 0, tolerance);
     expanded.push(...arcPts);
   }
   if (closed && pts.length > 0) {
@@ -89,7 +104,8 @@ function expandPolyline(pts: Point[], bulges: number[], closed: boolean): Point[
       pts[pts.length - 1].y,
       pts[0].x,
       pts[0].y,
-      lastBulge
+      lastBulge,
+      tolerance
     );
     // Don't add the closing point (it's the same as pts[0])
     expanded.push(...arcPts.slice(0, -1));
@@ -116,10 +132,10 @@ const numberAt = (entity: Entity, code: number, fallback: number): number => {
 
 const flagsAt = (entity: Entity, code: number): number => parseInt(last(entity, code) ?? "0") || 0;
 
-/** The entities of the ENTITIES section. `ended` is false for a file cut short. */
-function readEntities(lines: string[]): { entities: Entity[]; ended: boolean } {
+/** The entities of the section named on line `start`. `ended` is false for a
+ *  file cut short, or one without the section. */
+function readSection(lines: string[], start: number): { entities: Entity[]; ended: boolean } {
   const entities: Entity[] = [];
-  const start = lines.findIndex((line, i) => line === "ENTITIES" && lines[i - 1] === "2");
   if (start < 0) return { entities, ended: false };
   for (let i = start + 1; i < lines.length - 1; i += 2) {
     const code = parseInt(lines[i]);
@@ -129,6 +145,37 @@ function readEntities(lines: string[]): { entities: Entity[]; ended: boolean } {
     else if (value) entities.push({ type: value, pairs: [] });
   }
   return { entities, ended: false };
+}
+
+/** Shapes drawn once and placed by INSERT. */
+interface Block {
+  /** The point of the block that lands on the insertion point, unscaled. */
+  base: Point;
+  /** Drawn in another file, which Kerf does not open. */
+  external: boolean;
+  entities: Entity[];
+}
+
+/** The BLOCKS section, by name. DXF names ignore case. */
+function readBlocks(lines: string[]): Map<string, Block> {
+  const blocks = new Map<string, Block>();
+  // A layer may be called BLOCKS too, so the line before has to open a section.
+  const start = lines.findIndex(
+    (line, i) => line === "BLOCKS" && lines[i - 1] === "2" && lines[i - 2] === "SECTION"
+  );
+  let open: Block | null = null;
+  for (const entity of readSection(lines, start).entities) {
+    if (entity.type === "BLOCK") {
+      open = {
+        base: { x: numberAt(entity, 10, 0), y: numberAt(entity, 20, 0) },
+        external: (flagsAt(entity, 70) & (4 | 8)) !== 0,
+        entities: [],
+      };
+      blocks.set((last(entity, 2) ?? "").toLowerCase(), open);
+    } else if (entity.type === "ENDBLK") open = null;
+    else open?.entities.push(entity);
+  }
+  return blocks;
 }
 
 interface Extents {
@@ -229,12 +276,13 @@ const colourWord = (colour: number | null): string =>
 const colourHex = (colour: number | null): string | null =>
   colour === null ? null : (ACI[colour - 1]?.[1] ?? null);
 
-/** Which way a shape faces (codes 210, 220, 230), allowing for rounding noise. */
+/** Which way a shape faces (codes 210, 220, 230), allowing for rounding noise.
+ *  LibreCAD writes 0, 0, 0 on a SPLINE: no direction, the same as none stated. */
 function facing(entity: Entity): "up" | "down" | "tilted" {
   const near = (a: number, b: number) => Math.abs(a - b) <= 1e-6;
   if (!near(numberAt(entity, 210, 0), 0) || !near(numberAt(entity, 220, 0), 0)) return "tilted";
   const z = numberAt(entity, 230, 1);
-  if (near(z, 1)) return "up";
+  if (near(z, 1) || near(z, 0)) return "up";
   return near(z, -1) ? "down" : "tilted";
 }
 
@@ -277,8 +325,19 @@ interface Built {
   closed: boolean;
 }
 
-/** LINE, CIRCLE, ARC and LWPOLYLINE. Null geometry is a shape Kerf can't read. */
-function buildSimple(entity: Entity, scale: number, down: boolean): Built | null {
+const buildCurve = (label: string, curve: Curve | null): Built => ({
+  label,
+  geometry: curve && pathThrough(curve.points, curve.closed, false),
+  closed: !!curve?.closed,
+});
+
+/** Every shape but POLYLINE. Null geometry is a shape Kerf can't read. */
+function buildSimple(
+  entity: Entity,
+  scale: number,
+  down: boolean,
+  tolerance: number
+): Built | null {
   const at = (code: number, fallback = 0) => numberAt(entity, code, fallback) * scale;
   switch (entity.type) {
     case "LINE": {
@@ -348,8 +407,39 @@ function buildSimple(entity: Entity, scale: number, down: boolean): Built | null
       bulges.push(pendingBulge);
       const closed = (flagsAt(entity, 70) & 1) === 1;
       const ok = pts.length >= 2 && allFinite(bulges) && allFinite(pts.flatMap((p) => [p.x, p.y]));
-      const geometry = ok ? pathThrough(expandPolyline(pts, bulges, closed), closed, down) : null;
+      const geometry = ok
+        ? pathThrough(expandPolyline(pts, bulges, closed, tolerance), closed, down)
+        : null;
       return { label: "Polyline", geometry, closed };
+    }
+    case "ELLIPSE": {
+      const centre = { x: at(10), y: at(20) };
+      const major = { x: at(11), y: at(21) };
+      // Stored in world coordinates, so facing down turns the direction of
+      // travel round and moves nothing.
+      const across = numberAt(entity, 40, NaN) * (down ? -1 : 1);
+      const minor = { x: -major.y * across, y: major.x * across };
+      const start = numberAt(entity, 41, 0);
+      const end = numberAt(entity, 42, 2 * Math.PI);
+      const shape = { centre, major, minor, start, end };
+      return buildCurve("Ellipse", ellipsePoints(shape, tolerance));
+    }
+    case "SPLINE": {
+      // World coordinates as well, so facing down changes nothing at all.
+      const control: Point[] = [];
+      const knots: number[] = [];
+      const weights: number[] = [];
+      for (const [code, value] of entity.pairs) {
+        if (code === 10) control.push({ x: parseFloat(value) * scale, y: NaN });
+        else if (code === 20 && control.length > 0) {
+          control[control.length - 1].y = parseFloat(value) * scale;
+        } else if (code === 40) knots.push(parseFloat(value));
+        else if (code === 41) weights.push(parseFloat(value));
+      }
+      const degree = numberAt(entity, 71, NaN);
+      const statedClosed = (flagsAt(entity, 70) & 1) === 1;
+      const shape = { degree, knots, control, weights, statedClosed };
+      return buildCurve("Spline", splinePoints(shape, tolerance));
     }
     default:
       return null;
@@ -358,7 +448,13 @@ function buildSimple(entity: Entity, scale: number, down: boolean): Built | null
 
 /** A POLYLINE from its own flags and the VERTEX entities after it. The 10/20
  *  pair on the POLYLINE itself is a placeholder. */
-function buildPolyline(entity: Entity, vertices: Entity[], scale: number, down: boolean): Built {
+function buildPolyline(
+  entity: Entity,
+  vertices: Entity[],
+  scale: number,
+  down: boolean,
+  tolerance: number
+): Built {
   const flags = flagsAt(entity, 70);
   const closed = (flags & 1) === 1;
   // Flag 16 marks a spline's frame: a control point, not part of the curve.
@@ -371,83 +467,231 @@ function buildPolyline(entity: Entity, vertices: Entity[], scale: number, down: 
   const ok = pts.length >= 2 && allFinite(bulges) && allFinite(pts.flatMap((p) => [p.x, p.y]));
   // A 3D polyline (flag 8) is stored in world coordinates, like a line.
   const mirrored = down && (flags & 8) === 0;
-  const geometry = ok ? pathThrough(expandPolyline(pts, bulges, closed), closed, mirrored) : null;
+  const geometry = ok
+    ? pathThrough(expandPolyline(pts, bulges, closed, tolerance), closed, mirrored)
+    : null;
   return { label: "Polyline", geometry, closed };
 }
 
-const FACES = new Set(["CIRCLE", "ARC", "LWPOLYLINE", "POLYLINE"]);
+const FACES = new Set(["CIRCLE", "ARC", "LWPOLYLINE", "POLYLINE", "ELLIPSE", "SPLINE"]);
 
 interface DxfShapes {
   outlines: Outline[];
   leftOut: Map<string, number>;
+  /** The drawing uses POLYLINE, in a block or out of one. */
+  hasPolyline: boolean;
 }
 
-function readOutlines(entities: Entity[], table: Map<string, DxfLayer>, scale: number): DxfShapes {
+/** What the shapes of a block take from the INSERT that places it. */
+interface Placing {
+  matrix: Matrix;
+  /** For shapes on layer 0, which means the INSERT's own layer. */
+  layerName: string;
+  /** For shapes coloured "by block". */
+  colour: number;
+  /** A frozen layer hides the whole block. A layer that is only switched off
+   *  hides just the shapes that take it. */
+  frozen: boolean;
+  hidden: boolean;
+  /** The blocks this one sits in, itself included. */
+  chain: Block[];
+}
+
+const MAX_BLOCK_DEPTH = 16;
+const MAX_BLOCK_SHAPES = 20000;
+
+/** Blocks that can't all be drawn. Part of a drawing is worse than none, so
+ *  nothing is imported. The window says "Left out: 1 drawing, because" and then
+ *  the message. */
+class BlocksRefused extends Error {}
+
+/** Where an INSERT puts its block, once for each row and column. */
+function* insertPlaces(
+  insert: Entity,
+  block: Block,
+  scale: number,
+  down: boolean
+): Generator<Matrix> {
+  const sx = numberAt(insert, 41, 1);
+  const sy = numberAt(insert, 42, 1);
+  const turn = (numberAt(insert, 50, 0) * Math.PI) / 180;
+  const [cos, sin] = [Math.cos(turn), Math.sin(turn)];
+  const at = { x: numberAt(insert, 10, 0) * scale, y: numberAt(insert, 20, 0) * scale };
+  const base = { x: block.base.x * scale, y: block.base.y * scale };
+  const stepX = numberAt(insert, 44, 0) * scale;
+  const stepY = numberAt(insert, 45, 0) * scale;
+  const own = { a: cos * sx, b: sin * sx, c: -sin * sy, d: cos * sy, e: 0, f: 0 };
+  const from = placePoint(own, base);
+  // Facing down mirrors left to right, the insertion point included.
+  const side = down ? -1 : 1;
+  const columns = Math.max(1, flagsAt(insert, 70));
+  const rows = Math.max(1, flagsAt(insert, 71));
+  for (let row = 0; row < rows; row++) {
+    for (let column = 0; column < columns; column++) {
+      // The rows and columns turn with the block but do not grow with it.
+      const dx = column * stepX;
+      const dy = row * stepY;
+      const e = at.x + cos * dx - sin * dy - from.x;
+      const f = at.y + sin * dx + cos * dy - from.y;
+      yield { ...own, a: side * own.a, c: side * own.c, e: side * e, f };
+    }
+  }
+}
+
+/** A shape where its block puts it. Null when nothing is left of it. */
+function placeGeometry(geometry: Geometry, matrix: Matrix): Geometry | null {
+  const { type, transform: t, points, closed } = geometry;
+  if (points) {
+    const placed = points.map((p) => placePoint(matrix, p));
+    const bb = pointsBBox(placed);
+    return {
+      type,
+      transform: box(bb.x, bb.y, bb.width, bb.height),
+      points: placed,
+      ...(closed === undefined ? {} : { closed }),
+    };
+  }
+  // A CIRCLE, which stays one unless it is stretched more one way.
+  const radius = t.width / 2;
+  const centre = placePoint(matrix, { x: t.x + radius, y: t.y + radius });
+  const { most, round } = stretchOf(matrix);
+  if (round) {
+    const r = radius * most;
+    return { type, transform: box(centre.x - r, centre.y - r, r * 2, r * 2) };
+  }
+  const shape = {
+    centre,
+    major: { x: matrix.a * radius, y: matrix.b * radius },
+    minor: { x: matrix.c * radius, y: matrix.d * radius },
+    start: 0,
+    end: 2 * Math.PI,
+  };
+  const curve = ellipsePoints(shape, CURVE_TOLERANCE);
+  return curve && pathThrough(curve.points, true, false);
+}
+
+function readOutlines(
+  drawing: Entity[],
+  blocks: Map<string, Block>,
+  table: Map<string, DxfLayer>,
+  scale: number
+): DxfShapes {
   const outlines: Outline[] = [];
   const leftOut = new Map<string, number>();
   const leave = (kind: string) => leftOut.set(kind, (leftOut.get(kind) ?? 0) + 1);
+  let hasPolyline = false;
+  let fromBlocks = 0;
 
-  for (let i = 0; i < entities.length; i++) {
-    const entity = entities[i];
-    const vertices: Entity[] = [];
-    if (entity.type === "POLYLINE") {
-      // Without SEQEND this stops at the first entity that is not a VERTEX.
-      while (entities[i + 1]?.type === "VERTEX") vertices.push(entities[++i]);
-      if (entities[i + 1]?.type === "SEQEND") i++;
-      if (flagsAt(entity, 70) & (16 | 64)) {
-        leave("mesh");
+  const walk = (entities: Entity[], within: Placing | null) => {
+    // A curve is read finer where its block is drawn larger.
+    const tolerance = CURVE_TOLERANCE / (within ? stretchOf(within.matrix).most : 1);
+    for (let i = 0; i < entities.length; i++) {
+      const entity = entities[i];
+      if (within && ++fromBlocks > MAX_BLOCK_SHAPES) {
+        throw new BlocksRefused("its blocks draw too many shapes");
+      }
+      const vertices: Entity[] = [];
+      if (entity.type === "POLYLINE") {
+        hasPolyline = true;
+        // Without SEQEND this stops at the first entity that is not a VERTEX.
+        while (entities[i + 1]?.type === "VERTEX") vertices.push(entities[++i]);
+        if (entities[i + 1]?.type === "SEQEND") i++;
+        if (flagsAt(entity, 70) & (16 | 64)) {
+          leave("mesh");
+          continue;
+        }
+      }
+      // A terminator draws nothing.
+      if (entity.type === "SEQEND") continue;
+
+      const ownLayer = last(entity, 8) ?? "0";
+      const layerName = within && ownLayer === "0" ? within.layerName : ownLayer;
+      // DXF names ignore case.
+      const layer = table.get(layerName.toLowerCase());
+      const own = flagsAt(entity, 62);
+      const byBlock = within !== null && own === 0 && last(entity, 62) !== undefined;
+      // 256 means "by layer", and so does nothing. 0 means "by block", or by
+      // layer outside one. A layer's colour is negative when it is switched off.
+      const stated = own && own !== 256 ? own : (layer?.colour ?? 0);
+      const colour = byBlock ? within.colour : Math.abs(stated);
+      const frozen = !!within?.frozen || (!!layer && (layer.flags & 1) === 1);
+      const hidden = !!within?.hidden || flagsAt(entity, 60) === 1;
+
+      if (entity.type === "INSERT") {
+        const block = blocks.get((last(entity, 2) ?? "").toLowerCase());
+        const face = facing(entity);
+        // A title block belongs to the printed sheet, which has coordinates of
+        // its own. Placed in the drawing it would land on the part.
+        if (!within && flagsAt(entity, 67) === 1) leave("INSERT on the printed sheet");
+        // A block in another file, or in none.
+        else if (!block || block.external) leave("INSERT");
+        else if (face === "tilted") leave("tilted");
+        else {
+          const chain = [...(within?.chain ?? []), block];
+          if (within?.chain.includes(block)) {
+            throw new BlocksRefused("a block in it contains itself");
+          }
+          if (chain.length > MAX_BLOCK_DEPTH) {
+            throw new BlocksRefused("its blocks sit too deep inside each other");
+          }
+          if (block.entities.length === 0) continue;
+          for (const place of insertPlaces(entity, block, scale, face === "down")) {
+            const matrix = within ? compose(within.matrix, place) : place;
+            // Squashed flat, or with numbers that make no place.
+            const area = matrix.a * matrix.d - matrix.b * matrix.c;
+            if (area === 0 || !allFinite(Object.values(matrix))) {
+              leave("unreadable");
+              break;
+            }
+            walk(block.entities, { matrix, layerName, colour, frozen, hidden, chain });
+          }
+        }
         continue;
       }
-    }
-    // A terminator draws nothing.
-    if (entity.type === "SEQEND") continue;
 
-    const face = FACES.has(entity.type) ? facing(entity) : "up";
-    const built =
-      entity.type === "POLYLINE"
-        ? buildPolyline(entity, vertices, scale, face === "down")
-        : buildSimple(entity, scale, face === "down");
-    if (!built) {
-      leave(entity.type);
-      continue;
-    }
-    if (face === "tilted") {
-      leave("tilted");
-      continue;
-    }
-    if (!built.geometry) {
-      leave("unreadable");
-      continue;
-    }
+      const face = FACES.has(entity.type) ? facing(entity) : "up";
+      const built =
+        entity.type === "POLYLINE"
+          ? buildPolyline(entity, vertices, scale, face === "down", tolerance)
+          : buildSimple(entity, scale, face === "down", tolerance);
+      if (!built) {
+        leave(entity.type);
+        continue;
+      }
+      if (face === "tilted") {
+        leave("tilted");
+        continue;
+      }
+      const geometry =
+        within && built.geometry ? placeGeometry(built.geometry, within.matrix) : built.geometry;
+      if (!geometry) {
+        leave("unreadable");
+        continue;
+      }
 
-    const layerName = last(entity, 8) ?? "0";
-    // DXF names ignore case.
-    const layer = table.get(layerName.toLowerCase());
-    const own = flagsAt(entity, 62);
-    // 256 means "by layer", and so does 0 or nothing. A layer's colour is
-    // negative when the layer is switched off.
-    const stated = own && own !== 256 ? own : (layer?.colour ?? 0);
-    outlines.push({
-      obj: {
-        id: generateId(),
-        name: `DXF ${built.label} ${outlines.length + 1}`,
-        layerIndex: 0,
-        visible: true,
-        locked: false,
-        fill: null,
-        stroke: "",
-        strokeWidth: 1,
-        opacity: 1,
-        ...built.geometry,
-      },
-      name: layerName === "0" ? null : layerName,
-      colour: Math.abs(stated) || null,
-      off: !!layer && (layer.colour < 0 || (layer.flags & 1) === 1),
-      hidden: flagsAt(entity, 60) === 1,
-      closed: built.closed,
-    });
-  }
-  return { outlines, leftOut };
+      outlines.push({
+        obj: {
+          id: generateId(),
+          name: `DXF ${built.label} ${outlines.length + 1}`,
+          layerIndex: 0,
+          visible: true,
+          locked: false,
+          fill: null,
+          stroke: "",
+          strokeWidth: 1,
+          opacity: 1,
+          ...geometry,
+        },
+        name: layerName === "0" ? null : layerName,
+        colour: colour || null,
+        off: frozen || (!!layer && layer.colour < 0),
+        hidden,
+        closed: built.closed,
+      });
+    }
+  };
+  walk(drawing, null);
+  return { outlines, leftOut, hasPolyline };
 }
 
 /** The rectangle around every object. A loop, so a very large file cannot
@@ -463,6 +707,8 @@ function around(objects: DesignObject[]): Extents {
   return all;
 }
 
+const sizeOf = (box: Extents) => ({ width: box.maxX - box.minX, height: box.maxY - box.minY });
+
 /** The page holds every shape, to 0.01 mm. */
 const encloses = (page: Extents, { transform: t }: DesignObject): boolean =>
   t.x >= page.minX - 0.01 &&
@@ -474,15 +720,15 @@ const encloses = (page: Extents, { transform: t }: DesignObject): boolean =>
  * DXF is Y-up and the screen is Y-down, so everything is mirrored. A file that
  * uses POLYLINE is mirrored about its stated page, when the page holds every
  * shape. Other files are mirrored about the shapes themselves. It is worked out
- * over every shape, before any row can be left out.
+ * over every shape, before any row can be left out. Returns the page when the
+ * mirror used it: only then do the shapes sit on it as the file drew them.
  */
-function flipUp(outlines: Outline[], page: Extents | null, hasPolyline: boolean): void {
-  if (outlines.length === 0) return;
+function flipUp(outlines: Outline[], page: Extents | null, hasPolyline: boolean): Extents | null {
+  if (outlines.length === 0) return null;
   const objects = outlines.map((o) => o.obj);
   let { minY, maxY } = around(objects);
-  if (hasPolyline && page && objects.every((o) => encloses(page, o))) {
-    ({ minY, maxY } = page);
-  }
+  const used = hasPolyline && page && objects.every((o) => encloses(page, o)) ? page : null;
+  if (used) ({ minY, maxY } = used);
   const flipY = (y: number) => maxY - (y - minY);
 
   for (const obj of objects) {
@@ -498,6 +744,7 @@ function flipUp(outlines: Outline[], page: Extents | null, hasPolyline: boolean)
       obj.transform = { ...t, y: flipY(t.y + t.height) };
     }
   }
+  return used;
 }
 
 /**
@@ -535,6 +782,7 @@ const damagedDxf = (): ImportRead => ({
   leftOut: new Map(),
   clipped: 0,
   page: null,
+  frame: null,
   fonts: [],
   preview: null,
   build: () => [],
@@ -545,6 +793,10 @@ export function readDxf(content: string): ImportRead {
   try {
     return readDxfText(content);
   } catch (error) {
+    if (error instanceof BlocksRefused) {
+      const leftOut = new Map([[`drawing, because ${error.message}`, 1]]);
+      return { ...damagedDxf(), damaged: false, leftOut };
+    }
     // A file this cannot walk must not take the window down with it.
     console.error(error);
     return damagedDxf();
@@ -557,16 +809,18 @@ function readDxfText(content: string): ImportRead {
   // table and the shapes are all read from the same pairs.
   const start = all.findIndex((l) => l !== "");
   const lines = all.slice(Math.max(0, start));
-  const { entities, ended } = readEntities(lines);
+  const section = lines.findIndex((line, i) => line === "ENTITIES" && lines[i - 1] === "2");
+  const { entities, ended } = readSection(lines, section);
   if (!ended) return damagedDxf();
 
   const { unitsScale, unitless, page } = readHeader(lines);
-  const { outlines, leftOut } = readOutlines(entities, readLayerTable(lines), unitsScale);
-  flipUp(
-    outlines,
-    page,
-    entities.some((e) => e.type === "POLYLINE")
+  const { outlines, leftOut, hasPolyline } = readOutlines(
+    entities,
+    readBlocks(lines),
+    readLayerTable(lines),
+    unitsScale
   );
+  const mirror = flipUp(outlines, page, hasPolyline);
 
   const rows = new Map<string, ImportRow>();
   const kept: Array<{ outline: Outline; key: string }> = [];
@@ -604,7 +858,8 @@ function readDxfText(content: string): ImportRead {
     rows: Array.from(rows.values()),
     leftOut,
     clipped: 0,
-    page: page ? { width: page.maxX - page.minX, height: page.maxY - page.minY } : null,
+    page: page && sizeOf(page),
+    frame: mirror && { x: mirror.minX, y: mirror.minY, ...sizeOf(mirror) },
     fonts: [],
     unitless,
     preview: previewSvg(kept.map((k) => k.outline)),

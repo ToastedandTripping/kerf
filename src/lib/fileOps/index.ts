@@ -11,6 +11,7 @@ import { pointsBBox, rotatePathPoint, POINTS_EPSILON } from "../geometry";
 import { DEFAULT_MATERIALS } from "../materials";
 import { addRecentFile } from "../recentFiles";
 import { clearRecoveryFile } from "../autoSave";
+import { keepUnsavedCopy, newestUnsavedCopy, readUnsavedCopy, unlistCopy } from "../recoveryCopies";
 import { importDxfDirect } from "./dxfImport";
 import { importImageData } from "./imageImport";
 import { exportSvgContent } from "./svgExport";
@@ -71,12 +72,15 @@ async function ensureTauri() {
   }
 }
 
-async function checkUnsavedChanges(): Promise<boolean> {
+/** "refused" is a deliberate Don't Save. Nothing else may end the offer at the next launch. */
+type UnsavedAnswer = "cancel" | "go" | "refused";
+
+async function checkUnsavedChanges(): Promise<UnsavedAnswer> {
   const store = useStore.getState();
-  if (!store.isDirty) return true;
+  if (!store.isDirty) return "go";
 
   const hasTauri = await ensureTauri();
-  if (!hasTauri || !dialogModule) return true;
+  if (!hasTauri || !dialogModule) return "go";
 
   const result = await dialogModule.message(`Save changes to "${store.projectName}"?`, {
     title: "Unsaved Changes",
@@ -84,15 +88,32 @@ async function checkUnsavedChanges(): Promise<boolean> {
     buttons: { yes: "Save", no: "Don't Save", cancel: "Cancel" },
   });
 
-  if (result === "Cancel") return false;
+  if (result === "Cancel") return "cancel";
 
   if (result === "Yes" || result === "Save") {
     const saved = await fileOperations.saveProject();
     // If save failed, abort the destructive New/Open — unsaved work would be lost
-    if (!saved) return false;
+    if (!saved) return "cancel";
   }
 
-  return true;
+  // The dialog answers with the button's label, or with the plain key on some platforms.
+  if (result === "Don't Save" || result === "No") return "refused";
+  return "go";
+}
+
+/**
+ * The two halves of a Don't Save. The first runs when the next project is ready to load,
+ * the second only once it has loaded: a cancelled picker, an import or a file Kerf refuses
+ * leaves the work open, and a crash must still offer it. Between them goes the epoch of the
+ * refused project, or null when there is no kept copy to rely on.
+ */
+async function keepIfRefused(answer: UnsavedAnswer): Promise<number | null> {
+  if (answer !== "refused") return null;
+  const epoch = useStore.getState().projectEpoch;
+  return (await keepUnsavedCopy()) ? epoch : null;
+}
+async function endOffer(refused: number | null): Promise<void> {
+  if (refused !== null) await clearRecoveryFile(refused);
 }
 
 /** No speed Kerf ships is near this. In mm/min. */
@@ -285,8 +306,9 @@ export function loadProjectWithMigrations(
 
 export const fileOperations = {
   async newProject() {
-    const canProceed = await checkUnsavedChanges();
-    if (!canProceed) return;
+    const answer = await checkUnsavedChanges();
+    if (answer === "cancel") return;
+    const refused = await keepIfRefused(answer);
 
     // Fresh empty literal stamped with the current format, so the migrations
     // are no-ops; newProject routes through the wrapper anyway — the
@@ -326,11 +348,12 @@ export const fileOperations = {
       { fromDisk: false }
     );
     useStore.getState().setProjectPath(null);
+    await endOffer(refused);
   },
 
   async openProject() {
-    const canProceed = await checkUnsavedChanges();
-    if (!canProceed) return;
+    const answer = await checkUnsavedChanges();
+    if (answer === "cancel") return;
 
     const hasTauri = await ensureTauri();
     if (hasTauri && dialogModule && fsModule) {
@@ -373,11 +396,13 @@ export const fileOperations = {
           _pendingBakContents.set(pathStr, content);
           _pendingBakPaths.add(pathStr);
         }
+        const refused = await keepIfRefused(answer);
         // A refused file must not become the current project, and must not be
         // added to Recent Files — the next click there would only refuse again.
         if (!loadProjectWithMigrations(project)) return;
         useStore.getState().setProjectPath(pathStr);
         addRecentFile(pathStr);
+        await endOffer(refused);
       }
     }
   },
@@ -388,7 +413,7 @@ export const fileOperations = {
       const ok = await saveToPath(store.projectPath);
       if (ok) {
         addRecentFile(store.projectPath);
-        clearRecoveryFile();
+        clearRecoveryFile(store.projectEpoch);
       }
       return ok;
     } else {
@@ -405,11 +430,12 @@ export const fileOperations = {
       });
       if (!path) return false;
       const pathStr = typeof path === "string" ? path : String(path);
+      const { projectEpoch } = useStore.getState();
       const ok = await saveToPath(pathStr);
       if (ok) {
         useStore.getState().setProjectPath(pathStr);
         addRecentFile(pathStr);
-        clearRecoveryFile();
+        clearRecoveryFile(projectEpoch);
         const name = pathStr.split("/").pop()?.replace(".kerf", "") || "Untitled";
         useStore.getState().setProjectName(name);
       }
@@ -420,8 +446,8 @@ export const fileOperations = {
 
   async openRecentFile(filePath: string) {
     // F26: check for unsaved changes before discarding current project
-    const canProceed = await checkUnsavedChanges();
-    if (!canProceed) return;
+    const answer = await checkUnsavedChanges();
+    if (answer === "cancel") return;
 
     const hasTauri = await ensureTauri();
     if (!hasTauri || !fsModule) return;
@@ -434,12 +460,38 @@ export const fileOperations = {
         _pendingBakContents.set(filePath, content);
         _pendingBakPaths.add(filePath);
       }
+      const refused = await keepIfRefused(answer);
       if (!loadProjectWithMigrations(project)) return;
       useStore.getState().setProjectPath(filePath);
       addRecentFile(filePath);
+      await endOffer(refused);
     } catch (e) {
       console.error("Failed to open recent file:", e);
       useStore.getState().addConsoleLine(`Failed to open recent file: ${e}`, "error");
+    }
+  },
+
+  /** Open the newest copy Don't Save kept. The copy itself stays for the rest of its week. */
+  async openUnsavedCopy() {
+    const name = newestUnsavedCopy();
+    if (!name) {
+      useStore.getState().setStatusMessage("There is no unsaved copy to open.");
+      return;
+    }
+    const answer = await checkUnsavedChanges();
+    if (answer === "cancel") return;
+    try {
+      const project = parseAndValidateProject(await readUnsavedCopy(name), name);
+      if (!project) return;
+      const refused = await keepIfRefused(answer);
+      if (!loadProjectWithMigrations(project)) return;
+      // It has no file of its own yet, so Save asks where, and autosave looks after it.
+      useStore.getState().setDirty(true);
+      await endOffer(refused);
+    } catch (e) {
+      const store = useStore.getState();
+      store.setStatusMessage("The unsaved copy could not be opened.");
+      store.addConsoleLine(`Failed to open the unsaved copy: ${e}`, "error");
     }
   },
 
@@ -573,6 +625,8 @@ async function saveToPath(path: string): Promise<boolean> {
     store.addConsoleLine(`Save failed for "${path}": ${e}`, "error");
     return false;
   }
+  // Before the file is touched, so no later failure can leave saved work up for clean-up.
+  unlistCopy(path);
   try {
     await fsModule.rename(tmpPath, path);
     useStore.getState().setDirty(false);
@@ -608,11 +662,9 @@ async function saveToPath(path: string): Promise<boolean> {
  * the version unstamped and the file re-migrates on next load (never seals
  * v2 over a half-converted state).
  *
- * NOTE: exported materials (.json without a version wrapper) are NOT covered
- * by this migration — they have no formatVersion. A pre-switch exported file
- * re-imported after this release will have its speeds treated as mm/min
- * already (which will be 60× too slow). Users should re-export presets after
- * upgrading. In-project materials[] ARE migrated via this gate.
+ * NOTE: exported preset files (.json) do not come through here. The preset
+ * import judges their speeds itself and asks (lib/presetFile.ts). In-project
+ * materials[] ARE migrated via this gate.
  */
 export function migrateSpeedToMmMin(project: KerfProject): void {
   // Migrate layers and (legacy) sub-layers — sub-layers are a v2 concept removed

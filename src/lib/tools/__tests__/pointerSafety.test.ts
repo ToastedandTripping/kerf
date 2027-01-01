@@ -621,6 +621,115 @@ describe("a node drag is a drag like the others", () => {
   });
 });
 
+describe("a pen path being drawn owns its keys and its file", () => {
+  const click = (x: number, y: number) => {
+    handleViewportPointerDown(x, y, pe());
+    handleViewportPointerUp(x, y, pe());
+  };
+  const ids = () => useStore.getState().objects.map((o) => o.id);
+  /** The anchors placed so far: the preview less its tail at the pointer. */
+  const placed = () => useStore.getState().drawingObject?.points?.slice(0, -1);
+
+  /** The card is selected, moved once (so there is something to undo), then P. */
+  beforeEach(() => {
+    renderHook(() => useKeyboardShortcuts());
+    load([rect("card", 200, 200)], ["card"]);
+    key({ key: "ArrowRight" });
+    expect(undoDepth()).toBe(1);
+    switchTool("pen");
+  });
+
+  // The pen is module state: end the path so the next test starts without one.
+  afterEach(() => {
+    key({ key: "Enter" });
+  });
+
+  const emptyFile = (): KerfProject => ({
+    version: "0.6.0",
+    formatVersion: 4,
+    name: "other",
+    objects: [],
+    layers: DEFAULT_LAYERS,
+    camera: { x: 0, y: 0, zoom: 1 },
+    workspaceWidth: 500,
+    workspaceHeight: 300,
+  });
+
+  it.each([
+    ["Backspace", { key: "Backspace" }],
+    ["Delete", { key: "Delete" }],
+    ["Cmd+Z", { key: "z", metaKey: true }],
+    ["Ctrl+Z", { key: "z", ctrlKey: true }],
+  ])("%s drops the last point and leaves the design alone", (_name, init) => {
+    for (const x of [10, 30, 50, 70]) click(x, 10);
+    expect(key(init).defaultPrevented).toBe(true);
+    expect(ids()).toEqual(["card"]);
+    expect(get("card").transform.x).toBe(201);
+    expect(undoDepth()).toBe(1);
+    expect(placed()?.map((p) => p.x)).toEqual([10, 30, 50]);
+
+    key({ key: "Enter" });
+    const drawn = useStore.getState().objects[1];
+    expect(drawn.points!.map((p) => p.x)).toEqual([10, 30, 50]);
+    expect(drawn.transform).toMatchObject({ x: 10, width: 40 });
+  });
+
+  it("holding Backspace takes back the whole path and stops there", () => {
+    click(10, 10);
+    click(30, 10);
+    key({ key: "Backspace" });
+    for (let i = 0; i < 5; i++) key({ key: "Backspace", repeat: true });
+    expect(useStore.getState().drawingObject).toBeNull();
+    expect(ids()).toEqual(["card"]);
+
+    // a fresh press, with nothing being drawn, is the ordinary Delete again
+    key({ key: "Backspace" });
+    expect(ids()).toEqual([]);
+  });
+
+  it("Backspace while the button shapes a point leaves the point before it straight", () => {
+    click(10, 10);
+    handleViewportPointerDown(30, 10, pe());
+    handleViewportPointerMove(35, 15, pe());
+    key({ key: "Backspace" });
+    handleViewportPointerMove(40, 20, pe());
+    handleViewportPointerUp(40, 20, pe());
+    expect(placed()).toEqual([{ x: 10, y: 10 }]);
+  });
+
+  it("Backspace in a number field edits the field, not the path", () => {
+    click(10, 10);
+    click(30, 10);
+    const field = document.createElement("input");
+    document.body.appendChild(field);
+    const e = new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true });
+    field.dispatchEvent(e);
+    field.remove();
+    expect(e.defaultPrevented).toBe(false);
+    expect(placed()).toHaveLength(2);
+    expect(ids()).toEqual(["card"]);
+  });
+
+  it("opening another file drops the path at once, and Enter adds nothing to it", () => {
+    for (const x of [10, 30, 50]) click(x, 10);
+    useStore.getState().loadProject(emptyFile());
+    expect(useStore.getState().drawingObject).toBeNull();
+    key({ key: "Enter" });
+    expect(ids()).toEqual([]);
+    expect(undoDepth()).toBe(0);
+  });
+
+  it("the next click in the other file starts a path of its own", () => {
+    for (const x of [10, 30, 50]) click(x, 10);
+    useStore.getState().loadProject(emptyFile());
+    click(100, 100);
+    click(120, 100);
+    key({ key: "Enter" });
+    expect(useStore.getState().objects).toHaveLength(1);
+    expect(useStore.getState().objects[0].points!.map((p) => p.x)).toEqual([100, 120]);
+  });
+});
+
 describe("the Line tool", () => {
   beforeEach(() => useTool("line"));
 
@@ -641,11 +750,50 @@ describe("the Line tool", () => {
   });
 
   it("a jittery click stays nothing with the grid on", () => {
-    // The end of a line snaps and its start does not, so a jitter drew 4 mm.
+    // 104.9 and 105.1 are on either side of a grid step: snapped, that is 10 mm.
     useStore.setState({ snapToGrid: true, gridSize: 10 });
-    drag([103, 103], [103 + screenPxToMm(1, 1), 103]);
+    drag([104.9, 103], [104.9 + screenPxToMm(1, 1), 103]);
     expect(useStore.getState().objects).toEqual([]);
     expect(undoDepth()).toBe(0);
+  });
+});
+
+describe("Snap to Grid puts both ends of a new shape on the grid", () => {
+  beforeEach(() => useStore.setState({ snapToGrid: true, gridSize: 10 }));
+
+  it("a line starts on the grid, so a level line is cut level", () => {
+    useTool("line");
+    drag([21.3, 19.2], [78.8, 20.4]);
+    const [line] = useStore.getState().objects;
+    expect(line.points).toEqual([
+      { x: 20, y: 20 },
+      { x: 80, y: 20 },
+    ]);
+    expect(line.transform).toMatchObject({ x: 20, y: 20, width: 60, height: 0 });
+  });
+
+  it.each([
+    ["rectangle", "down and right", [14, 14], [36, 36]],
+    ["rectangle", "up and left", [36, 36], [14, 14]],
+    ["ellipse", "down and right", [14, 14], [36, 36]],
+  ] as const)("a %s drawn %s from 14 to 36 reaches 40", (tool, _way, from, to) => {
+    useTool(tool);
+    drag([from[0], from[1]], [to[0], to[1]]);
+    const { x, y, width, height } = useStore.getState().objects[0].transform;
+    expect([x, y]).toEqual([10, 10]);
+    expect([x + width, y + height]).toEqual([40, 40]);
+  });
+
+  it("with the grid off, a shape keeps the corners it was given", () => {
+    useStore.setState({ snapToGrid: false });
+    useTool("rectangle");
+    drag([14, 14], [36, 37]);
+    expect(useStore.getState().objects[0].transform).toMatchObject({
+      x: 14,
+      y: 14,
+      width: 22,
+      height: 23,
+    });
   });
 });
 

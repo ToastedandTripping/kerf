@@ -1153,7 +1153,7 @@ fn n12_every_read_site_is_pinned_and_hooked() {
     found.sort();
     let mut want: Vec<(String, String)> = [
         ("serial.rs", "drain_startup_banner_noted"),
-        ("serial.rs", "serial_stop_inner"),
+        ("serial.rs", "send_claimed_stop"),
         ("serial_pump.rs", "complete_partial_line_noted"),
         ("serial_pump.rs", "drain_classified_noted"),
         ("serial_pump.rs", "read_status_bounded_noted"),
@@ -2101,4 +2101,1196 @@ fn fix_r1_an_idle_frame_a_hundredth_off_in_y_ends_the_observation() {
     assert!(refused_with(&res, "not-observed"), "{res:?}");
     assert_eq!(jog_bytes_written(&r), 0);
     assert!(tv(&r).homed, "no epoch bump");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// The kept facts (relay kerf-own-native-facts): homing, the lock, and what
+// may still be going. Nothing is refused on them here.
+// ═══════════════════════════════════════════════════════════════════════════
+
+use super::super::grbl_status::HomingSetting;
+use super::serial_session::{laser_word, LaserWord, KERF_RESET_BANNER_MS};
+
+const ALARM0: &[u8] = b"<Alarm|MPos:0.000,0.000,0.000|FS:0,0>\r\n";
+const RUN0: &[u8] = b"<Run|MPos:1.000,0.000,0.000|FS:100,0>\r\n";
+const OK: &[u8] = b"ok\r\n";
+const HOMING_OFF: &[u8] = b"$0=10\r\n$22=0\r\n$32=1\r\nok\r\n";
+
+/// `inner` connected through the production connect to a port that answers
+/// the resets with one banner, then plays `rest`.
+fn connect_rig(inner: Arc<SerialInner>, rest: Vec<ScriptStep>) -> Rig {
+    let mut script = vec![data(BANNER), ScriptStep::Timeout];
+    script.extend(rest);
+    let base = ScriptedPort::new(script);
+    release_seps(&base);
+    connect_to(&inner, &base, "p");
+    Rig { inner, base }
+}
+
+fn connected(rest: Vec<ScriptStep>) -> Rig {
+    connect_rig(Arc::new(SerialInner::default()), rest)
+}
+
+fn reconnected(r: Rig, rest: Vec<ScriptStep>) -> Rig {
+    disconnect_inner(&r.inner).unwrap();
+    connect_rig(r.inner, rest)
+}
+
+fn homing(r: &Rig) -> HomingSetting {
+    tv(r).homing
+}
+
+fn stop(r: &Rig) {
+    let res = serial_stop_inner(&r.inner, &nap);
+    assert!(matches!(res, StopResult::Confirmed { .. }), "{res:?}");
+}
+
+/// `resetLock` as the page reads it after one status poll.
+fn reset_lock_after_poll(r: &Rig) -> bool {
+    poll(r);
+    snap_json(r)["resetLock"].as_bool().expect("resetLock")
+}
+
+fn exit_stop(r: &Rig) -> Option<StopResult> {
+    serial_stop_if_unsettled(&r.inner, &nap)
+}
+
+/// The exit stop declined: no result, no byte, no claim, phase untouched.
+fn assert_declines(r: &Rig, what: &str) {
+    let phase = r.inner.session.phase.load(Ordering::SeqCst);
+    let before = port_writes(&r.base);
+    assert!(exit_stop(r).is_none(), "{what}: it must decline");
+    assert_eq!(port_writes(&r.base), before, "{what}: it wrote");
+    assert_eq!(r.inner.session.phase.load(Ordering::SeqCst), phase);
+    assert!(!r.inner.session.stop_in_flight.load(Ordering::SeqCst));
+}
+
+fn assert_stops_once(r: &Rig, what: &str) {
+    let res = exit_stop(r);
+    assert!(
+        matches!(res, Some(StopResult::Confirmed { .. })),
+        "{what}: {res:?}"
+    );
+    assert_eq!(realtime_resets(&r.base), 1, "{what}: one reset");
+    assert_declines(r, what);
+}
+
+/// One job line written and acknowledged, and the job ended.
+fn after_a_job(rest: Vec<ScriptStep>) -> Rig {
+    let mut script = vec![sep(0), data(OK)];
+    script.extend(rest);
+    let r = rig(script);
+    r.inner.session.state_no_homing();
+    let job = serial_job_begin_inner(&r.inner).unwrap();
+    serial_send_inner(&r.inner, "G1 X1 F100", Some(job), cur(&r.inner), None).unwrap();
+    serial_job_end_inner(&r.inner, job).unwrap();
+    r
+}
+
+// ── N1: a job's own home ───────────────────────────────────────────────────
+
+#[test]
+fn b1n_n1_a_job_numbered_home_grants_homed_and_a_stop_fences_it() {
+    let r = rig(vec![sep(0), data(OK)]);
+    r.inner.session.trust_note_line("ALARM:1", LineClass::Alarm);
+    assert!(r.inner.session.trust().other_alarm, "precondition");
+    // Unlocked since, or the job's home would be refused (B1c, A6).
+    let idle = "<Idle|MPos:0.000,0.000,0.000|FS:0,0>";
+    r.inner.session.trust_note_line(idle, LineClass::Status);
+    let job = serial_job_begin_inner(&r.inner).unwrap();
+    serial_send_inner(&r.inner, "$H", Some(job), cur(&r.inner), None).unwrap();
+    assert!(tv(&r).homed, "a job-numbered $H answered ok grants homed");
+    assert!(
+        !r.inner.session.trust().other_alarm,
+        "and it is a completed home for the lock evidence too"
+    );
+    {
+        let held = r.inner.session.submit.lock().unwrap();
+        r.inner.session.close_admission(&held);
+    }
+    let before = port_writes(&r.base);
+    let res = serial_send_inner(&r.inner, "$H", Some(job), cur(&r.inner), None);
+    assert!(refused_with(&res, "not-admitted"), "{res:?}");
+    assert_eq!(port_writes(&r.base), before, "nothing was written");
+    assert!(!tv(&r).homed);
+}
+
+// ── N2: `$22` ──────────────────────────────────────────────────────────────
+
+#[test]
+fn b1n_n2_homing_is_what_a_clear_settings_reply_said() {
+    let cases: [(&'static [u8], HomingSetting, &str); 9] = [
+        (b"$22=1\r\nok\r\n", HomingSetting::On, "on"),
+        (b"$22=3\r\nok\r\n", HomingSetting::On, "on"),
+        (HOMING_OFF, HomingSetting::Off, "off"),
+        (b"$0=10\r\n$32=1\r\nok\r\n", HomingSetting::Unread, "unread"),
+        (OK, HomingSetting::Unread, "unread"),
+        (b"$22=0\r\n$22=1\r\nok\r\n", HomingSetting::Unread, "unread"),
+        (b"$22=1\r\n$22=0\r\nok\r\n", HomingSetting::Unread, "unread"),
+        (b"$22=\r\nok\r\n", HomingSetting::Unread, "unread"),
+        (b"$22=0\r\n$22=x\r\nok\r\n", HomingSetting::Unread, "unread"),
+    ];
+    for (reply, want, word) in cases {
+        let r = rig(vec![sep(0), data(reply), sep(1), data(IDLE0)]);
+        send(&r, "$$").unwrap();
+        let name = String::from_utf8_lossy(reply);
+        assert_eq!(homing(&r), want, "{name}");
+        poll(&r);
+        assert_eq!(snap_json(&r)["homing"], serde_json::json!(word), "{name}");
+    }
+}
+
+#[test]
+fn b1n_n2_a_failed_settings_read_changes_nothing_and_a_connect_forgets() {
+    let r = connected(vec![
+        sep(0),
+        data(HOMING_OFF),
+        sep(1),
+        data(b"error:8\r\n"),
+        sep(2),
+        ScriptStep::Error("boom".to_string()),
+    ]);
+    assert_eq!(homing(&r), HomingSetting::Unread, "nothing read yet");
+    send(&r, "$$").unwrap();
+    assert_eq!(homing(&r), HomingSetting::Off);
+    send(&r, "$$").unwrap();
+    assert_eq!(homing(&r), HomingSetting::Off, "error:8 says nothing new");
+    assert!(send(&r, "$$").is_err());
+    assert_eq!(homing(&r), HomingSetting::Off, "nor does a broken read");
+
+    let r = reconnected(r, vec![sep(0), data(b"error:8\r\n")]);
+    assert_eq!(homing(&r), HomingSetting::Unread, "a new connection");
+    send(&r, "$$").unwrap();
+    assert_eq!(homing(&r), HomingSetting::Unread, "a failed first read");
+}
+
+#[test]
+fn b1n_n2_a_settings_write_or_a_restore_makes_homing_unread() {
+    for line in ["$22=0", "$110=500", "$N0=G21", "$RST=$"] {
+        let r = rig(vec![sep(0), data(HOMING_OFF), sep(1), data(OK)]);
+        send(&r, "$$").unwrap();
+        assert_eq!(homing(&r), HomingSetting::Off);
+        send(&r, line).unwrap();
+        assert_eq!(homing(&r), HomingSetting::Unread, "{line}");
+    }
+}
+
+// ── N3 to N7: where a lock came from ───────────────────────────────────────
+
+#[test]
+fn b1n_n3_a_lock_after_kerfs_own_reset_is_kerfs() {
+    // The stop's reset, with and without the abort alarm it can raise.
+    let r = rig(vec![data(BANNER), sep(0), data(ALARM0)]);
+    stop(&r);
+    assert!(reset_lock_after_poll(&r), "stop, banner, Alarm");
+    let r = rig(vec![
+        data(b"ALARM:3\r\n"),
+        data(BANNER),
+        sep(0),
+        data(ALARM0),
+    ]);
+    stop(&r);
+    assert!(reset_lock_after_poll(&r), "stop, ALARM:3, banner, Alarm");
+    // A raw reset.
+    let r = rig(vec![data(BANNER), sep(0), data(ALARM0)]);
+    send_byte_inner(&r.inner, cur(&r.inner), 0x18).unwrap();
+    assert!(reset_lock_after_poll(&r), "raw 0x18, banner, Alarm");
+    // A connect.
+    let r = connected(vec![sep(0), data(ALARM0)]);
+    assert!(reset_lock_after_poll(&r), "connect, banner, Alarm");
+}
+
+#[test]
+fn b1n_n4_another_alarm_outlives_a_reset_and_a_reconnect_until_a_home() {
+    let r = homed_rig(vec![
+        sep(1),
+        data(b"ALARM:1\r\n"),
+        sep(2),
+        data(b"ALARM:3\r\n"),
+        data(BANNER),
+        sep(3),
+        data(ALARM0),
+    ]);
+    send(&r, "$G").unwrap();
+    stop(&r);
+    assert!(!reset_lock_after_poll(&r), "ALARM:1, then a stop's ALARM:3");
+    {
+        let t = r.inner.session.trust();
+        assert!(t.locked && t.lock_from_kerf, "control: only the 1 refuses");
+    }
+    let r = reconnected(
+        r,
+        vec![
+            sep(0),
+            data(ALARM0),
+            sep(1),
+            data(OK),
+            sep(2),
+            data(BANNER),
+            sep(3),
+            data(ALARM0),
+        ],
+    );
+    assert!(!reset_lock_after_poll(&r), "still, after a reconnect");
+    {
+        let t = r.inner.session.trust();
+        assert!(t.locked && t.lock_from_kerf, "control: only the 1 refuses");
+    }
+    send(&r, "$H").unwrap();
+    assert!(tv(&r).homed);
+    assert!(!tv(&r).reset_lock, "homed: not locked");
+    stop(&r);
+    assert!(reset_lock_after_poll(&r), "a home, then a new reset");
+}
+
+#[test]
+fn b1n_n4_only_a_plain_three_or_no_number_is_not_another_alarm() {
+    for (line, other) in [
+        ("ALARM:3", false),
+        ("ALARM:1", true),
+        ("ALARM:33", true),
+        ("ALARM:", true),
+        ("ALARM", true),
+        ("ALARM:x", true),
+        ("<Alarm|MPos:0.000,0.000,0.000|FS:0,0>", false),
+        ("<Alarm:3|MPos:0.000,0.000,0.000|FS:0,0>", false),
+        ("<Alarm:1|MPos:0.000,0.000,0.000|FS:0,0>", true),
+        ("<Alarm:|MPos:0.000,0.000,0.000|FS:0,0>", true),
+    ] {
+        let s = SerialSession::default();
+        s.trust_note_line(line, serial_pump::classify_line(line));
+        assert_eq!(s.trust().other_alarm, other, "{line}");
+        assert!(s.trust().locked, "{line}");
+    }
+}
+
+#[test]
+fn b1n_n5_an_alarm_cut_in_two_inside_the_stops_read_is_still_seen() {
+    let r = rig(vec![
+        data(b"ALAR"),
+        ScriptStep::Timeout,
+        data(b"M:1\r\n"),
+        data(BANNER),
+        sep(0),
+        data(ALARM0),
+    ]);
+    stop(&r);
+    assert_eq!(realtime_resets(&r.base), 1);
+    assert!(r.inner.session.trust().other_alarm, "the 1 was read whole");
+    assert!(!reset_lock_after_poll(&r));
+
+    // The reset's own alarm, cut the same way: read whole, it is a plain 3.
+    let r = rig(vec![
+        data(b"ALAR"),
+        ScriptStep::Timeout,
+        data(b"M:3\r\n"),
+        data(BANNER),
+        sep(0),
+        data(ALARM0),
+    ]);
+    stop(&r);
+    assert!(reset_lock_after_poll(&r), "the 3 was read whole");
+}
+
+/// A half line left in `pending`, cut off by the reset with no line end: the
+/// banner straight behind it confirms the stop, as before the half was kept.
+#[test]
+fn b1n_n5_a_banner_behind_a_kept_half_line_still_confirms() {
+    let r = rig(vec![data(BANNER), sep(0), data(ALARM0)]);
+    r.inner.command.lock().unwrap().as_mut().unwrap().pending = b"<Run|MPos:1.0".to_vec();
+    stop(&r);
+    let guard = r.inner.command.lock().unwrap();
+    assert!(guard.as_ref().unwrap().pending.is_empty());
+    drop(guard);
+    assert!(reset_lock_after_poll(&r));
+}
+
+#[test]
+fn b1n_n6_a_banner_kerf_did_not_cause_is_not_kerfs_lock() {
+    let script = || vec![data(BANNER), sep(0), data(ALARM0)];
+    let r = rig(script());
+    assert!(!reset_lock_after_poll(&r), "no reset at all");
+    assert!(r.inner.session.trust().locked);
+
+    // A reset too long ago.
+    let r = rig(script());
+    let old = Duration::from_millis(KERF_RESET_BANNER_MS + 200);
+    r.inner.session.trust().reset_sent_at = std::time::Instant::now().checked_sub(old);
+    assert!(!reset_lock_after_poll(&r), "an old reset");
+
+    // A reset that could not be written.
+    let r = rig(script());
+    r.base.fail_writes_after(HandleRole::Realtime, 0);
+    assert!(send_byte_inner(&r.inner, cur(&r.inner), 0x18).is_err());
+    assert!(!reset_lock_after_poll(&r), "a reset that never went out");
+}
+
+#[test]
+fn b1n_n7_one_good_report_ends_the_evidence() {
+    let r = rig(vec![
+        data(BANNER),
+        sep(0),
+        data(IDLE0),
+        sep(1),
+        data(ALARM0),
+    ]);
+    stop(&r);
+    assert!(!reset_lock_after_poll(&r), "Idle: not locked");
+    assert!(!reset_lock_after_poll(&r), "a lock after an Idle is new");
+    assert!(r.inner.session.trust().locked);
+}
+
+/// A frame that cannot be read takes the claim away and unlocks nothing.
+#[test]
+fn b1n_n7_an_unreadable_report_neither_unlocks_nor_vouches() {
+    let s = SerialSession::default();
+    {
+        let mut t = s.trust();
+        t.locked = true;
+        t.lock_from_kerf = true;
+    }
+    s.trust_note_line("<Idle|MPos:0.0", LineClass::Status);
+    let t = s.trust();
+    assert!(t.locked && !t.lock_from_kerf);
+}
+
+// ── W1: a lock Kerf did not cause does not become Kerf's by a reset ────────
+
+/// Control: Kerf's own ordinary sequence is still known, also with a report
+/// the reset cut short, and also after a second stop.
+#[test]
+fn b1n_w1_kerfs_own_ordinary_stop_is_still_kerfs_lock() {
+    for (what, before) in [
+        ("Idle", vec![data(IDLE0)]),
+        ("Run", vec![data(RUN0)]),
+        ("Run, then a report cut short", vec![data(RUN0)]),
+    ] {
+        let mut script = vec![sep(0)];
+        script.extend(before);
+        script.push(sep(1));
+        if what.ends_with("short") {
+            script.push(data(b"<Run|MPos:1.0\r\n"));
+        }
+        script.extend([data(b"ALARM:3\r\n"), data(BANNER), sep(2), data(ALARM0)]);
+        script.extend([sep(3), data(BANNER), sep(4), data(ALARM0)]);
+        let r = rig(script);
+        poll(&r);
+        stop(&r);
+        assert!(reset_lock_after_poll(&r), "{what}, stop, banner, Alarm");
+        stop(&r);
+        assert!(reset_lock_after_poll(&r), "{what}: a second stop");
+    }
+}
+
+/// An Alarm frame with no alarm line: nobody knows why, and a reset of Kerf's
+/// does not explain it.
+#[test]
+fn b1n_w1_a_plain_alarm_lock_is_not_kerfs_after_a_reset() {
+    let script = || {
+        vec![
+            sep(0),
+            data(ALARM0),
+            sep(1),
+            data(BANNER),
+            sep(2),
+            data(ALARM0),
+        ]
+    };
+    let r = rig(script());
+    assert!(!reset_lock_after_poll(&r));
+    stop(&r);
+    assert!(!reset_lock_after_poll(&r), "Alarm, stop, banner, Alarm");
+
+    let r = rig(script());
+    assert!(!reset_lock_after_poll(&r));
+    send_byte_inner(&r.inner, cur(&r.inner), 0x18).unwrap();
+    assert!(!reset_lock_after_poll(&r), "the same by a raw reset");
+    assert!(r.inner.session.trust().lock_from_kerf, "control");
+}
+
+#[test]
+fn b1n_w1_a_restart_kerf_did_not_cause_is_not_kerfs_after_a_reset() {
+    let r = rig(vec![
+        data(BANNER),
+        sep(0),
+        data(ALARM0),
+        sep(1),
+        data(BANNER),
+        sep(2),
+        data(ALARM0),
+    ]);
+    assert!(!reset_lock_after_poll(&r));
+    stop(&r);
+    assert!(!reset_lock_after_poll(&r), "restart, Alarm, stop, Alarm");
+}
+
+#[test]
+fn b1n_w1_a_link_lost_while_locked_stays_unexplained() {
+    let r = rig(vec![sep(0), data(ALARM0)]);
+    assert!(!reset_lock_after_poll(&r));
+    let r = reconnected(r, vec![sep(0), data(ALARM0)]);
+    assert!(!reset_lock_after_poll(&r), "Alarm, reconnect, Alarm");
+    assert!(r.inner.session.trust().lock_from_kerf, "control");
+}
+
+/// The link closes with half an alarm line read, or a connect gives up on one.
+#[test]
+fn b1n_w1_half_an_alarm_line_at_a_connect_or_disconnect_counts() {
+    let r = rig(vec![]);
+    r.inner.command.lock().unwrap().as_mut().unwrap().pending = b"ALAR".to_vec();
+    let r = reconnected(r, vec![sep(0), data(ALARM0)]);
+    assert!(!reset_lock_after_poll(&r), "left behind by a disconnect");
+
+    let base = ScriptedPort::new(vec![
+        data(b"ALAR"),
+        ScriptStep::Timeout,
+        data(BANNER),
+        sep(0),
+        data(ALARM0),
+    ]);
+    release_seps(&base);
+    let inner = Arc::new(SerialInner::default());
+    connect_to(&inner, &base, "p");
+    let r = Rig { inner, base };
+    assert!(!reset_lock_after_poll(&r), "given up on by a connect");
+}
+
+/// An alarm line that arrives damaged, then a stop before any other report.
+#[test]
+fn b1n_w1_a_damaged_alarm_line_before_a_stop_counts() {
+    let lines: [&'static [u8]; 6] = [
+        b"<Idle|MPos:0.0ALARM:1\r\n",
+        b"<Idle|MPos:0.000,0.000,0.000|FS:0,0>ALARM:1\r\n",
+        b"LARM:1\r\n",
+        b"okALARM:1\r\n",
+        b"M:1\r\n",
+        b"<Alar\r\n",
+    ];
+    for line in lines {
+        let r = rig(vec![
+            data(line),
+            sep(0),
+            data(OK),
+            sep(1),
+            data(BANNER),
+            sep(2),
+            data(ALARM0),
+        ]);
+        send(&r, "$G").unwrap();
+        stop(&r);
+        let what = String::from_utf8_lossy(line);
+        assert!(!reset_lock_after_poll(&r), "{what}");
+        assert!(r.inner.session.trust().lock_from_kerf, "control: {what}");
+    }
+}
+
+/// What may be an alarm, and what a healthy controller sends.
+#[test]
+fn b1n_w1_doubtful_lines_count_and_ordinary_ones_do_not() {
+    for (line, counts) in [
+        ("ALRM:1", true),
+        ("A", true),
+        (":1", true),
+        ("1", true),
+        ("error:9ALARM:1", true),
+        ("Grbl 1.1h ['$' for help]ALARM:1", true),
+        ("ALARGrbl 1.1h ['$' for help]", true),
+        ("<", true),
+        ("<Alarm", true),
+        ("<Alrm|MPos:0.000,0.000,0.000>", true),
+        ("<Alarm|MPos:0.0ALARM:1", true),
+        ("ok", false),
+        ("error:9", false),
+        ("$22=1", false),
+        (">G21:ok", false),
+        ("[MSG:'$H'|'$X' to unlock]", false),
+        ("[OPT:VHL,127,65536]", false),
+        ("[MSG:Res", false),
+        ("Grbl 1.1f ['$' for help]", false),
+        ("Grbl 1.", false),
+        ("<Ru", false),
+        ("<Run|MPos:1.0", false),
+        ("<Hold:0|MPos:0.000,0.000,0.000|Pn:XYZ|A:SFM>", false),
+    ] {
+        let s = SerialSession::default();
+        s.trust_note_line(line, serial_pump::classify_line(line));
+        assert_eq!(s.trust().other_alarm, counts, "{line}");
+    }
+}
+
+// ── Console lines and a stop ───────────────────────────────────────────────
+
+/// A stop lands while a console line is inside its write. The line is noted
+/// and written in one hold of `submit`, so the one reset comes after it: the
+/// flags can not be cleared for a line that has yet to go out.
+#[test]
+fn b1n_r1_a_stop_never_lands_between_a_console_lines_note_and_its_write() {
+    for line in [MOVE, "M3 S10"] {
+        let r = rig(vec![
+            ScriptStep::HoldUntilRelease { id: "banner" },
+            data(BANNER),
+        ]);
+        r.base.hold_next_write(HandleRole::Writer, "line");
+        let held = |id: &'static str| {
+            r.base
+                .trace()
+                .iter()
+                .any(|e| matches!(e, TraceEvent::HoldReached { id: i } if i == id))
+        };
+        let inner = r.inner.clone();
+        let sender =
+            thread::spawn(move || serial_send_inner(&inner, line, None, cur(&inner), None));
+        wait_for("the line is inside its write", || held("line"));
+        let inner = r.inner.clone();
+        let stopper = thread::spawn(move || serial_stop_inner(&inner, &nap));
+        wait_for("the stop has claimed", || {
+            r.inner.session.stop_in_flight.load(Ordering::SeqCst)
+        });
+        // Time for the stop to run as far as it can.
+        thread::sleep(Duration::from_millis(50));
+        r.base.release_hold("line");
+        wait_for("the banner is awaited", || held("banner"));
+        wait_for("the reset", || realtime_resets(&r.base) == 1);
+        r.base.release_hold("banner");
+        sender.join().unwrap().unwrap();
+        stopper.join().unwrap();
+        let writes = port_writes(&r.base);
+        assert_eq!(
+            writes,
+            vec![format!("{line}\n").into_bytes(), vec![0x18]],
+            "{line}: written first, then the one reset"
+        );
+        let t = r.inner.session.trust();
+        assert!(!t.moving && !t.lit, "{line}: the reset ended it");
+    }
+}
+
+// ── N8: the exit's conditional stop ────────────────────────────────────────
+
+#[test]
+fn b1n_n8_an_active_job_is_stopped_once() {
+    let r = rig(vec![data(BANNER)]);
+    serial_job_begin_inner(&r.inner).unwrap();
+    assert_stops_once(&r, "Active");
+}
+
+#[test]
+fn b1n_n8_a_cut_that_outlasted_its_job_is_stopped_once() {
+    let r = after_a_job(vec![sep(1), data(RUN0), data(BANNER)]);
+    poll(&r);
+    assert_eq!(r.inner.session.phase.load(Ordering::SeqCst), PHASE_IDLE);
+    assert_stops_once(&r, "job ended, last report Run");
+}
+
+#[test]
+fn b1n_n8_nothing_is_sent_once_the_head_was_seen_to_stop() {
+    let r = after_a_job(vec![sep(1), data(IDLE0)]);
+    poll(&r);
+    assert_declines(&r, "after an observed Idle");
+}
+
+#[test]
+fn b1n_n8_nothing_is_sent_after_a_confirmed_stop() {
+    let r = after_a_job(vec![data(BANNER)]);
+    stop(&r);
+    assert_declines(&r, "after a confirmed stop");
+    assert_eq!(realtime_resets(&r.base), 1, "the person's stop alone");
+}
+
+#[test]
+fn b1n_n8_a_console_laser_on_is_stopped_until_its_m5_is_ok() {
+    let r = rig(vec![sep(0), data(OK), data(BANNER)]);
+    send(&r, "M3 S10").unwrap();
+    assert_stops_once(&r, "M3 and no M5");
+
+    let r = rig(vec![
+        sep(0),
+        data(OK),
+        sep(1),
+        data(b"error:9\r\n"),
+        data(BANNER),
+    ]);
+    send(&r, "M4 S10").unwrap();
+    send(&r, "M5").unwrap();
+    assert_stops_once(&r, "M5 was refused");
+
+    let r = rig(vec![sep(0), data(OK), sep(1), data(OK)]);
+    send(&r, "M3 S10").unwrap();
+    send(&r, "M5").unwrap();
+    assert_declines(&r, "after M5");
+}
+
+#[test]
+fn b1n_n8_unknown_and_disconnected_are_left_alone() {
+    for phase in [PHASE_UNKNOWN, PHASE_DISCONNECTED] {
+        let r = rig(vec![sep(0), data(OK)]);
+        send(&r, MOVE).unwrap();
+        assert!(r.inner.session.trust().moving);
+        r.inner.session.phase.store(phase, Ordering::SeqCst);
+        assert_declines(&r, serial_session::phase_name(phase));
+    }
+}
+
+#[test]
+fn b1n_n8_every_reset_connect_and_disconnect_clears_what_was_going() {
+    let going = |r: &Rig| {
+        let t = r.inner.session.trust();
+        (t.moving, t.lit)
+    };
+    let set = |r: &Rig| {
+        let mut t = r.inner.session.trust();
+        t.moving = true;
+        t.lit = true;
+    };
+    let r = rig(vec![data(BANNER)]);
+    set(&r);
+    stop(&r);
+    assert_eq!(going(&r), (false, false), "stop");
+    set(&r);
+    send_byte_inner(&r.inner, cur(&r.inner), 0x85).unwrap();
+    assert_eq!(going(&r), (true, true), "a jog cancel is not a reset");
+    send_byte_inner(&r.inner, cur(&r.inner), 0x18).unwrap();
+    assert_eq!(going(&r), (false, false), "raw 0x18");
+    set(&r);
+    disconnect_inner(&r.inner).unwrap();
+    assert_eq!(going(&r), (false, false), "disconnect");
+    set(&r);
+    let r = connect_rig(r.inner, vec![]);
+    assert_eq!(going(&r), (false, false), "connect");
+}
+
+#[test]
+fn b1n_n8_an_idle_older_than_the_last_motion_does_not_settle_it() {
+    let s = SerialSession::default();
+    let frame =
+        super::super::grbl_status::parse_status_frame("<Idle|MPos:0.000,0.000,0.000|FS:0,0>", 1, 1)
+            .unwrap();
+    let old = s.barrier_basis();
+    s.trust_note_write(Some(Outbound::Motion), false);
+    s.record_observation(old, &frame);
+    assert!(s.trust().moving, "the barrier began before the write");
+    s.record_observation(s.barrier_basis(), &frame);
+    assert!(!s.trust().moving);
+}
+
+#[test]
+fn b1n_n8_an_admitted_jog_is_moving() {
+    let r = ready(vec![]);
+    assert!(!r.inner.session.trust().moving);
+    jog(&r, basis(&r)).unwrap();
+    assert!(r.inner.session.trust().moving);
+}
+
+#[test]
+fn b1n_n8_laser_words_are_read_as_the_controller_reads_them() {
+    for (line, want) in [
+        ("M3", Some(LaserWord::On)),
+        ("m 03 s100", Some(LaserWord::On)),
+        ("G1X1M4S10", Some(LaserWord::On)),
+        ("M5 M3", Some(LaserWord::On)),
+        ("M5", Some(LaserWord::Off)),
+        ("M05 S0", Some(LaserWord::Off)),
+        ("M30", None),
+        ("M8", None),
+        ("G0 X3", None),
+        ("; M3", None),
+        ("(M3) G0 X1", None),
+        ("$N0=M3", None),
+    ] {
+        assert_eq!(laser_word(line), want, "{line}");
+    }
+}
+
+// ── N9: two stops side by side ─────────────────────────────────────────────
+
+type Beside<T> = Arc<Mutex<Option<thread::JoinHandle<T>>>>;
+
+/// When the stop under test reaches `point`, start `other` on its own thread
+/// and hold there until a stop reaches `until`, or two seconds have passed.
+fn beside<T: Send + 'static>(
+    r: &Rig,
+    point: &'static str,
+    until: &'static str,
+    other: fn(&SerialInner) -> T,
+) -> Beside<T> {
+    let handle: Beside<T> = Arc::new(Mutex::new(None));
+    let (slot, inner) = (handle.clone(), r.inner.clone());
+    let reached = AtomicBool::new(false);
+    set_hook(r, move |p| {
+        if p == until {
+            reached.store(true, Ordering::SeqCst);
+        }
+        if p != point {
+            return;
+        }
+        let i = inner.clone();
+        *slot.lock().unwrap() = Some(thread::spawn(move || other(&i)));
+        let end = std::time::Instant::now() + Duration::from_secs(2);
+        while !reached.load(Ordering::SeqCst) && std::time::Instant::now() < end {
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+    handle
+}
+
+fn joined<T>(handle: &Beside<T>) -> T {
+    let h = handle.lock().unwrap().take().expect("the other stop ran");
+    h.join().unwrap()
+}
+
+#[test]
+fn b1n_n9_an_exit_stop_joins_the_persons_stop() {
+    let r = rig(vec![data(BANNER)]);
+    serial_job_begin_inner(&r.inner).unwrap();
+    // The person's stop has claimed, and has not closed admission yet.
+    let exit = beside(&r, "stop_entered", "stop_joining", |i| {
+        serial_stop_if_unsettled(i, &nap)
+    });
+    stop(&r);
+    assert!(joined(&exit).is_some(), "it waited for the person's stop");
+    assert_eq!(realtime_resets(&r.base), 1, "one reset in all");
+}
+
+#[test]
+fn b1n_n9_the_persons_stop_joins_an_exit_stop() {
+    let r = rig(vec![data(BANNER)]);
+    serial_job_begin_inner(&r.inner).unwrap();
+    let person = beside(&r, "exit_stop_claimed", "stop_joining", |i| {
+        serial_stop_inner(i, &nap)
+    });
+    let res = exit_stop(&r);
+    assert!(matches!(res, Some(StopResult::Confirmed { .. })), "{res:?}");
+    joined(&person);
+    assert_eq!(realtime_resets(&r.base), 1, "one reset in all");
+}
+
+/// The person's stop runs from start to end while the exit waits for
+/// `submit`: the exit must look again, not go by what it saw before.
+#[test]
+fn b1n_n9_an_exit_stop_reads_its_condition_under_submit() {
+    let r = rig(vec![data(BANNER)]);
+    serial_job_begin_inner(&r.inner).unwrap();
+    let inner = r.inner.clone();
+    set_hook(&r, move |p| {
+        if p == "exit_stop_before_submit" {
+            serial_stop_inner(&inner, &nap);
+        }
+    });
+    let res = exit_stop(&r);
+    assert_eq!(realtime_resets(&r.base), 1, "one reset in all");
+    assert!(res.is_none(), "{res:?}");
+}
+
+/// STOP pressed just as an exit stop declines still sends its own reset.
+#[test]
+fn b1n_n9_a_declining_exit_never_swallows_the_persons_stop() {
+    let r = rig(vec![data(BANNER)]);
+    let person = beside(&r, "exit_stop_declining", "stop_entered", |i| {
+        serial_stop_inner(i, &nap)
+    });
+    let res = exit_stop(&r);
+    assert!(res.is_none(), "{res:?}");
+    let person = joined(&person);
+    assert_eq!(realtime_resets(&r.base), 1, "the person's own reset");
+    assert!(matches!(person, StopResult::Confirmed { .. }), "{person:?}");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// The job-line homing gate (relay kerf-own-native-gate, B1c)
+// ═══════════════════════════════════════════════════════════════════════════
+
+const HOMING_ON: &[u8] = b"$0=10\r\n$22=1\r\n$32=1\r\nok\r\n";
+const BOTH_MODES: [bool; 2] = [false, true];
+
+/// The controller's answer to the next line, behind a separator so that the
+/// drain before that line leaves it alone.
+fn answer(r: &Rig, reply: &'static [u8]) {
+    r.base.push_script(vec![sep(0), data(reply)]);
+    r.base.release_hold(SEPS[0]);
+}
+
+/// Already received when the next line is about to go out: its drain takes it.
+fn unasked(r: &Rig, line: &'static [u8]) {
+    r.base.push_script(vec![data(line)]);
+}
+
+/// A rig that has read `settings`, or has read nothing.
+fn read_rig(settings: Option<&'static [u8]>) -> Rig {
+    let r = rig(vec![]);
+    if let Some(reply) = settings {
+        answer(&r, reply);
+        send(&r, "$$").unwrap();
+    }
+    r
+}
+
+/// Homing on, and homed.
+fn homed_and_read() -> Rig {
+    let r = read_rig(Some(HOMING_ON));
+    answer(&r, OK);
+    send(&r, "$H").unwrap();
+    let v = tv(&r);
+    assert!(v.homed && v.homing == HomingSetting::On, "{v:?}");
+    r
+}
+
+fn job_line(r: &Rig, job: u64, line: &str) -> Result<SendOutcome, String> {
+    serial_send_inner(&r.inner, line, Some(job), cur(&r.inner), None)
+}
+
+fn stream(r: &Rig, job: u64, gcode: &str) -> Result<(), String> {
+    let out = serial_stream_job_inner(&r.inner, gcode, job, true, &|_| Ok(())).unwrap();
+    if out == "complete" {
+        Ok(())
+    } else {
+        Err(out)
+    }
+}
+
+/// `line` as the whole of a job, in one streaming mode.
+fn one_line(r: &Rig, job: u64, buffered: bool, line: &str) -> Result<(), String> {
+    if buffered {
+        stream(r, job, line)
+    } else {
+        plain(job_line(r, job, line)).map(|_| ())
+    }
+}
+
+/// A refusal that came beside drained lines, as the `Err` it is without them.
+fn plain(res: Result<SendOutcome, String>) -> Result<SendOutcome, String> {
+    match res {
+        Ok(out) if out.responses[0].starts_with("refused:") => {
+            assert!(!out.drained.is_empty(), "nothing to carry: {out:?}");
+            Err(out.responses[0].clone())
+        }
+        res => res,
+    }
+}
+
+/// `line` is refused with `code`, nothing of it is written, and the job is
+/// still the admitted one: it is the page that stops it.
+fn assert_line_refused(r: &Rig, job: u64, buffered: bool, line: &str, code: &str) {
+    let before = port_writes(&r.base);
+    let res = one_line(r, job, buffered, line);
+    let what = format!("{line}, buffered {buffered}");
+    assert!(
+        res.as_ref()
+            .is_err_and(|e| e.starts_with(&format!("refused: {code}:"))),
+        "{what}: {res:?}"
+    );
+    assert_eq!(port_writes(&r.base), before, "{what}: it was written");
+    assert_eq!(r.inner.session.phase.load(Ordering::SeqCst), PHASE_ACTIVE);
+}
+
+fn assert_line_written(r: &Rig, job: u64, buffered: bool, line: &str) {
+    answer(r, OK);
+    let res = one_line(r, job, buffered, line);
+    assert!(res.is_ok(), "{line}, buffered {buffered}: {res:?}");
+    assert_eq!(
+        port_writes(&r.base).last(),
+        Some(&format!("{line}\n").into_bytes()),
+        "buffered {buffered}"
+    );
+}
+
+#[test]
+fn b1c_a1_a_restart_waiting_at_the_first_line_refuses_it() {
+    for buffered in BOTH_MODES {
+        let r = homed_and_read();
+        let job = serial_job_begin_inner(&r.inner).unwrap();
+        unasked(&r, BANNER);
+        assert_line_refused(&r, job, buffered, "G21", "job-not-homed");
+    }
+}
+
+#[test]
+fn b1c_a2_a_restart_between_two_lines_refuses_the_next() {
+    let r = homed_and_read();
+    let job = serial_job_begin_inner(&r.inner).unwrap();
+    for line in ["G21", "G90", "G0 X1"] {
+        assert_line_written(&r, job, false, line);
+    }
+    unasked(&r, BANNER);
+    assert_line_refused(&r, job, false, "G1 X2", "job-not-homed");
+}
+
+/// The buffered pump ends on a banner by itself. What it reads on through is an
+/// Alarm report: the next line after it is refused all the same.
+#[test]
+fn b1c_a2_a_buffered_job_is_refused_at_the_line_after_the_home_was_lost() {
+    let r = homed_and_read();
+    let job = serial_job_begin_inner(&r.inner).unwrap();
+    // Three lines fill the controller's buffer, so the fourth waits for an ok.
+    let lines: Vec<String> = (1..=4).map(|i| format!("G1 X{i:0>37}")).collect();
+    assert_eq!(lines[0].len() + 1, 42);
+    let before = writer_bytes(&r.base.trace()).len();
+    r.base.push_script(vec![sep(0), data(ALARM0), data(OK)]);
+    r.base.release_hold(SEPS[0]);
+    let res = stream(&r, job, &lines.join("\n"));
+    assert!(
+        res.as_ref()
+            .is_err_and(|e| e.starts_with("refused: job-not-homed:")),
+        "{res:?}"
+    );
+    let written = writer_bytes(&r.base.trace());
+    assert_eq!(
+        String::from_utf8_lossy(&written[before..]),
+        format!("{}\n", lines[..3].join("\n"))
+    );
+}
+
+#[test]
+fn b1c_a3_unread_refuses_until_the_jobs_own_home() {
+    for buffered in BOTH_MODES {
+        let r = read_rig(None);
+        let job = serial_job_begin_inner(&r.inner).unwrap();
+        assert_line_refused(&r, job, buffered, "G21", "job-homing-unread");
+        assert_line_written(&r, job, false, "$H");
+        assert!(tv(&r).homed);
+        for line in ["G21", "G0 X1"] {
+            assert_line_written(&r, job, buffered, line);
+        }
+    }
+}
+
+/// A machine that does not home: the recorded whole job, unhomed, reaches the
+/// wire byte for byte.
+#[test]
+fn b1c_a4_a_machine_without_homing_gets_the_whole_job_unchanged() {
+    let lines: Vec<&str> = include_str!("../../tests/whole_job/job.gcode")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with(';'))
+        .collect();
+    assert!(lines.len() > 200, "vacuous: {} lines", lines.len());
+    let want = format!("{}\n", lines.join("\n"));
+    for buffered in BOTH_MODES {
+        let r = read_rig(Some(HOMING_OFF));
+        assert!(!tv(&r).homed);
+        let job = serial_job_begin_inner(&r.inner).unwrap();
+        let before = writer_bytes(&r.base.trace()).len();
+        if buffered {
+            let oks = "ok\r\n".repeat(lines.len()).into_bytes();
+            answer(&r, Box::leak(oks.into_boxed_slice()));
+            assert_eq!(stream(&r, job, &lines.join("\n")), Ok(()));
+        } else {
+            for line in &lines {
+                answer(&r, OK);
+                job_line(&r, job, line).unwrap();
+            }
+        }
+        let written = writer_bytes(&r.base.trace());
+        assert_eq!(String::from_utf8_lossy(&written[before..]), want);
+    }
+}
+
+const NOT_EXEMPT: [&str; 11] = [
+    "G0 X1",
+    "M4 S10",
+    "M5 S100",
+    "M5 G0 X1",
+    "G21",
+    "$HX",
+    "S0",
+    "M5 ; laser off",
+    "m5",
+    "M05",
+    "$h",
+];
+
+#[test]
+fn b1c_a5_only_the_exact_m5_and_home_pass_unhomed() {
+    for (settings, code) in [
+        (Some(HOMING_ON), "job-not-homed"),
+        (None, "job-homing-unread"),
+    ] {
+        for buffered in BOTH_MODES {
+            for line in ["M5", "$H"] {
+                let r = read_rig(settings);
+                let job = serial_job_begin_inner(&r.inner).unwrap();
+                assert_line_written(&r, job, buffered, line);
+            }
+            for line in NOT_EXEMPT {
+                let r = read_rig(settings);
+                let job = serial_job_begin_inner(&r.inner).unwrap();
+                assert_line_refused(&r, job, buffered, line, code);
+            }
+        }
+    }
+}
+
+#[test]
+fn b1c_a5_a_machine_without_homing_is_refused_none_of_them() {
+    for buffered in BOTH_MODES {
+        for line in NOT_EXEMPT.into_iter().chain(["M5", "$H"]) {
+            let r = read_rig(Some(HOMING_OFF));
+            let job = serial_job_begin_inner(&r.inner).unwrap();
+            assert_line_written(&r, job, buffered, line);
+        }
+    }
+}
+
+#[test]
+fn b1c_a6_a_job_does_not_home_out_of_a_lock_kerf_did_not_cause() {
+    for (settings, next) in [
+        (Some(HOMING_ON), Some("job-not-homed")),
+        (None, Some("job-homing-unread")),
+        (Some(HOMING_OFF), None),
+    ] {
+        let r = read_rig(settings);
+        let job = serial_job_begin_inner(&r.inner).unwrap();
+        unasked(&r, b"ALARM:1\r\n");
+        assert_line_refused(&r, job, false, "$H", "job-locked");
+        assert_line_written(&r, job, false, "M5");
+        // Every other line goes by `$22`, locked or not.
+        match next {
+            Some(code) => assert_line_refused(&r, job, false, "G21", code),
+            None => assert_line_written(&r, job, false, "G21"),
+        }
+    }
+}
+
+/// `res` is a refusal with `code` that brings `lines`, which its drain read.
+fn assert_refused_beside(res: Result<SendOutcome, String>, code: &str, lines: &[&str]) {
+    let out = res.unwrap_or_else(|e| panic!("{code}: the drained lines are lost: {e}"));
+    assert_eq!(out.responses.len(), 1, "{out:?}");
+    assert!(
+        out.responses[0].starts_with(&format!("refused: {code}:")),
+        "{out:?}"
+    );
+    assert_eq!(out.drained, lines, "{code}");
+}
+
+/// The alarm behind a refusal leaves the port with the drain before it. It must
+/// reach the page, or the panel names an older one as the cause.
+#[test]
+fn b1c_w1_a_refused_job_line_brings_the_alarm_that_was_waiting() {
+    let r = homed_and_read();
+    let job = serial_job_begin_inner(&r.inner).unwrap();
+    assert_line_written(&r, job, false, "G21");
+    let before = port_writes(&r.base);
+    unasked(&r, b"ALARM:1\r\n");
+    let res = job_line(&r, job, "G1 X2");
+    assert_refused_beside(res, "job-not-homed", &["ALARM:1"]);
+    // Read once, told once: the next refusal has nothing to bring.
+    let res = job_line(&r, job, "G1 X2");
+    assert!(refused_with(&res, "job-not-homed"), "{res:?}");
+    assert_eq!(port_writes(&r.base), before, "nothing was written");
+
+    // The job's own home.
+    let r = read_rig(Some(HOMING_ON));
+    let job = serial_job_begin_inner(&r.inner).unwrap();
+    let before = port_writes(&r.base);
+    unasked(&r, b"ALARM:1\r\n");
+    assert_refused_beside(job_line(&r, job, "$H"), "job-locked", &["ALARM:1"]);
+    assert_eq!(port_writes(&r.base), before, "nothing was written");
+}
+
+/// A restart that says it is locked: the banner is dropped as ever, the message
+/// comes with the refusal, and there is no alarm for the page to end the job on.
+#[test]
+fn b1c_w1_a_refused_job_line_brings_the_message_of_a_restart() {
+    let r = homed_and_read();
+    let job = serial_job_begin_inner(&r.inner).unwrap();
+    unasked(&r, BANNER);
+    unasked(&r, b"[MSG:'$H'|'$X' to unlock]\r\n");
+    let res = job_line(&r, job, "G21");
+    assert_refused_beside(res, "job-not-homed", &["[MSG:'$H'|'$X' to unlock]"]);
+}
+
+#[test]
+fn b1c_w1_a_refused_jog_brings_the_alarm_that_was_waiting() {
+    let r = mm_rig(vec![]);
+    let seq = basis(&r);
+    unasked(&r, b"ALARM:1\r\n");
+    assert_refused_beside(jog(&r, seq), "not-homed", &["ALARM:1"]);
+    assert_eq!(jog_bytes_written(&r), 0);
+}
+
+/// Buffered, the console gets the alarm before the first line is tried. The
+/// job's result is that alarm, and not the refusal it led to.
+#[test]
+fn b1c_w1_a_buffered_job_refused_behind_an_alarm_ends_as_that_alarm() {
+    for (waiting, ends) in [
+        (b"ALARM:1\r\n".as_slice(), "alarm: ALARM:1"),
+        // Control: a restart is no alarm.
+        (BANNER, "refused: job-not-homed:"),
+    ] {
+        let r = homed_and_read();
+        let job = serial_job_begin_inner(&r.inner).unwrap();
+        let before = port_writes(&r.base);
+        unasked(&r, waiting);
+        let said = std::cell::RefCell::new(Vec::new());
+        let out = serial_stream_job_inner(&r.inner, "G21\nG0 X1", job, true, &|event| {
+            if let JobEvent::Console { text } = event {
+                said.borrow_mut().push(text);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(out.starts_with(ends), "{out}");
+        let alarms: &[&str] = if waiting == BANNER { &[] } else { &["ALARM:1"] };
+        assert_eq!(said.into_inner(), alarms);
+        assert_eq!(port_writes(&r.base), before, "nothing was written");
+    }
+}
+
+/// Control for A6: out of the lock Kerf's own reset left, the job homes.
+#[test]
+fn b1c_a6_a_job_homes_out_of_kerfs_own_lock() {
+    let r = read_rig(Some(HOMING_ON));
+    unasked(&r, BANNER);
+    stop(&r);
+    answer(&r, ALARM0);
+    assert!(reset_lock_after_poll(&r));
+    let job = serial_job_begin_inner(&r.inner).unwrap();
+    answer(&r, b"error:9\r\n");
+    job_line(&r, job, "M5").unwrap();
+    assert_line_written(&r, job, false, "$H");
+    assert_line_written(&r, job, false, "G21");
+}
+
+/// A stop takes the home away too. Its refusal must stay `not-admitted`, which
+/// the page answers with nothing, and not a `job-` one, which it answers with a
+/// stop: that would be a second reset.
+#[test]
+fn b1c_a8_a_stopped_jobs_line_reads_as_not_admitted() {
+    let r = homed_and_read();
+    let job = serial_job_begin_inner(&r.inner).unwrap();
+    {
+        let held = r.inner.session.submit.lock().unwrap();
+        r.inner.session.close_admission(&held);
+    }
+    assert!(!tv(&r).homed);
+    // Past the early checks, as a line is that was waiting for `submit`.
+    let res = r
+        .inner
+        .session
+        .admit_and_write(job, JobLine::Other, || panic!("written"));
+    let e = res.unwrap_err();
+    assert!(e.starts_with("refused: not-admitted:"), "{e}");
+}
+
+/// What Kerf itself may do between two lines of a good job does not end it, on
+/// a machine without homing and on a homed one.
+#[test]
+fn b1c_a9_nothing_kerf_does_itself_ends_a_good_job() {
+    for r in [read_rig(Some(HOMING_OFF)), homed_and_read()] {
+        let job = serial_job_begin_inner(&r.inner).unwrap();
+        assert_line_written(&r, job, false, "G1 X1 F100");
+
+        answer(&r, b"error:8\r\n");
+        send(&r, "$$").unwrap();
+        assert_line_written(&r, job, false, "G1 X2");
+
+        answer(&r, RUN0);
+        assert_eq!(poll(&r).kind, StatusKind::Report);
+        assert_line_written(&r, job, false, "G1 X3");
+
+        let res = send(&r, "G0\tX1");
+        assert!(refused_with(&res, "malformed"), "{res:?}");
+        let res = jog(&r, basis(&r));
+        assert!(refused_with(&res, "job-active"), "{res:?}");
+        assert_line_written(&r, job, false, "G1 X4");
+    }
 }

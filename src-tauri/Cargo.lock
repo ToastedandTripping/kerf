@@ -2347,9 +2347,10 @@ dependencies = [
 
 [[package]]
 name = "kerf"
-version = "0.8.33"
+version = "0.8.34"
 dependencies = [
  "base64 0.22.1",
+ "gtk",
  "image 0.25.9",
  "imageproc",
  "keepawake",

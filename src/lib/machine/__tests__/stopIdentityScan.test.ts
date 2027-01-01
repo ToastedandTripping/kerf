@@ -97,6 +97,11 @@ const STOP_CALLERS: Site[] = [
   ["commands/serial.rs", "serial_stream_job_inner", "serial_stop_inner", 1],
   ["commands/serial.rs", "serial_abort_job", "serial_stop_inner", 1],
   ["commands/serial.rs", "serial_stop", "serial_stop_inner", 1],
+  // The conditional stop has one caller: Kerf going away.
+  ["commands/window_close.rs", "stop_at_exit", "serial_stop_if_unsettled", 1],
+  // The body that sends the reset: reached by a claimed stop only.
+  ["commands/serial.rs", "serial_stop_inner", "send_claimed_stop", 1],
+  ["commands/serial.rs", "serial_stop_if_unsettled", "send_claimed_stop", 1],
 ];
 
 /** Every production write call: one line per place. The first block writes to
@@ -106,14 +111,13 @@ const WRITES: Site[] = [
   ["commands/serial.rs", "serial_connect_inner", "write_all(", 1],
   ["commands/serial.rs", "serial_send_inner", "write_all(", 3],
   ["commands/serial.rs", "send_byte_inner", "write_all(", 1],
-  ["commands/serial.rs", "serial_stop_inner", "write_all(", 2],
+  ["commands/serial.rs", "send_claimed_stop", "write_all(", 2],
   ["commands/serial_pump.rs", "run_buffered_pump_noted", "write_all(", 1],
+  // The recorder's port: it passes on the write it was given, and adds none.
+  ["commands/serial_recorder.rs", "write", ".write(", 1],
   // Formatting and other writes that never reach the port.
   ["engine/limits.rs", "fmt", "write!(", 2],
-  // When kerf-recorder-r1 merges, uncomment (a delegating port write, and a
-  // format into a memory buffer):
-  // ["commands/serial_recorder.rs", "write", ".write(", 1],
-  // ["commands/serial_recorder.rs", "why", "write!(", 1],
+  ["commands/serial_recorder.rs", "why", "write!(", 1],
 ];
 
 describe("Rust: who can stop, and who can write", () => {
@@ -125,12 +129,16 @@ describe("Rust: who can stop, and who can write", () => {
     expect(after!.length).toBeGreaterThanOrEqual(5);
   });
 
-  it("has exactly the known stop callers, by every mention of the three names", () => {
-    const found = sites(/\b(serial_stop_inner|disconnect_inner_with_job|disconnect_inner)\b/g);
+  it("has exactly the known stop callers, by every mention of the five names", () => {
+    const found = sites(
+      /\b(serial_stop_inner|serial_stop_if_unsettled|send_claimed_stop|disconnect_inner_with_job|disconnect_inner)\b/g
+    );
     expect(found.uses).toEqual(expected(STOP_CALLERS));
     expect(found.declared.sort()).toEqual([
       "commands/serial.rs disconnect_inner",
       "commands/serial.rs disconnect_inner_with_job",
+      "commands/serial.rs send_claimed_stop",
+      "commands/serial.rs serial_stop_if_unsettled",
       "commands/serial.rs serial_stop_inner",
     ]);
   });

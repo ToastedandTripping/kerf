@@ -61,6 +61,21 @@ pub struct ImageEngraveRequest {
     pub scan_motion: Option<ScanMotion>, // Optional acceleration + rapid rate for gap optimization
 }
 
+/// What the owner reads when a picture is over either size limit.
+const PICTURE_TOO_BIG: &str = "This picture makes too many moves for one job. \
+Use a wider line interval, fewer passes, or a smaller size.";
+
+/// Put plain words on a limit error where it leaves the picture path. Other
+/// errors, and the limits' own text for vector fills, are left alone.
+fn picture_error(e: String) -> String {
+    if e.contains("limit exceeded") {
+        eprintln!("[image_gcode_gen] {}", e);
+        PICTURE_TOO_BIG.to_string()
+    } else {
+        e
+    }
+}
+
 fn default_s_value_max() -> f64 {
     1000.0
 }
@@ -89,9 +104,22 @@ pub fn preview_dither(req: &ImageEngraveRequest) -> Result<(Vec<u8>, u32, u32), 
         image::Luma([composited.round() as u8])
     });
 
+    // Every setting that changes a shade, as one table: adjustments, then curve.
+    let shades = shade_table(req);
+
+    // How much of each pixel is picture: 0 is nothing there, 255 is all picture.
+    // With Invert on, or an old curve that burns white, the see-through part is
+    // what burns (a reverse engraving), so there it counts as white picture.
+    let curve_burns_white = power_curve_table(req).is_some_and(|curve| curve[255] < 255);
+    let see_through_burns = req.invert || curve_burns_white;
+    let mut cover = image::GrayImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let alpha = rgba.get_pixel(x, y)[3];
+        image::Luma([if see_through_burns { 255 } else { alpha }])
+    });
+
     // 2.5. Background removal (corner-sample dominant color → threshold to white)
     let gray = if req.remove_background {
-        remove_background(&gray, req.bg_tolerance)
+        remove_background(&gray, &mut cover, req.bg_tolerance)
     } else {
         gray
     };
@@ -104,18 +132,24 @@ pub fn preview_dither(req: &ImageEngraveRequest) -> Result<(Vec<u8>, u32, u32), 
     });
     let target_w = (req.width / interval).round().max(1.0) as u32;
     let target_h = (req.height / interval).round().max(1.0) as u32;
-    limits::check_raster_pixels(target_w as usize, target_h as usize).map_err(|e| e.to_string())?;
+    limits::check_raster_pixels(target_w as usize, target_h as usize)
+        .map_err(|e| picture_error(e.to_string()))?;
     let resized = image::imageops::resize(&gray, target_w, target_h, FilterType::Lanczos3);
 
-    // 4. Apply adjustments
+    // 4. Apply adjustments and the power curve. Where the picture has see-through
+    // or removed parts, only the picture's own shade changes: nothing stays white.
     let mut pixels: Vec<u8> = resized.into_raw();
-    apply_adjustments(
-        &mut pixels,
-        req.brightness,
-        req.contrast,
-        req.gamma,
-        req.invert,
-    );
+    let changes_shades = shades.iter().enumerate().any(|(i, &s)| s as usize != i);
+    if changes_shades && cover.pixels().any(|c| c[0] < 255) {
+        let cover = resize_cover(&cover, target_w, target_h);
+        for (pixel, &c) in pixels.iter_mut().zip(cover.as_raw()) {
+            *pixel = shade_over_white(*pixel, c, &shades);
+        }
+    } else {
+        for pixel in pixels.iter_mut() {
+            *pixel = shades[*pixel as usize];
+        }
+    }
 
     // 4.25. F5: Apply mirror transforms (pixel buffer flips)
     // scale_x < 0 → flip horizontally (reverse each row)
@@ -134,16 +168,6 @@ pub fn preview_dither(req: &ImageEngraveRequest) -> Result<(Vec<u8>, u32, u32), 
             let bot = (h - 1 - row) * w;
             for col in 0..w {
                 pixels.swap(top + col, bot + col);
-            }
-        }
-    }
-
-    // 4.5. Apply power curve
-    if let Some(ref curve_points) = req.power_curve {
-        if curve_points.len() >= 2 {
-            let lut = build_power_curve_lut(curve_points);
-            for pixel in pixels.iter_mut() {
-                *pixel = lut[*pixel as usize];
             }
         }
     }
@@ -218,6 +242,68 @@ fn apply_adjustments(pixels: &mut [u8], brightness: f64, contrast: f64, gamma: f
     for pixel in pixels.iter_mut() {
         *pixel = lut[*pixel as usize];
     }
+}
+
+/// The layer's power curve as a table, if it has one (two points or more).
+fn power_curve_table(req: &ImageEngraveRequest) -> Option<[u8; 256]> {
+    req.power_curve
+        .as_ref()
+        .filter(|points| points.len() >= 2)
+        .map(|points| build_power_curve_lut(points))
+}
+
+/// What the adjustments and then the power curve make of each shade.
+fn shade_table(req: &ImageEngraveRequest) -> [u8; 256] {
+    let mut shades: [u8; 256] = std::array::from_fn(|i| i as u8);
+    apply_adjustments(
+        &mut shades,
+        req.brightness,
+        req.contrast,
+        req.gamma,
+        req.invert,
+    );
+    if let Some(curve) = power_curve_table(req) {
+        for shade in shades.iter_mut() {
+            *shade = curve[*shade as usize];
+        }
+    }
+    shades
+}
+
+/// Resize the cover the way the picture is resized. The filter rings: it leaves
+/// a little cover a few pixels outside a sharp edge, which would then burn as
+/// picture. So where an output pixel holds only empty source pixels, it is empty.
+fn resize_cover(cover: &image::GrayImage, width: u32, height: u32) -> image::GrayImage {
+    // The source pixels that output pixel `at` touches, along one side.
+    let under = |at: u32, source: u32, target: u32| {
+        let (at, source, target) = (at as u64, source as u64, target as u64);
+        (at * source / target) as u32..((at + 1) * source).div_ceil(target) as u32
+    };
+    let mut resized = image::imageops::resize(cover, width, height, FilterType::Lanczos3);
+    for (y, row) in resized.enumerate_rows_mut() {
+        let column_has_picture: Vec<bool> = (0..cover.width())
+            .map(|sx| under(y, cover.height(), height).any(|sy| cover.get_pixel(sx, sy)[0] > 0))
+            .collect();
+        for (x, _, covered) in row {
+            if !under(x, cover.width(), width).any(|sx| column_has_picture[sx as usize]) {
+                covered[0] = 0;
+            }
+        }
+    }
+    resized
+}
+
+/// `laid` is a shade already laid on white, `cover` how much of it is picture.
+/// Take the white out, change the picture's own shade, lay it on white again.
+fn shade_over_white(laid: u8, cover: u8, shades: &[u8; 256]) -> u8 {
+    if cover == 0 {
+        return 255;
+    }
+    let part = cover as f64 / 255.0;
+    let own = (255.0 - (255 - laid) as f64 / part)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    (255.0 - (255 - shades[own as usize]) as f64 * part).round() as u8
 }
 
 /// Build a 256-entry lookup table from power curve control points.
@@ -377,7 +463,8 @@ fn generate_scan_gcode(
     } else {
         0.1
     });
-    limits::check_raster_pixels(width as usize, height as usize).map_err(|e| e.to_string())?;
+    limits::check_raster_pixels(width as usize, height as usize)
+        .map_err(|e| picture_error(e.to_string()))?;
     let s_max = (req.power / 100.0 * req.s_value_max).round();
     // W4: same cross-clamp as the vector path. Here the hazard is different but
     // the same class: grayscale interpolates each pixel between s_min and s_max
@@ -435,7 +522,8 @@ fn generate_scan_gcode(
         "; KERF:PREAMBLE_END".to_string(),
     ];
 
-    let scan_result = scan_mask_to_gcode(pixels, width as usize, height as usize, &params)?;
+    let scan_result = scan_mask_to_gcode(pixels, width as usize, height as usize, &params)
+        .map_err(picture_error)?;
 
     // Prepend preamble to the scanner's output
     preamble_lines.push(scan_result.gcode);
@@ -499,8 +587,13 @@ pub(crate) fn estimate_simple_time(cut_dist: &f64, travel_dist: &f64, speed_mm_s
 
 /// Remove background from a grayscale image by sampling the 4 corners,
 /// determining the dominant background luma, and setting pixels within
-/// `tolerance` brightness levels of it to white (255 = no engrave).
-fn remove_background(gray: &image::GrayImage, tolerance: f64) -> image::GrayImage {
+/// `tolerance` brightness levels of it to white (255 = no engrave). Those pixels
+/// are also marked empty in `cover`, so no later adjustment can make them burn.
+fn remove_background(
+    gray: &image::GrayImage,
+    cover: &mut image::GrayImage,
+    tolerance: f64,
+) -> image::GrayImage {
     let (w, h) = gray.dimensions();
     if w == 0 || h == 0 {
         return gray.clone();
@@ -518,9 +611,10 @@ fn remove_background(gray: &image::GrayImage, tolerance: f64) -> image::GrayImag
     let bg_luma: f64 = corners.iter().sum::<f64>() / corners.len() as f64;
 
     let mut out = gray.clone();
-    for pixel in out.pixels_mut() {
+    for (pixel, covered) in out.pixels_mut().zip(cover.pixels_mut()) {
         if (pixel[0] as f64 - bg_luma).abs() <= tolerance {
             *pixel = image::Luma([255u8]);
+            *covered = image::Luma([0u8]);
         }
     }
     out
@@ -887,6 +981,79 @@ mod tests {
         );
     }
 
+    /// Middle of the only powered stretch of a program.
+    fn only_burn_middle(gcode: &str) -> (f64, f64) {
+        let word = |line: &str, letter: char| -> Option<f64> {
+            line.split_whitespace()
+                .find_map(|t| t.strip_prefix(letter))
+                .and_then(|v| v.parse().ok())
+        };
+        let (mut x, mut y) = (0.0, 0.0);
+        let mut burns = Vec::new();
+        for line in gcode.lines() {
+            if !line.starts_with("G0 ") && !line.starts_with("G1 ") {
+                continue;
+            }
+            let (nx, ny) = (word(line, 'X').unwrap_or(x), word(line, 'Y').unwrap_or(y));
+            if line.starts_with("G1 ") && word(line, 'S').is_some_and(|s| s > 0.0) {
+                burns.push(((x + nx) / 2.0, (y + ny) / 2.0));
+            }
+            (x, y) = (nx, ny);
+        }
+        assert_eq!(burns.len(), 1, "one burning stretch expected:\n{gcode}");
+        burns[0]
+    }
+
+    /// T1-5: the engine's own flips and turn, from the picture file to the
+    /// program. A 4 x 3 mm picture at 10, 10 with one black pixel at top left.
+    /// Every point is worked out by hand from how the canvas shows it: flipped
+    /// first, then turned clockwise about its middle (12, 11.5).
+    #[test]
+    fn picture_lands_the_way_it_is_shown() {
+        let mut pixels = [(255, 255, 255, 255); 12];
+        pixels[0] = (0, 0, 0, 255);
+        let image_data = make_rgba_png_base64(4, 3, &pixels);
+
+        // name, scale x, scale y, turn, where the black pixel shows on the canvas
+        let cases = [
+            ("plain", 1.0, 1.0, 0.0, (10.5, 10.5)),
+            ("flip X", -1.0, 1.0, 0.0, (13.5, 10.5)),
+            ("flip Y", 1.0, -1.0, 0.0, (10.5, 12.5)),
+            ("flip both", -1.0, -1.0, 0.0, (13.5, 12.5)),
+            ("turned 90", 1.0, 1.0, 90.0, (13.0, 10.0)),
+            ("flip X, turned 90", -1.0, 1.0, 90.0, (13.0, 13.0)),
+        ];
+        for (name, scale_x, scale_y, rotation, (shown_x, shown_y)) in cases {
+            for origin_top in [false, true] {
+                let req = ImageEngraveRequest {
+                    image_data: image_data.clone(),
+                    x: 10.0,
+                    y: 10.0,
+                    width: 4.0,
+                    height: 3.0,
+                    scale_x,
+                    scale_y,
+                    rotation,
+                    origin_top,
+                    dither: "threshold".to_string(),
+                    ..base_req()
+                };
+                let gcode = generate(&req).expect("generates").gcode;
+                let (x, y) = only_burn_middle(&gcode);
+                let want_y = if origin_top {
+                    -shown_y
+                } else {
+                    100.0 - shown_y
+                };
+                assert!(
+                    (x - shown_x).abs() < 1e-6 && (y - want_y).abs() < 1e-6,
+                    "{name}, origin top {origin_top}: burns at {x}, {y}, \
+                     shown at {shown_x}, {want_y}"
+                );
+            }
+        }
+    }
+
     /// F5: image_to_grbl with zero rotation is equivalent to direct Y-flip.
     #[test]
     fn f5_image_to_grbl_no_rotation_matches_direct_y_flip() {
@@ -1200,12 +1367,30 @@ mod tests {
             result.is_err(),
             "preview_dither should reject oversized raster"
         );
-        let err = result.unwrap_err();
-        assert!(
-            err.contains("limit exceeded") || err.contains("raster size"),
-            "Error should mention limit, got: {}",
-            err
-        );
+        assert_eq!(result.unwrap_err(), PICTURE_TOO_BIG);
+    }
+
+    /// B4-5: a picture whose tone changes make too many moves is refused in
+    /// plain words. 4 striped pixels are 4 burns and a lead-in, 5 moves a pass.
+    #[test]
+    fn b45_picture_over_the_move_cap_is_refused_in_plain_words() {
+        let stripes = [
+            (0, 0, 0, 255),
+            (100, 100, 100, 255),
+            (0, 0, 0, 255),
+            (100, 100, 100, 255),
+        ];
+        let req = ImageEngraveRequest {
+            image_data: make_rgba_png_base64(4, 1, &stripes),
+            width: 4.0,
+            height: 1.0,
+            passes: 2,
+            ..base_req()
+        };
+        let fits = limits::with_max_moves(10, || generate(&req)).expect("10 moves fit");
+        assert_eq!(fits.moves.len(), 10);
+        let refused = limits::with_max_moves(9, || generate(&req));
+        assert_eq!(refused.expect_err("10 moves, cap 9"), PICTURE_TOO_BIG);
     }
 
     // ─── TB3: power-curve preset direction (kerf-power-curve-presets) ───────
@@ -1538,5 +1723,288 @@ mod tests {
                 assert_eq!(actual, expected, "N3 golden mismatch for '{name}'");
             }
         }
+    }
+
+    // ─── B4-2: nothing there stays blank ─────────────────────────────────────
+
+    const NOTHING: (u8, u8, u8, u8) = (0, 0, 0, 0);
+
+    fn opaque(shade: u8) -> (u8, u8, u8, u8) {
+        (shade, shade, shade, 255)
+    }
+
+    /// One row of pixels at 1 mm each, grayscale, so shades come out as they are.
+    fn b42_req(row: &[(u8, u8, u8, u8)]) -> ImageEngraveRequest {
+        ImageEngraveRequest {
+            image_data: make_rgba_png_base64(row.len() as u32, 1, row),
+            width: row.len() as f64,
+            height: 1.0,
+            ..base_req()
+        }
+    }
+
+    fn b42_shades(req: &ImageEngraveRequest) -> Vec<u8> {
+        preview_dither(req).expect("preview_dither").0
+    }
+
+    /// A removed background burned solid under Invert, and as scattered dots
+    /// under a darker Brightness. It stays blank under every setting.
+    #[test]
+    fn b42_removed_background_stays_blank() {
+        let picture = [opaque(40), opaque(250), opaque(40)];
+        let base = || ImageEngraveRequest {
+            remove_background: true,
+            ..b42_req(&picture)
+        };
+
+        let invert = b42_shades(&ImageEngraveRequest {
+            invert: true,
+            ..base()
+        });
+        assert_eq!(invert, [255, 5, 255], "Invert");
+
+        let darker = b42_shades(&ImageEngraveRequest {
+            brightness: -20.0,
+            ..base()
+        });
+        assert_eq!(darker, [255, 199, 255], "Brightness -20");
+
+        let flat = b42_shades(&ImageEngraveRequest {
+            contrast: -50.0,
+            ..base()
+        });
+        assert_eq!(flat, [255, 189, 255], "Contrast -50");
+
+        for curve in [TB3_OLD_S_CURVE, TB3_OLD_POSTERIZE] {
+            let old = b42_shades(&ImageEngraveRequest {
+                power_curve: Some(curve.to_vec()),
+                ..base()
+            });
+            let logo = build_power_curve_lut(curve)[250];
+            assert_eq!(old, [255, logo, 255], "a curve that burns white");
+        }
+    }
+
+    /// The see-through part is not a shade: Brightness, Contrast, Gamma and an
+    /// ordinary curve leave it blank, and change a half-clear pixel by the
+    /// picture's own shade. The last pixel is black at alpha 128: laid on white
+    /// it is 127, and its own shade is 0.
+    #[test]
+    fn b42_see_through_stays_blank_unless_inverted() {
+        let picture = [opaque(0), NOTHING, (0, 0, 0, 128)];
+
+        let darker = b42_shades(&ImageEngraveRequest {
+            brightness: -20.0,
+            ..b42_req(&picture)
+        });
+        assert_eq!(darker, [0, 255, 127], "Brightness -20");
+
+        let flat = b42_shades(&ImageEngraveRequest {
+            contrast: -50.0,
+            ..b42_req(&picture)
+        });
+        assert_eq!(flat, [64, 255, 159], "Contrast -50");
+
+        let gamma = b42_shades(&ImageEngraveRequest {
+            gamma: 2.0,
+            ..b42_req(&picture)
+        });
+        assert_eq!(gamma, [0, 255, 127], "Gamma 2");
+
+        let curve = b42_shades(&ImageEngraveRequest {
+            power_curve: Some(TB3_POSTERIZE.to_vec()),
+            ..b42_req(&picture)
+        });
+        assert_eq!(curve, [0, 255, 127], "Posterize");
+    }
+
+    /// Unchanged on purpose: with Invert, or an old curve that burns white, the
+    /// see-through surround is what engraves, and blanking it would leave the
+    /// job empty. The shades are those of the picture laid on white first.
+    #[test]
+    fn b42_reverse_engraving_of_a_see_through_picture_is_unchanged() {
+        let picture = [opaque(0), NOTHING, (0, 0, 0, 128)];
+
+        let invert = b42_shades(&ImageEngraveRequest {
+            invert: true,
+            ..b42_req(&picture)
+        });
+        assert_eq!(invert, [255, 0, 128], "Invert");
+
+        for curve in [TB3_OLD_S_CURVE, TB3_OLD_POSTERIZE] {
+            let old = b42_shades(&ImageEngraveRequest {
+                power_curve: Some(curve.to_vec()),
+                ..b42_req(&picture)
+            });
+            let lut = build_power_curve_lut(curve);
+            assert_eq!(old, [lut[0], lut[255], lut[127]]);
+            assert_eq!(old[..2], [255, 0], "black bare, surround at full power");
+        }
+    }
+
+    /// Both at once: under Invert the removed part is blank while a clear hole
+    /// in the picture still counts as white.
+    #[test]
+    fn b42_invert_blanks_only_what_was_removed() {
+        let req = ImageEngraveRequest {
+            remove_background: true,
+            invert: true,
+            ..b42_req(&[opaque(40), NOTHING, opaque(40)])
+        };
+        assert_eq!(b42_shades(&req), [255, 0, 255]);
+    }
+
+    /// With nothing adjusted, and for a picture with nothing missing, the shades
+    /// are the ones Kerf has always made.
+    #[test]
+    fn b42_other_pictures_keep_their_shades() {
+        let faint = [opaque(0), NOTHING, (100, 100, 100, 77)];
+        assert_eq!(b42_shades(&b42_req(&faint)), [0, 255, 208]);
+        let linear = b42_shades(&ImageEngraveRequest {
+            power_curve: Some(TB3_LINEAR.to_vec()),
+            ..b42_req(&faint)
+        });
+        assert_eq!(linear, [0, 255, 208], "Linear changes nothing");
+
+        let solid = b42_shades(&ImageEngraveRequest {
+            brightness: -20.0,
+            ..b42_req(&[opaque(255), opaque(100), opaque(0)])
+        });
+        assert_eq!(solid, [204, 49, 0], "a white pixel in a solid picture");
+    }
+
+    /// The empty parts must follow the picture when it is flipped or resized.
+    #[test]
+    fn b42_blank_parts_follow_a_flip_and_a_resize() {
+        let flipped = ImageEngraveRequest {
+            remove_background: true,
+            invert: true,
+            scale_x: -1.0,
+            ..b42_req(&[opaque(40), opaque(40), opaque(250), opaque(40)])
+        };
+        assert_eq!(b42_shades(&flipped), [255, 5, 255, 255]);
+
+        // 6 background, 12 logo, 6 background, at two dots a pixel. The points
+        // checked are more than the filter's reach (3 pixels) from an edge.
+        let row: Vec<_> = (0..24)
+            .map(|i| opaque(if (6..18).contains(&i) { 250 } else { 40 }))
+            .collect();
+        let doubled = b42_shades(&ImageEngraveRequest {
+            remove_background: true,
+            invert: true,
+            width: 48.0,
+            ..b42_req(&row)
+        });
+        assert_eq!(doubled.len(), 48);
+        assert_eq!((doubled[0], doubled[24], doubled[47]), (255, 5, 255));
+    }
+
+    /// 60 pixels in a line, the middle 20 of them artwork, sharp edges, resized
+    /// to `dots` across, or down when `tall`.
+    fn b42_line(
+        around: (u8, u8, u8, u8),
+        artwork: u8,
+        dots: u32,
+        tall: bool,
+    ) -> ImageEngraveRequest {
+        let line: Vec<_> = (0..60)
+            .map(|i| match i {
+                20..=39 => opaque(artwork),
+                _ => around,
+            })
+            .collect();
+        let (columns, rows) = if tall { (1, 60) } else { (60, 1) };
+        let (width, height) = if tall { (1, dots) } else { (dots, 1) };
+        ImageEngraveRequest {
+            image_data: make_rgba_png_base64(columns, rows, &line),
+            width: width as f64,
+            height: height as f64,
+            ..base_req()
+        }
+    }
+
+    /// Resizing leaves a faint ring just outside a sharp edge. An adjustment read
+    /// that ring as picture and burned a thin outline on bare material. Every dot
+    /// with no artwork in it is blank, right up to the edge.
+    #[test]
+    fn b42_no_outline_burns_around_a_resized_picture() {
+        for (dots, tall) in [(200, false), (30, false), (200, true), (30, true)] {
+            let see_through = || b42_line(NOTHING, 0, dots, tall);
+            let brighter = ImageEngraveRequest {
+                brightness: 20.0,
+                ..see_through()
+            };
+            let contrast = ImageEngraveRequest {
+                contrast: 20.0,
+                ..see_through()
+            };
+            let removed = ImageEngraveRequest {
+                remove_background: true,
+                invert: true,
+                ..b42_line(opaque(40), 250, dots, tall)
+            };
+            for (name, req, artwork) in [
+                ("Brightness +20", brighter, 51),
+                ("Contrast +20", contrast, 0),
+                ("removed background, Invert", removed, 5),
+            ] {
+                let shades = b42_shades(&req);
+                assert_eq!(shades.len(), dots as usize);
+                assert_eq!(shades[dots as usize / 2], artwork, "{name}: the artwork");
+                for (i, &shade) in shades.iter().enumerate() {
+                    // The dot spans source pixels i*60/dots to (i+1)*60/dots.
+                    let i = i as u32;
+                    if (i + 1) * 60 <= 20 * dots || i * 60 >= 40 * dots {
+                        assert_eq!(shade, 255, "{name}: dot {i} of {dots}, tall {tall}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Unchanged on purpose: a resized see-through picture with nothing adjusted,
+    /// or with Invert, keeps every shade, the ring at its edges included.
+    #[test]
+    fn b42_a_resized_picture_keeps_its_shades_when_unadjusted_or_inverted() {
+        let laid = image::GrayImage::from_fn(60, 1, |x, _| {
+            image::Luma([if (20..40).contains(&x) { 0u8 } else { 255 }])
+        });
+        let plain = image::imageops::resize(&laid, 200, 1, FilterType::Lanczos3).into_raw();
+        assert_eq!(b42_shades(&b42_line(NOTHING, 0, 200, false)), plain);
+
+        let inverted: Vec<u8> = plain.iter().map(|&shade| 255 - shade).collect();
+        let req = ImageEngraveRequest {
+            invert: true,
+            ..b42_line(NOTHING, 0, 200, false)
+        };
+        assert_eq!(b42_shades(&req), inverted);
+    }
+
+    /// The whole program, worked out by hand: only the logo in the middle burns.
+    #[test]
+    fn b42_programs_burn_only_the_picture() {
+        let program = |s: u32| {
+            format!(
+                "G21 ; mm mode\nG90 ; absolute positioning\nM5 ; laser off\n\
+                 ; Image engrave: 4x1 px, interval 1mm\n; KERF:PREAMBLE_END\n\
+                 M4 S0\nG0 X1.000 Y99.500 S0\nG1 X3.000 F6000 S{s}"
+            )
+        };
+
+        let removed = ImageEngraveRequest {
+            remove_background: true,
+            invert: true,
+            ..b42_req(&[opaque(40), opaque(250), opaque(250), opaque(40)])
+        };
+        assert_eq!(generate(&removed).expect("generates").gcode, program(980));
+
+        let see_through = ImageEngraveRequest {
+            brightness: -20.0,
+            ..b42_req(&[NOTHING, opaque(0), opaque(0), NOTHING])
+        };
+        assert_eq!(
+            generate(&see_through).expect("generates").gcode,
+            program(1000)
+        );
     }
 }

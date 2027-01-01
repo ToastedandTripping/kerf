@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import type { CSSProperties } from "react";
 import { useStore } from "../../app/store";
 import { subscribeCursorPosition, getCursorPosition } from "../../app/store";
 import {
@@ -6,6 +7,28 @@ import {
   MACHINE_STATE_LABELS,
   displayMachineState,
 } from "../../lib/machine/machineStateDisplay";
+import { getActiveSession } from "../../lib/machine/jobSession";
+import { getHomingNotice, subscribeHomingNotice } from "../../lib/machine/homeBeforeJob";
+import { statusBarTone } from "./statusBarTone";
+
+const BUTTON_STYLE: CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  justifyContent: "center",
+  gap: "4px",
+  minWidth: "24px",
+  minHeight: "24px",
+  padding: "0 6px",
+  // Opaque, so text and edges keep their contrast on a tinted bar.
+  backgroundColor: "var(--bg-panel)",
+  border: "1px solid var(--border-control)",
+  borderRadius: "var(--radius-sm)",
+  color: "var(--text-secondary)",
+  fontSize: "var(--text-xs)",
+  fontWeight: 600,
+  whiteSpace: "nowrap",
+  cursor: "pointer",
+};
 
 export function StatusBar() {
   // P4: Cursor position via useSyncExternalStore (removed from Zustand)
@@ -18,11 +41,23 @@ export function StatusBar() {
   const machineState = useStore((s) => s.machineState);
   const machineConnected = useStore((s) => s.machineConnected);
   const statusStale = useStore((s) => s.statusStale);
+  const jobRunning = useStore((s) => s.jobRunning);
+  const statusAwaited = useStore((s) => s.statusAwaited);
   const statusMessage = useStore((s) => s.statusMessage);
   const showConsole = useStore((s) => s.showConsole);
   const setShowConsole = useStore((s) => s.setShowConsole);
+  const homingNotice = useSyncExternalStore(subscribeHomingNotice, getHomingNotice);
   // S3 (Jen C3): a stale status never shows a green "Ready".
-  const shownState = displayMachineState(machineState, machineConnected, statusStale);
+  const shownState = displayMachineState(
+    machineState,
+    machineConnected,
+    statusStale,
+    jobRunning,
+    statusAwaited,
+    // Every door takes its session before it raises jobRunning.
+    getActiveSession()?.label,
+    homingNotice !== null
+  );
 
   return (
     <div
@@ -30,16 +65,16 @@ export function StatusBar() {
         height: "var(--statusbar-height)",
         display: "flex",
         alignItems: "center",
-        justifyContent: "space-between",
-        background: "var(--bg-panel)",
+        backgroundColor: statusBarTone(shownState, machineConnected) ?? "var(--bg-panel)",
         borderTop: "1px solid var(--border)",
         padding: "0 12px",
-        fontSize: "11px",
+        fontSize: "var(--text-xs)",
         color: "var(--text-secondary)",
-        gap: "16px",
+        whiteSpace: "nowrap",
+        gap: "12px",
       }}
     >
-      <div style={{ display: "flex", gap: "12px", alignItems: "center" }}>
+      <div style={{ display: "flex", flexShrink: 0, gap: "12px", alignItems: "center" }}>
         {/* Machine status — aria-live so screen readers announce state transitions */}
         <span
           aria-live="polite"
@@ -56,103 +91,152 @@ export function StatusBar() {
             }}
             aria-hidden="true"
           />
-          <span style={{ color: MACHINE_STATE_COLORS[shownState] ?? "var(--text-muted)" }}>
+          <span
+            style={{ fontSize: "var(--text-sm)", fontWeight: 600, color: "var(--text-primary)" }}
+          >
             {MACHINE_STATE_LABELS[shownState] ?? shownState}
           </span>
         </span>
 
-        <span style={{ color: "var(--border)" }}>|</span>
+        <Divider />
 
         <span>
           {objectCount} obj{objectCount !== 1 ? "s" : ""}
           {selectedCount > 0 && ` / ${selectedCount} sel`}
         </span>
-        <Indicator label="Grid" active={gridVisible} />
-        <Indicator label="Snap" active={snapToGrid} />
+        <DotToggle
+          label="Grid"
+          on={gridVisible}
+          onClick={() => useStore.getState().setGridVisible(!gridVisible)}
+        />
+        <DotToggle
+          label="Snap"
+          on={snapToGrid}
+          onClick={() => useStore.getState().setSnapToGrid(!snapToGrid)}
+        />
 
         {/* Console toggle */}
         <button
           onClick={() => setShowConsole(!showConsole)}
+          aria-pressed={showConsole}
           style={{
-            background: showConsole ? "rgba(74,144,226,0.15)" : "none",
-            border: `1px solid ${showConsole ? "var(--accent)" : "var(--border)"}`,
-            borderRadius: "3px",
-            color: showConsole ? "var(--accent)" : "var(--text-muted)",
-            fontSize: "9px",
-            fontWeight: 600,
-            padding: "1px 6px",
-            cursor: "pointer",
-            textTransform: "uppercase",
+            ...BUTTON_STYLE,
+            ...(showConsole && {
+              backgroundImage: "linear-gradient(var(--accent-bg), var(--accent-bg))",
+              border: "1px solid var(--accent-border)",
+              boxShadow: "inset 0 0 0 1px var(--accent)",
+              color: "var(--accent-text)",
+            }),
           }}
         >
           Console
         </button>
+      </div>
 
-        {/* Transient status message */}
+      {/* Transient status message. The live region is always in the page, so a
+          screen reader hears text that arrives in it. It is as wide as its text,
+          or whatever room is free when empty. */}
+      <span
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        style={{ flex: "1 1 auto", minWidth: 0 }}
+      >
         {statusMessage && (
           <span
+            title={statusMessage}
             style={{
-              color: "var(--accent)",
+              display: "block",
+              color: "var(--text-primary)",
               fontWeight: 500,
               overflow: "hidden",
               textOverflow: "ellipsis",
               whiteSpace: "nowrap",
-              maxWidth: "300px",
             }}
           >
             {statusMessage}
           </span>
         )}
-      </div>
-      <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-        <ZoomButton label="Fit" onClick={() => useStore.getState().zoomToFitAll()} />
-        <ZoomButton label="100%" onClick={() => useStore.getState().setCamera({ zoom: 1 })} />
+      </span>
+
+      {/* Short of room, the readouts give way before the message does: this
+          group takes all but a rounding's worth of the shortfall, down to its two
+          buttons, which come first. The padding leaves room for focus rings. */}
+      <div
+        style={{
+          display: "flex",
+          flex: "0 100000 auto",
+          minWidth: "78px",
+          overflow: "hidden",
+          padding: "4px",
+          margin: "0 -4px",
+          gap: "8px",
+          alignItems: "center",
+        }}
+      >
+        <ZoomButton
+          label="Fit"
+          name="Fit drawing to window"
+          onClick={() => useStore.getState().zoomToFitAll()}
+        />
+        <ZoomButton
+          label="1:1"
+          name="1:1 zoom"
+          onClick={() => useStore.getState().setCamera({ zoom: 1 })}
+        />
         <span style={{ minWidth: "44px", textAlign: "right" }}>
           {Math.round(camera.zoom * 100)}%
         </span>
-        <span style={{ color: "var(--border)" }}>|</span>
-        <span style={{ fontFamily: "var(--font-mono)", fontSize: "11px" }}>
+        <Divider />
+        <span style={{ fontFamily: "var(--font-mono)", fontSize: "var(--text-xs)" }}>
           X: {cursorPosition.x.toFixed(1)} &nbsp; Y: {cursorPosition.y.toFixed(1)} mm
         </span>
-        <span style={{ color: "var(--border)" }}>|</span>
-        <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>? shortcuts</span>
+        <Divider />
+        <span>? shortcuts</span>
       </div>
     </div>
   );
 }
 
-function ZoomButton({ label, onClick }: { label: string; onClick: () => void }) {
+/** A drawn rule rather than a "|" character, which a screen reader would read. */
+function Divider() {
+  return (
+    <span
+      aria-hidden="true"
+      style={{ width: "1px", height: "14px", flexShrink: 0, background: "var(--border)" }}
+    />
+  );
+}
+
+function ZoomButton(props: { label: string; name: string; onClick: () => void }) {
+  const { label, name, onClick } = props;
   return (
     <button
       onClick={onClick}
-      style={{
-        background: "none",
-        border: "1px solid var(--border)",
-        borderRadius: "3px",
-        color: "var(--text-muted)",
-        fontSize: "9px",
-        fontWeight: 600,
-        padding: "1px 6px",
-        cursor: "pointer",
-      }}
+      aria-label={name}
+      title={name}
+      style={{ ...BUTTON_STYLE, flexShrink: 0 }}
     >
       {label}
     </button>
   );
 }
 
-function Indicator({ label, active }: { label: string; active: boolean }) {
+/** On is a filled dot and off is a ring, so the two differ by shape. */
+function DotToggle({ label, on, onClick }: { label: string; on: boolean; onClick: () => void }) {
   return (
-    <span style={{ display: "flex", alignItems: "center", gap: "4px" }}>
+    <button onClick={onClick} aria-pressed={on} style={BUTTON_STYLE}>
       <span
+        aria-hidden="true"
         style={{
           width: "6px",
           height: "6px",
           borderRadius: "50%",
-          background: active ? "var(--success)" : "var(--text-muted)",
+          background: on ? "var(--text-secondary)" : "transparent",
+          border: on ? "none" : "1px solid var(--text-secondary)",
         }}
       />
       {label}
-    </span>
+    </button>
   );
 }

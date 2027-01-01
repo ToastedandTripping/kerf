@@ -9,6 +9,7 @@
  */
 
 import { useStore } from "../../app/store";
+import { noteOriginReport, noteTrustEpoch, originClock } from "./workOrigin";
 
 // ---- Mirror types for B2a's Rust contract ----
 
@@ -61,6 +62,12 @@ export interface GrblSnapshot {
   observedSeq?: number | null;
   /** The current barrier observation's MPos, or null. */
   observedPos?: [number, number, number] | null;
+  /** Whether this machine homes (`$22`), as native read it on this connection.
+   *  Missing reads as "unread": never "homed", never "no homing here". */
+  homing?: "unread" | "off" | "on";
+  /** The lock the machine is in came from Kerf's own reset, with no other alarm
+   *  since the last home. Missing reads as false. */
+  resetLock?: boolean;
 }
 
 /** B2a's StatusOutcome with the additive fields.
@@ -125,6 +132,26 @@ function finiteOrNull(v: number | null): number | null {
   return v;
 }
 
+// ---- A job ended by an alarm ----
+
+/** Jobs an alarm has ended so far. jobRunning going false does not say why:
+ *  PAUSE, STOP and Disconnect clear the same flag. */
+let alarmEndings = 0;
+
+/** An ALARM line arrived outside a job line's own reply. If a job is running
+ *  it ends here, and the cause is counted. Every such path must use this. */
+export function endJobOnAlarm(): void {
+  const store = useStore.getState();
+  if (!store.jobRunning) return; // already ended by something else
+  alarmEndings++;
+  store.setJobRunning(false);
+}
+
+/** The count behind `endJobOnAlarm`. A session compares it with its start. */
+export function jobAlarmEndings(): number {
+  return alarmEndings;
+}
+
 // ---- Public API ----
 
 /**
@@ -137,17 +164,21 @@ function finiteOrNull(v: number | null): number | null {
  * - Accessory Unknown ≠ "beam off": absent A: field never sets a confirmed-off state.
  * - MPos/WPos identity is preserved; they are never merged as interchangeable.
  * - 3s eligibility rule is enforced via `lastValidStatusTime`.
+ *
+ * `askedAt` is `originClock()` from just before the read was posted. Left out, the
+ * report counts as asked for now.
  */
-export function consumeStatusOutcome(outcome: StatusOutcome): boolean {
+export function consumeStatusOutcome(
+  outcome: StatusOutcome,
+  askedAt: number = originClock()
+): boolean {
   const store = useStore.getState();
 
   // Surface events (ALARM, MSG lines skipped on the way) regardless of snapshot validity.
   for (const event of outcome.events) {
     if (event.startsWith("ALARM")) {
       store.addConsoleLine(event, "error");
-      if (store.jobRunning) {
-        store.setJobRunning(false);
-      }
+      endJobOnAlarm();
     } else if (event.startsWith("[MSG:")) {
       store.addConsoleLine(event, "info");
     } else {
@@ -209,13 +240,24 @@ export function consumeStatusOutcome(outcome: StatusOutcome): boolean {
     }
   }
 
-  // Write WCO if present (independent of position kind).
+  // The reports have just become known to be in mm. An offset stored before that may be in
+  // inches, so it is unknown until the next WCO. Zero is zero in either unit.
+  const held = store.workCoordOffset;
+  if (snap.unitsMm === true && !store.trustUnitsMm && (held.x !== 0 || held.y !== 0)) {
+    store.setWorkCoordOffset({ x: NaN, y: NaN });
+  }
+
+  // Write WCO if present (independent of position kind). A reset or an origin line since
+  // the read was posted leaves it unknown: this WCO may be from either side of that.
+  const originCurrent = askedAt === originClock();
+  let offset: { x: number; y: number } | null = null;
   if (snap.wco !== null) {
     const [wx, wy] = snap.wco;
     const fwx = finiteOrNull(wx);
     const fwy = finiteOrNull(wy);
     if (fwx !== null && fwy !== null) {
-      store.setWorkCoordOffset({ x: fwx, y: fwy });
+      offset = { x: fwx, y: fwy };
+      store.setWorkCoordOffset(originCurrent ? offset : { x: NaN, y: NaN });
     }
   }
 
@@ -252,7 +294,21 @@ export function consumeStatusOutcome(outcome: StatusOutcome): boolean {
     trustObserved: basisPosition !== null,
     basisSeq: basisPosition !== null ? (snap.observedSeq as number) : null,
     basisPosition,
+    homingSetting: snap.homing === "on" || snap.homing === "off" ? snap.homing : "unread",
+    resetLock: snap.resetLock === true,
   });
+
+  // The remembered work origin. A cut-off frame comes with an older snapshot, which is
+  // no evidence about the origin now.
+  const trustEpoch = snap.trustEpoch ?? null;
+  if (originCurrent && snap.raw === outcome.status) {
+    noteOriginReport(offset, {
+      homed: snap.homed === true,
+      unitsMm: snap.unitsMm === true,
+      trustEpoch,
+    });
+  }
+  noteTrustEpoch(trustEpoch);
 
   // Accessory state: Unknown ≠ off. Only Present gives us data.
   // We store the raw accessory flags for the UI. We NEVER infer "beam off"

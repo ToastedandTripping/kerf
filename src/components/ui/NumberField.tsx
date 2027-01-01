@@ -54,6 +54,9 @@ interface NumberFieldProps {
   side?: "left" | "right";
   /** Moves the line where the side alone would cover a neighbouring number. */
   lineAt?: React.CSSProperties;
+  /** Set where the held buttons use this number themselves. No G-code goes
+   *  stale there, so a limited entry holds the press as well. */
+  sends?: boolean;
   title?: string;
   style?: React.CSSProperties;
 }
@@ -79,8 +82,9 @@ function readNumber(raw: string, whole: boolean): number | "fraction" | null {
 }
 
 /** Brings a box into its scrolling column. Not `scrollIntoView`, which would
- *  also shift the clipped frames around the column, and the job bar with them. */
-function reveal(el: HTMLElement) {
+ *  also shift the clipped frames around the column, and the job bar with them.
+ *  A box too tall for the column stops with its top still in view. */
+export function reveal(el: HTMLElement) {
   let column = el.parentElement;
   while (column) {
     const scrolls = column.scrollHeight > column.clientHeight;
@@ -91,7 +95,12 @@ function reveal(el: HTMLElement) {
   const box = el.getBoundingClientRect();
   const view = column.getBoundingClientRect();
   if (box.top < view.top) column.scrollTop += box.top - view.top - 16;
-  else if (box.bottom > view.bottom) column.scrollTop += box.bottom - view.bottom + 16;
+  else if (box.bottom > view.bottom) {
+    column.scrollTop += Math.max(
+      0,
+      Math.min(box.bottom - view.bottom + 16, box.top - view.top - 8)
+    );
+  }
 }
 
 const boxStyle: React.CSSProperties = {
@@ -148,6 +157,7 @@ export const NumberField = forwardRef<HTMLInputElement, NumberFieldProps>(functi
     width,
     side = "right",
     lineAt,
+    sends,
     title,
     style,
   },
@@ -186,7 +196,8 @@ export const NumberField = forwardRef<HTMLInputElement, NumberFieldProps>(functi
     keep(`${typed} is too small here`, "Kerf");
   }
 
-  /** Stores a readable number. True when a limit left the old one in place. */
+  /** Stores a readable number. True when a limit left the old one in place, or,
+   *  with `sends`, when a limit changed the number at all. */
   function apply(typed: number): boolean {
     // A typed number is already whole; an arrow can start from a stored one that is not.
     const rounded = whole ? Math.round(typed) : typed;
@@ -198,7 +209,7 @@ export const NumberField = forwardRef<HTMLInputElement, NumberFieldProps>(functi
       releaseStartHold();
       onCommit(next);
     }
-    return next !== rounded && next === value;
+    return next !== rounded && (next === value || !!sends);
   }
 
   /** Stores the draft's text. True when what was typed was thrown away. */
@@ -215,9 +226,9 @@ export const NumberField = forwardRef<HTMLInputElement, NumberFieldProps>(functi
     return true;
   }
 
-  /** What START says when it is held for this box, shown here as well. */
-  function tell(): string {
-    const words = `${label} still says ${shown}. Check it, then press START again.`;
+  /** What START, or `button`, says when it is held for this box, shown here as well. */
+  function tell(button = "START"): string {
+    const words = `${label} ${sends ? "now" : "still"} says ${shown}. Check it, then press ${button} again.`;
     setSaid({ text: words, about: value, bad: true });
     if (inputRef.current) reveal(inputRef.current);
     return words;
@@ -233,7 +244,7 @@ export const NumberField = forwardRef<HTMLInputElement, NumberFieldProps>(functi
     // a preset keeps its name.
     if (text === shown) return;
     // Through the ref, so that the words give the number as it is by then.
-    if (settle(text) && holds) holdStart(() => tellRef.current());
+    if (settle(text) && holds) holdStart((button) => tellRef.current(button));
   }
 
   // An arrow goes where typing could: a step onto a refused number is refused.

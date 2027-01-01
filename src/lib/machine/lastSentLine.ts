@@ -110,6 +110,11 @@ export function endJobEvidence(label: string): void {
   }
   useStore.getState().addConsoleLine(summary, "info");
   clearJobRecord();
+  // Display only. An "unknown" ending keeps jobRunning true, so the flag's fall
+  // cannot tell the status displays that the job is over. Skipped when STOP has
+  // already dropped the flag, since a report may have arrived since.
+  const store = useStore.getState();
+  if (store.jobRunning) store.markStatusAwaited();
 }
 
 /** Total by construction: never throws, returns nothing. A throw here would

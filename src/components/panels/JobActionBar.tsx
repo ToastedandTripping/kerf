@@ -19,10 +19,27 @@
  * handlers (call-time access, safe).
  */
 
-import { useState, useEffect, useRef } from "react";
-import { useStore } from "../../app/store";
+import { useState, useEffect, useRef, useSyncExternalStore } from "react";
+import { useStore, type AppState } from "../../app/store";
+import { announce } from "../../lib/a11y/announce";
 import { operatorStop } from "../../lib/machine/operatorStop";
-import { canStartJob, frameTargets } from "../../lib/machine/canStartJob";
+import {
+  canStartJob,
+  frameTargets,
+  gateReason,
+  jobChanged,
+  runUpPastFrame,
+  standingReason,
+  type JobGate,
+} from "../../lib/machine/canStartJob";
+import {
+  forgetLastHoming,
+  getHomingNotice,
+  getLastHoming,
+  subscribeHomingNotice,
+  type HomingNotice,
+  type LastHoming,
+} from "../../lib/machine/homeBeforeJob";
 import { streamJob, pauseJob, resumeJob } from "../../lib/machine/jobStream";
 import { takeStartHold } from "../ui/startHold";
 import { beginJobSession } from "../../lib/machine/jobSession";
@@ -30,12 +47,17 @@ import { formatTime } from "../../lib/constants";
 import { excludedLayers } from "../../lib/layerContents";
 import {
   DOOR_LINE,
+  HOMES_FIRST_LINE,
+  HOMING_SLOW_MS,
   JOB_BAR,
   STOP_BEFORE_JOB_LINE,
   STOP_LAYER_Z,
   STOP_TITLE,
   exclusionCaption,
+  homingLine,
+  homingParts,
   motionButtonLook,
+  notStartedWords,
   progressFill,
   progressText,
   refusalLine,
@@ -47,6 +69,7 @@ import {
   type StopTone,
 } from "./jobBarPresentation";
 import { usePressGuard } from "./usePressGuard";
+import { usePauseResumePress } from "./usePauseResumePress";
 
 const px = (n: number) => `${n}px`;
 
@@ -145,6 +168,23 @@ const SMALL_BUTTON = {
   fontSize: "11px",
 } as const;
 
+/**
+ * A door's second look, on the store as it is then. What burns must be the result that was judged
+ * at the press, so that is compared before the gate runs: Generate works while the machine homes,
+ * and the gate alone would pass its new result while the old lines go out.
+ */
+function regateFor(judged: NonNullable<AppState["gcodeResult"]>, button: string): () => JobGate {
+  return () => {
+    const now = useStore.getState();
+    if (now.gcodeResult !== judged || now.gcodeStale) return jobChanged(button);
+    // This job set the flag itself.
+    return canStartJob({ ...now, jobRunning: false });
+  };
+}
+
+/** The job that was not started and has been announced, so a bar drawn anew does not repeat it. */
+let toldAbout: LastHoming | null = null;
+
 export function JobActionBar() {
   // --- Scalar / stable-ref selectors only (Error-185 safe) ---
   const machineConnected = useStore((s) => s.machineConnected);
@@ -161,19 +201,77 @@ export function JobActionBar() {
   const workspaceHeight = useStore((s) => s.workspaceHeight);
   const originTop = useStore((s) => s.originTop);
   const workspaceVerified = useStore((s) => s.workspaceVerified);
+  const powerScaleUnread = useStore((s) => s.powerScaleUnread);
   const grblLaserMode = useStore((s) => s.grblLaserMode);
   const statusStale = useStore((s) => s.statusStale);
+  const workCoordOffset = useStore((s) => s.workCoordOffset); // whole-object ref (replaced on change)
+  const trustUnitsMm = useStore((s) => s.trustUnitsMm);
+  const originQuestion = useStore((s) => s.originQuestion);
+  const originMemory = useStore((s) => s.originMemory); // whole-object ref (replaced on change)
   const layers = useStore((s) => s.layers); // whole-array ref (stable unless replaced)
   const objects = useStore((s) => s.objects); // whole-array ref (stable unless replaced)
   const motionPending = useStore((s) => s.motionPending);
+  const homingSetting = useStore((s) => s.homingSetting);
+  const trustHomed = useStore((s) => s.trustHomed);
+  const resetLock = useStore((s) => s.resetLock);
   const stopOutcome = useStore((s) => s.stopOutcome); // whole-object ref (replaced on change)
 
-  // Elapsed-time timer (moved verbatim from MachinePanel)
-  const jobStartTimeRef = useRef<number>(0);
-  const [elapsedSecs, setElapsedSecs] = useState(0);
+  // A job is homing, and why the last one was not started. Both are held objects, replaced on
+  // change. The notice outlasts a STOP until `$H` is answered, so it counts only while the job
+  // flag is up, which STOP, PAUSE and Disconnect take down at once.
+  const homingNotice = useSyncExternalStore(subscribeHomingNotice, getHomingNotice);
+  const lastHoming = useSyncExternalStore(subscribeHomingNotice, getLastHoming);
+  const homing = jobRunning ? homingNotice : null;
+  const [slowHoming, setSlowHoming] = useState<HomingNotice | null>(null);
 
   useEffect(() => {
-    if (jobRunning) {
+    if (homing === null) return;
+    const say = (slow: boolean) => {
+      const { headline, detail } = homingParts(homing.label, slow);
+      announce(`${headline}. ${detail}`);
+    };
+    say(false);
+    const timer = setTimeout(() => {
+      setSlowHoming(homing);
+      say(true);
+    }, HOMING_SLOW_MS);
+    return () => clearTimeout(timer);
+  }, [homing]);
+
+  // Said once here, so the line itself is not a live region. It goes with a new connection or a
+  // good home; the next job takes it down by itself.
+  useEffect(() => {
+    if (lastHoming === null) return;
+    if (toldAbout !== lastHoming) {
+      toldAbout = lastHoming;
+      const words = notStartedWords(lastHoming);
+      const urgent = lastHoming.outcome === "alarm" || lastHoming.outcome === "noAnswer";
+      if (words !== null) announce(words, { now: urgent });
+      // The line above START may have room for a part of it only. `homeBeforeJob` prints the
+      // gate's own reasons itself.
+      if (words !== null && gateReason(lastHoming) === null) {
+        try {
+          useStore.getState().addConsoleLine(words, "error");
+        } catch (e) {
+          console.error("A store listener failed:", e);
+        }
+      }
+    }
+    return useStore.subscribe((now, before) => {
+      const homed = now.trustHomed && !before.trustHomed;
+      const connected = now.machineConnected && !before.machineConnected;
+      if (homed || connected) forgetLastHoming();
+    });
+  }, [lastHoming]);
+
+  // Elapsed-time timer (moved verbatim from MachinePanel). The time a job homes is not counted:
+  // the time left is worked out from it.
+  const jobStartTimeRef = useRef<number>(0);
+  const [elapsedSecs, setElapsedSecs] = useState(0);
+  const timing = jobRunning && homing === null;
+
+  useEffect(() => {
+    if (timing) {
       if (jobStartTimeRef.current === 0) jobStartTimeRef.current = Date.now();
       const timer = setInterval(() => {
         setElapsedSecs(Math.floor((Date.now() - jobStartTimeRef.current) / 1000));
@@ -183,7 +281,7 @@ export function JobActionBar() {
       jobStartTimeRef.current = 0;
       setElapsedSecs(0);
     }
-  }, [jobRunning]);
+  }, [timing]);
 
   // --- Handlers (verbatim from MachinePanel — logic unchanged) ---
 
@@ -218,6 +316,7 @@ export function JobActionBar() {
       label: "Job",
       waitForIdle: true,
       session,
+      homeFirst: { regate: regateFor(job, "START") },
     });
 
     if (result.endState === "complete") {
@@ -225,8 +324,9 @@ export function JobActionBar() {
     }
   }
 
-  async function handlePauseResume() {
-    if (machineState === "hold") {
+  /** `press` is what this click was found to be (usePauseResumePress). */
+  async function handlePauseResume(press: "stop" | "resume") {
+    if (press === "resume") {
       // A1 fix: cycle resume only (realtime byte `~`). No M3 re-enable —
       // that's a line command into Hold (F13 hazard). GRBL restores spindle
       // state automatically when the spindle-stop-override toggle is released
@@ -246,12 +346,13 @@ export function JobActionBar() {
     // machine-frame, flipping again would trace a mirrored rect.
     // S1: the same admission START uses (no ext — main FRAME traces the
     // design's gcodeResult, so gcodeStale applies). Reason printed verbatim.
-    const moves = useStore.getState().gcodeResult?.moves ?? [];
     const gate = canStartJob(useStore.getState());
     if (!gate.ok) {
       addConsoleLine(gate.reason!, "error");
       return;
     }
+    const job = useStore.getState().gcodeResult!;
+    const moves = job.moves;
     const targets = frameTargets(moves);
     if (!targets) {
       addConsoleLine("Nothing to cut -- no moves in the generated G-code", "error");
@@ -271,9 +372,21 @@ export function JobActionBar() {
     const session = await beginJobSession("Frame");
     if (!session) return;
 
+    // FRAME shows the burn, so say how much further the head goes: a clamp may be in the way.
+    const runUp = runUpPastFrame(moves);
+    if (runUp > 0) {
+      const line = `The head will also pass ${runUp} mm each side with the laser off.`;
+      setStatusMessage(line);
+      addConsoleLine(line, "info");
+    }
+
     setJobRunning(true);
     setJobProgress(0);
-    await streamJob(frameLines.join("\n"), { label: "Frame", session });
+    await streamJob(frameLines.join("\n"), {
+      label: "Frame",
+      session,
+      homeFirst: { regate: regateFor(job, "FRAME") },
+    });
   }
 
   // --- Gate computation (scalars passed individually — same as MachinePanel IIFE) ---
@@ -287,22 +400,32 @@ export function JobActionBar() {
     workspaceHeight,
     originTop,
     workspaceVerified,
+    powerScaleUnread,
     grblLaserMode,
     statusStale,
+    workCoordOffset,
+    trustUnitsMm,
+    originQuestion,
+    originMemory,
+    homingSetting,
+    trustHomed,
+    motionPending,
+    resetLock,
   });
 
-  // FRAME contract: framing traces the true G-code extents; fresh G-code +
+  // FRAME contract: framing traces the box of the burning moves; the gate judges every move; fresh G-code +
   // verified workspace are prerequisites.
   const frameDisabled = !startGate.ok;
   // C7: one admission, one first step — FRAME shows the gate's own reason.
-  const frameHint = startGate.reason;
+  const startHint = startGate.homesFirst ? HOMES_FIRST_LINE : startGate.reason;
 
   // A mouse press counts only if it began while the button could act (usePressGuard).
   const startPress = usePressGuard(startGate.ok);
   const framePress = usePressGuard(!frameDisabled);
-  const resumePress = usePressGuard(machineConnected && jobRunning && machineState === "hold");
-  // The button read PAUSE when the press now on it began, by mouse or by Space.
-  const pressedAsPause = useRef(false);
+  const pauseResume = usePauseResumePress(
+    machineState === "hold" ? "resume" : "pause",
+    machineConnected && jobRunning && machineState === "hold"
+  );
 
   // The stop on show when the running job began, noted as the job starts (state set while
   // rendering, so there is no frame in between). Null with no job, or none on show then.
@@ -329,24 +452,56 @@ export function JobActionBar() {
   const startLook = motionButtonLook("start", stopUncertain);
   const frameLook = motionButtonLook("frame", stopUncertain);
   const refusal = refusalLine(startGate, jobRunning);
+  const aboutHoming = homingLine(startGate, jobRunning, lastHoming);
+  const reasonText = aboutHoming ?? refusal;
+  // A reason of the gate's own is about now, so it is forgotten when the gate stops giving it.
+  // Given again later, it is news.
+  const gateStillSaysIt =
+    refusal !== null && lastHoming !== null && standingReason(lastHoming) === refusal;
+  useEffect(() => {
+    if (!gateStillSaysIt) return;
+    return () => {
+      if (getLastHoming() === lastHoming) forgetLastHoming();
+    };
+  }, [gateStillSaysIt, lastHoming]);
+  // What the gate says after the words about the last job. Those words have been announced, so the
+  // line is not a live region, and this part is announced by itself.
+  const besideWords =
+    refusal !== null && aboutHoming !== refusal && aboutHoming?.endsWith(refusal) ? refusal : null;
+  useEffect(() => {
+    if (besideWords !== null) announce(besideWords);
+  }, [besideWords]);
+  // A refusal that was announced stays announced for as long as it holds, also when the words
+  // before it go (state set while rendering, as for the job above).
+  const [spokenRefusal, setSpokenRefusal] = useState<string | null>(null);
+  const refusalSpoken = gateStillSaysIt || besideWords !== null || spokenRefusal === refusal;
+  const nowSpoken = refusalSpoken ? refusal : null;
+  if (nowSpoken !== spokenRefusal) setSpokenRefusal(nowSpoken);
+  const reasonSpoken = aboutHoming === null ? nowSpoken !== null : aboutHoming !== HOMES_FIRST_LINE;
+  const homingWords = homing === null ? null : homingParts(homing.label, slowHoming === homing);
   const exclusion = jobRunning ? null : exclusionCaption(excludedLayers(layers, objects));
   const progress = progressText(elapsedSecs, jobProgress);
-  // The slot has one tenant at a time: the stop's answer, else progress, else the note. An
-  // answer from before the running job gives the slot back to that job.
+  // The slot has one tenant at a time: the stop's answer, else homing, else progress, else the
+  // note. An answer from before the running job gives the slot back to that job.
   const stopBeforeJob = stopIsFromBeforeJob(stopOutcome, jobRunning, episodeAtJobStart);
   const answerShown = stopTone !== null && !stopBeforeJob;
   const slotShows = answerShown
     ? "answer"
-    : jobRunning
-      ? "progress"
-      : exclusion !== null
-        ? "note"
-        : "none";
+    : homingWords !== null
+      ? "homing"
+      : jobRunning
+        ? "progress"
+        : exclusion !== null
+          ? "note"
+          : "none";
   // Unconfirmed, it stays in reach on the reason line, which is empty while a job runs.
   const stopBeforeJobLine = stopBeforeJob && stopUncertain ? STOP_BEFORE_JOB_LINE : null;
 
   return (
     <div
+      data-motion-panel
+      role="group"
+      aria-label="Job controls"
       data-testid="job-bar"
       style={{
         display: "flex",
@@ -431,6 +586,39 @@ export function JobActionBar() {
             </div>
           )}
         </div>
+
+        {/* A job is homing: no percentage and no clock, because Kerf knows neither. The same
+            sizes as the stop's answer, laid over the empty live region and taking no click. */}
+        {slotShows === "homing" && homingWords !== null && (
+          <div
+            data-testid="job-homing"
+            title={`${homingWords.headline}. ${homingWords.detail}`}
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              right: 0,
+              boxSizing: "border-box",
+              height: STOP_SLOT_HEIGHT,
+              display: "flex",
+              alignItems: "center",
+              padding: "6px 10px",
+              borderRadius: "var(--radius-sm)",
+              border: "1px solid var(--border-control)",
+              background: "var(--bg-input)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <div style={{ flex: "1 1 0%", minWidth: 0, maxHeight: "64px", overflowY: "auto" }}>
+              <div style={{ fontSize: "var(--text-xl)", fontWeight: 700, lineHeight: "22px" }}>
+                {homingWords.headline}
+              </div>{" "}
+              <div style={{ fontSize: "var(--text-sm)", fontWeight: 600, lineHeight: "16px" }}>
+                {homingWords.detail}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Job progress, at the bottom of the slot */}
         {slotShows === "progress" && (
@@ -527,8 +715,9 @@ export function JobActionBar() {
         )}
       </div>
 
-      {/* Why START and FRAME cannot act, where the eye already is. Always two lines tall,
-          the words sitting on the buttons; a longer reason scrolls inside. */}
+      {/* Why START and FRAME cannot act, or that they home the machine first, where the eye
+          already is. Always two lines tall, the words sitting on the buttons; a longer reason
+          scrolls inside. */}
       <div
         data-testid="job-reason"
         style={{
@@ -543,11 +732,12 @@ export function JobActionBar() {
           color: "var(--text-secondary)",
         }}
       >
-        {refusal !== null && (
+        {reasonText !== null && (
           <div
-            role="status"
-            data-testid="job-refusal"
-            title={refusal}
+            key={reasonSpoken ? "spoken" : "live"}
+            role={reasonSpoken ? undefined : "status"}
+            data-testid={aboutHoming !== null ? "job-homing-line" : "job-refusal"}
+            title={reasonText}
             style={{
               display: "flex",
               alignItems: "flex-start",
@@ -570,10 +760,10 @@ export function JobActionBar() {
                 marginTop: "5px",
               }}
             />
-            {refusal}
+            {reasonText}
           </div>
         )}
-        {refusal === null && stopBeforeJobLine !== null && (
+        {reasonText === null && stopBeforeJobLine !== null && (
           // Not a live region: this stop was announced when it was answered.
           <div
             data-testid="job-stop-before"
@@ -618,11 +808,12 @@ export function JobActionBar() {
         }}
       >
         <button
+          data-motion
           onClick={(e) => void handleStartJob(e, startPress.accepts(e))}
           onMouseDown={startPress.onMouseDown}
           data-start-job
           disabled={!startGate.ok}
-          title={startGate.reason}
+          title={startHint}
           style={{
             ...SMALL_BUTTON,
             flex: "0 0 47px",
@@ -635,12 +826,13 @@ export function JobActionBar() {
           START
         </button>
         <button
+          data-motion
           onClick={(e) => {
             if (framePress.accepts(e)) void handleFrame();
           }}
           onMouseDown={framePress.onMouseDown}
           disabled={frameDisabled}
-          title={frameHint}
+          title={startHint}
           style={{
             ...SMALL_BUTTON,
             flex: "0 0 49px",
@@ -653,25 +845,13 @@ export function JobActionBar() {
           FRAME
         </button>
         <button
+          // As RESUME it moves the head.
+          data-motion
           onClick={(e) => {
-            // PAUSE stops the job and takes every click; only RESUME is guarded. A press that
-            // began on PAUSE stays a PAUSE if the word has changed before it is released.
-            const beganAsPause = pressedAsPause.current;
-            pressedAsPause.current = false;
-            if (beganAsPause) void pauseJob();
-            else if (machineState !== "hold" || resumePress.accepts(e)) void handlePauseResume();
+            const press = pauseResume.take(e);
+            if (press !== null) void handlePauseResume(press);
           }}
-          onMouseDown={() => {
-            pressedAsPause.current = machineState !== "hold";
-            resumePress.onMouseDown();
-          }}
-          onKeyDown={(e) => {
-            // Space clicks on release, so its press is noted too. Another fresh key forgets it.
-            if (!e.repeat) pressedAsPause.current = e.key === " " && machineState !== "hold";
-          }}
-          onBlur={() => {
-            pressedAsPause.current = false;
-          }}
+          {...pauseResume.handlers}
           disabled={!machineConnected || !jobRunning}
           // PAUSE stops the job, so like STOP it acts on the click that brings Kerf forward
           // (lib/firstClick). RESUME restarts the cut, so it does not.

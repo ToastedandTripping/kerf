@@ -37,6 +37,12 @@ This directory holds committed, byte-for-byte snapshots of the **exact
 | `14_cross_hatch.gcode`                             | Fill layer with `cross_hatch` — horizontal pass plus a vertical second pass                                                                           |
 | `15_line_variable_power_min.gcode`                 | Line layer with `power_mode: "variable"` (M4) and a non-zero `power_min` — the default path since the M4 flip, plus the W4 power_min-vs-power clamp    |
 | `16_fillline_sharp_rect.gcode` | Sharp rectangle on a Fill+Line layer as the TS generator lowers it (E1a): a maskFill object carrying a closed 4-corner contour plus its `_line_overlay` line object on one `layer_index` |
+| `17_turned_fills.gcode` | Filled shapes that once burned wrong: a turned sharp rectangle, a level one at scan angle 45, a lopsided path at 30, an ellipse and a four-curve circle each in a group turned 45, and a level pen curve. One program per layer, joined |
+
+`17_turned_fills.json` holds that design and the engine requests the app makes
+from it, one list per layer. It is written by
+`src/lib/machine/__tests__/turnedFill.test.ts` (`RECORD_TURNED_BASELINE=1`,
+after deleting the file), never by hand.
 
 Fixture-construction code (and the exact input parameters for each) lives in
 `src/commands/gcode.rs`, `#[cfg(test)] mod golden_tests`.

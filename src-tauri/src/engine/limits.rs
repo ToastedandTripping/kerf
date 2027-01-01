@@ -74,6 +74,39 @@ fn env_max_raster_px() -> &'static usize {
     })
 }
 
+/// The move cap in force.
+#[cfg(not(test))]
+fn max_moves() -> usize {
+    *env_max_moves()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MAX_MOVES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn max_moves() -> usize {
+    TEST_MAX_MOVES
+        .with(std::cell::Cell::get)
+        .unwrap_or_else(|| *env_max_moves())
+}
+
+/// Run `job` on this thread with a small move cap, so a test can go over it
+/// without building five million moves. Test builds only.
+#[cfg(test)]
+pub(crate) fn with_max_moves<T>(cap: usize, job: impl FnOnce() -> T) -> T {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_MAX_MOVES.with(|c| c.set(None));
+        }
+    }
+    let _restore = Restore;
+    TEST_MAX_MOVES.with(|c| c.set(Some(cap)));
+    job()
+}
+
 // ─── Guard functions ────────────────────────────────────────────────────────
 
 /// Validate scan interval, clamping to `MIN_SCAN_INTERVAL_MM` if below.
@@ -108,7 +141,7 @@ pub fn check_raster_pixels(w: usize, h: usize) -> Result<(), EngineError> {
 /// Check G-code move count against the cap. Returns Err(EngineError::Limit)
 /// if the count exceeds the cap (including env override).
 pub fn check_move_count(count: usize) -> Result<(), EngineError> {
-    let cap = *env_max_moves();
+    let cap = max_moves();
     if count > cap {
         Err(EngineError::Limit(format!(
             "G-code move count {} exceeds cap {} (set KERF_MAX_MOVES to override)",
@@ -169,6 +202,13 @@ mod tests {
     #[test]
     fn check_move_count_fails_over_cap() {
         assert!(check_move_count(6_000_000).is_err());
+    }
+
+    #[test]
+    fn a_test_cap_ends_with_its_job() {
+        assert!(with_max_moves(3, || check_move_count(4)).is_err());
+        assert!(with_max_moves(3, || check_move_count(3)).is_ok());
+        assert!(check_move_count(4).is_ok());
     }
 
     #[test]

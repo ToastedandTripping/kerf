@@ -1,6 +1,6 @@
 /**
  * No import window opens over STOP, and a drop while the machine is busy
- * imports nothing.
+ * imports nothing until the machine stops.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
@@ -17,13 +17,17 @@ vi.mock("../../../app/App", () => ({
 // The PDF window never gets as far as pdf.js while refused; idle, it may wait forever.
 vi.mock("pdfjs-dist", () => ({
   GlobalWorkerOptions: {},
-  getDocument: vi.fn(() => ({ promise: new Promise(() => {}) })),
+  getDocument: vi.fn(() => ({
+    promise: new Promise(() => {}),
+    destroy: () => Promise.resolve(),
+  })),
 }));
 
 import { render, screen, cleanup, act, fireEvent } from "@testing-library/react";
 import { openSvgImport, openImageImport, openPdfImport } from "../../../app/App";
 import { useStore } from "../../../app/store";
-import { droppedName, handleFileDrop } from "../../../lib/fileDrop";
+import { droppedName, forgetDropped, handleFileDrop } from "../../../lib/fileDrop";
+import { importsDone, skipRest } from "../../../lib/importQueue";
 import { CARD_SVG } from "../../../lib/fileOps/__tests__/importFixtures";
 import { SvgImportDialog } from "../SvgImportDialog";
 import { ImageImportDialog } from "../ImageImportDialog";
@@ -67,6 +71,8 @@ const drop = (name: string, body: string) => {
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
 
+const WAITING = "1 file is waiting for the machine to stop.";
+
 const refusal = (name: string) =>
   `Kerf can't import while the machine is running. Drop ${name} again when it stops.`;
 
@@ -94,8 +100,13 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  // No file and no timer is left over for the next test.
+  skipRest();
+  useStore.setState({ ...IDLE, openDialogs: new Set<string>() });
+  await importsDone();
+  forgetDropped(CARD_SVG);
   vi.unstubAllGlobals();
 });
 
@@ -109,8 +120,8 @@ describe.each(BUSY)("a drop during %s", (_state, busy) => {
     await settle();
     for (const opener of openers()) expect(opener).not.toHaveBeenCalled();
     expect(useStore.getState().objects).toEqual([]);
-    expect(consoleText()).toEqual([refusal(name)]);
-    expect(useStore.getState().statusMessage).toBe(refusal(name));
+    expect(consoleText()).toEqual([WAITING]);
+    expect(useStore.getState().statusMessage).toBe(WAITING);
   });
 });
 
@@ -150,13 +161,12 @@ describe("several files at once", () => {
   const dropAll = (...names: string[]) =>
     handleFileDrop(names.map((name) => new File([CARD_SVG], name)) as unknown as FileList);
 
-  it("takes the first it can read and says how many it left out", async () => {
-    dropAll("notes.txt", "a.svg", "b.svg", "c.png");
+  it("names a file of a kind it cannot read, and takes the other", async () => {
+    dropAll("notes.txt", "a.svg");
     await vi.waitFor(() => expect(openSvgImport).toHaveBeenCalledTimes(1), { timeout: 4000 });
     await settle();
     expect(openImageImport).not.toHaveBeenCalled();
-    const message =
-      "3 files were left out (notes.txt, b.svg, c.png): Kerf imports one at a time. Only a.svg was taken.";
+    const message = "Left out: notes.txt. Kerf can't read that kind of file.";
     expect(consoleText()).toEqual([message]);
     expect(useStore.getState().statusMessage).toBe(message);
   });
@@ -166,10 +176,10 @@ describe("several files at once", () => {
     expect(consoleText()).toEqual(["Nothing was imported. Kerf can't read a.txt, b.doc."]);
   });
 
-  it("while busy, refuses each by name", () => {
+  it("while busy, says how many are waiting", () => {
     useStore.setState({ jobRunning: true });
     dropAll("a.svg", "b.svg");
-    expect(consoleText()).toEqual([refusal("a.svg"), refusal("b.svg")]);
+    expect(consoleText()).toEqual(["2 files are waiting for the machine to stop."]);
   });
 });
 

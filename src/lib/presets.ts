@@ -22,20 +22,30 @@ export function presetPatch(preset: MaterialPreset): Partial<Layer> {
   };
 }
 
-type PresetSettings = "mode" | "power" | "powerMin" | "speed" | "passes" | "airAssist" | "interval";
+/** The settings a preset holds. */
+const PRESET_SETTINGS = [
+  "mode",
+  "power",
+  "powerMin",
+  "speed",
+  "passes",
+  "airAssist",
+  "interval",
+] as const satisfies ReadonlyArray<keyof Layer & keyof MaterialPreset>;
 
-/** Whether a layer holds all seven settings a preset writes, with Min Pwr as
- *  the store would have written it. */
+type PresetSettings = (typeof PRESET_SETTINGS)[number];
+
+/** Whether an edit writes a setting a preset holds. Any other edit leaves the
+ *  layer on the preset it was given. */
+export function editsPresetSettings(partial: Partial<Layer>): boolean {
+  return PRESET_SETTINGS.some((key) => key in partial);
+}
+
+/** Whether a layer holds every setting a preset writes, with Min Pwr as the
+ *  store would have written it. */
 function holds(layer: Pick<Layer, PresetSettings>, preset: MaterialPreset): boolean {
-  return (
-    layer.mode === preset.mode &&
-    layer.power === preset.power &&
-    layer.powerMin === clampPowerMin(preset.power, preset.powerMin) &&
-    layer.speed === preset.speed &&
-    layer.passes === preset.passes &&
-    layer.airAssist === preset.airAssist &&
-    layer.interval === preset.interval
-  );
+  const written = { ...preset, powerMin: clampPowerMin(preset.power, preset.powerMin) };
+  return PRESET_SETTINGS.every((key) => layer[key] === written[key]);
 }
 
 /** The preset the menu shows for a layer, or undefined for "Custom".

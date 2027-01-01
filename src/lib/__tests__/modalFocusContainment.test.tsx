@@ -23,9 +23,7 @@ import { ShortcutOverlay } from "../../components/panels/ShortcutOverlay";
 const SRC = path.resolve(__dirname, "../..");
 
 /** Files that render aria-modal but may not call useFocusTrap, each with its reason. */
-const ALLOWLIST: Record<string, string> = {
-  "components/panels/GrblSettingsDialog.tsx": "frozen; covered by the central fallback",
-};
+const ALLOWLIST: Record<string, string> = {};
 
 function walk(dir: string): string[] {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((d) => {

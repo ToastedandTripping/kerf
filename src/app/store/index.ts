@@ -16,7 +16,7 @@ import { createGeometryActions } from "./geometryActions";
 import type { AppState, TrustScalars } from "./storeTypes";
 import { deepCloneObject } from "./storeTypes";
 import { buildObjectsById, selectionPatch } from "./storeHelpers";
-import { PX_PER_MM } from "../../lib/constants";
+import { MIN_GRID_MM, PX_PER_MM } from "../../lib/constants";
 import { inputsChanged, selectGenerationInputs } from "./generationInputs";
 
 export type { AppState } from "./storeTypes";
@@ -172,21 +172,19 @@ function applyPartialsDeep(
 }
 
 // --- B4.3: Shared z-order wrapper ---
-// Owns withUndo + findIndex + its own INLINE objects patch (it does NOT route
-// through applyObjects); caller supplies 1-2 lines of index math.
+// Owns withUndo + its own INLINE objects patch (it does NOT route through
+// applyObjects); caller supplies the reordering.
 // mutate returns new array or null (null = no-op, withUndo guard ensures no command pushed).
 // F15: z-order stales G-code via the explicit ternary below — array order feeds
 // within-layer emission order (toCutObjects' stable sort), so reordering changes the cut.
-function withZOrder(
-  id: string,
+function reorderObjects(
   get: import("./storeTypes").StoreGet,
   set: import("./storeTypes").StoreSet,
-  mutate: (objs: DesignObject[], idx: number) => DesignObject[] | null
+  mutate: (objs: DesignObject[]) => DesignObject[] | null
 ) {
   get().withUndo("z-order", () => {
     set((state) => {
-      const idx = state.objects.findIndex((o) => o.id === id);
-      const result = mutate([...state.objects], idx);
+      const result = mutate([...state.objects]);
       if (result === null) return state;
       return {
         objects: result,
@@ -198,6 +196,21 @@ function withZOrder(
   });
 }
 
+/** reorderObjects for one object: the caller gets its index too. */
+function withZOrder(
+  id: string,
+  get: import("./storeTypes").StoreGet,
+  set: import("./storeTypes").StoreSet,
+  mutate: (objs: DesignObject[], idx: number) => DesignObject[] | null
+) {
+  reorderObjects(get, set, (objs) =>
+    mutate(
+      objs,
+      objs.findIndex((o) => o.id === id)
+    )
+  );
+}
+
 /** Motion trust with nothing vouched for (initial, and on disconnect). */
 const UNTRUSTED: TrustScalars = {
   trustHomed: false,
@@ -206,6 +219,8 @@ const UNTRUSTED: TrustScalars = {
   trustObserved: false,
   basisSeq: null,
   basisPosition: null,
+  homingSetting: "unread",
+  resetLock: false,
 };
 
 export const useStore = create<AppState>((set, get) => ({
@@ -428,7 +443,10 @@ export const useStore = create<AppState>((set, get) => ({
   snapToGrid: false,
   setSnapToGrid: (v) => set({ snapToGrid: v }),
   gridSize: 10,
-  setGridSize: (s) => set({ gridSize: s }),
+  // A spacing the canvas could not draw, or snapping divide by, is not stored.
+  setGridSize: (s) => {
+    if (Number.isFinite(s) && s >= MIN_GRID_MM) set({ gridSize: s });
+  },
 
   // Undo/Redo
   undoStack: [],
@@ -518,7 +536,20 @@ export const useStore = create<AppState>((set, get) => ({
   setProjectName: (name) => set({ projectName: name }),
   setProjectPath: (path) => set({ projectPath: path }),
   setDirty: (dirty) => set({ isDirty: dirty }),
-  loadProject: (project) =>
+  loadProject: (project) => {
+    const before = get();
+    const originTop = project.originTop ?? false;
+    // The START check reads the bed and origin the file just replaced, so it
+    // would pass a job placed for another machine. The confirmation goes in the
+    // same write as the new values. File > New passes the current ones back.
+    const bedReplaced =
+      before.machineConnected &&
+      before.workspaceVerified &&
+      (project.workspaceWidth !== before.workspaceWidth ||
+        project.workspaceHeight !== before.workspaceHeight ||
+        originTop !== before.originTop);
+    // Not tied to a confirmed bed: a first file may already have cleared that.
+    const originReplaced = before.machineConnected && originTop !== before.originTop;
     set((state) => ({
       // TB3 guard: a generation started in the replaced project is discarded.
       projectEpoch: state.projectEpoch + 1,
@@ -532,7 +563,9 @@ export const useStore = create<AppState>((set, get) => ({
       projectNotes: project.notes || "",
       materials: project.materials || DEFAULT_MATERIALS,
       startCorner: project.startCorner || "bottomLeft",
-      originTop: project.originTop ?? false,
+      originTop,
+      originUnchecked: originReplaced || state.originUnchecked,
+      workspaceVerified: bedReplaced ? false : state.workspaceVerified,
       isDirty: false,
       selectedIds: [],
       selectedSet: new Set(),
@@ -542,7 +575,23 @@ export const useStore = create<AppState>((set, get) => ({
       gcodeStale: false,
       projectPath: null,
       nodeEditState: { pathId: null, selectedNodeIndex: null },
-    })),
+    }));
+    if (!bedReplaced) return;
+    const message =
+      "This project was saved for a different bed or origin. " +
+      "Check Origin and confirm the bed size in the Machine panel.";
+    const setup = (w: number, h: number, top: boolean) =>
+      `${w} x ${h}, origin ${top ? "top" : "bottom"}`;
+    get().setStatusMessage(message);
+    get().addConsoleLine(
+      `${message} ` +
+        `This machine was set to ${setup(before.workspaceWidth, before.workspaceHeight, before.originTop)}. ` +
+        `The project says ${setup(project.workspaceWidth, project.workspaceHeight, originTop)}.`,
+      "warning"
+    );
+    // The status line is cut short and gone in seconds, and the console is hidden by default.
+    get().revealConsole();
+  },
   toProject: () => {
     const state = get();
     return {
@@ -612,6 +661,7 @@ export const useStore = create<AppState>((set, get) => ({
     }
   })(),
   grblLaserMode: false,
+  powerScaleUnread: false,
   grblAccelX: 500,
   grblAccelY: 500,
   grblMaxFeedRateX: 0,
@@ -644,6 +694,7 @@ export const useStore = create<AppState>((set, get) => ({
     }));
   },
   setGrblLaserMode: (v) => set({ grblLaserMode: v }),
+  setPowerScaleUnread: (v) => set({ powerScaleUnread: v }),
   setGrblAccel: (x, y) => set({ grblAccelX: x, grblAccelY: y }),
   setGrblMaxFeedRate: (x, y) => set({ grblMaxFeedRateX: x, grblMaxFeedRateY: y }),
 
@@ -671,6 +722,9 @@ export const useStore = create<AppState>((set, get) => ({
       const trustHomed = p.trustHomed ?? state.trustHomed;
       return {
         ...p,
+        // Only an accepted status report carries `basisSeq` (machineStatus.ts);
+        // the provisional invalidations in connection.ts do not.
+        statusAwaited: "basisSeq" in p ? false : state.statusAwaited,
         machineHomed: trustHomed,
         softLimitsActive: state.grblSoftLimits && state.grblHoming && trustHomed,
       };
@@ -679,6 +733,9 @@ export const useStore = create<AppState>((set, get) => ({
   // Workstream B: work coordinate offset
   workCoordOffset: { x: 0, y: 0 },
   setWorkCoordOffset: (offset) => set({ workCoordOffset: offset }),
+  originMemory: null,
+  originQuestion: null,
+  setOriginState: (memory, question) => set({ originMemory: memory, originQuestion: question }),
 
   // B2b: snapshot-derived fields
   positionKind: null,
@@ -697,6 +754,8 @@ export const useStore = create<AppState>((set, get) => ({
   // Workstream E: workspace verification
   workspaceVerified: false,
   setWorkspaceVerified: (v) => set({ workspaceVerified: v }),
+  originUnchecked: false,
+  setOriginUnchecked: (v) => set({ originUnchecked: v }),
 
   // Console
   consoleLines: [],
@@ -705,6 +764,9 @@ export const useStore = create<AppState>((set, get) => ({
       consoleLines: [...state.consoleLines.slice(-500), { text, type }],
     })),
   clearConsole: () => set({ consoleLines: [] }),
+  connectMark: null,
+  markConnection: () =>
+    set((state) => ({ connectMark: state.consoleLines[state.consoleLines.length - 1] ?? null })),
 
   // G-code / Preview
   gcodeResult: null,
@@ -737,7 +799,14 @@ export const useStore = create<AppState>((set, get) => ({
   setPreviewVisible: (v) => set({ previewVisible: v }),
   jobRunning: false,
   jobProgress: 0,
-  setJobRunning: (running) => set({ jobRunning: running }),
+  statusAwaited: false,
+  markStatusAwaited: () => set({ statusAwaited: true }),
+  setJobRunning: (running) =>
+    set((state) => ({
+      jobRunning: running,
+      // A job that ends leaves the pre-job state stored; a new one supersedes it.
+      statusAwaited: running === state.jobRunning ? state.statusAwaited : !running,
+    })),
   setJobProgress: (p) => set({ jobProgress: p }),
   // F18: serialBusy — written by MaterialTestDialog's streaming loop only.
   // No reader exists in production code; setting it currently gates nothing.
@@ -746,6 +815,21 @@ export const useStore = create<AppState>((set, get) => ({
   setSerialBusy: (busy) => set({ serialBusy: busy }),
 
   // Z-Order
+  moveSelectionInOrder: (direction) => {
+    const { selectedSet } = get();
+    const step = direction === "forward" ? 1 : -1;
+    reorderObjects(get, set, (objs) => {
+      let moved = false;
+      // Start at the end the parts move towards, so each one steps past the next
+      // part that is not selected and never past another selected one.
+      for (let i = step === 1 ? objs.length - 2 : 1; i >= 0 && i < objs.length; i -= step) {
+        if (!selectedSet.has(objs[i].id) || selectedSet.has(objs[i + step].id)) continue;
+        [objs[i], objs[i + step]] = [objs[i + step], objs[i]];
+        moved = true;
+      }
+      return moved ? objs : null;
+    });
+  },
   moveObjectForward: (id) =>
     withZOrder(id, get, set, (objs, idx) => {
       if (idx < 0 || idx >= objs.length - 1) return null;

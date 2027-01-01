@@ -156,6 +156,45 @@ describe("a row that waits", () => {
     );
   });
 
+  describe("with neither Score nor Engrave usable", () => {
+    const note = () => document.getElementById("svg-import-waiting")!.textContent;
+    const MIXED = svgPage(
+      100,
+      100,
+      '<path d="M1 1H9V9Z" fill="none" stroke="#ff0000"/><path d="M20 20H40V40H20Z" fill="#000000"/>'
+    );
+    const SCORE = "Score is switched off";
+    const ENGRAVE = "Engrave isn't set to Fill";
+
+    it.each([
+      ["outlines", CARD_SVG, `${SCORE}, so`],
+      ["filled shapes", LOGO_SVG, `${ENGRAVE}, so`],
+      ["both", MIXED, `${SCORE} and ${ENGRAVE}, so`],
+    ])("blames only what waiting %s need", (_what, file, why) => {
+      useStore.setState({
+        layers: without("Score", { output: false }).map((l) =>
+          l.name === "Engrave" ? { ...l, mode: "line" as const } : l
+        ),
+      });
+      open(file);
+      expect(note()).toContain(`. ${why} Kerf can't choose for you.`);
+    });
+
+    it("stops blaming Score once every outline has its layer", () => {
+      useStore.setState({
+        layers: without("Score", { output: false }).map((l) =>
+          l.name === "Engrave" ? { ...l, mode: "line" as const } : l
+        ),
+      });
+      open(MIXED);
+      const lists = screen.getAllByRole("combobox") as HTMLSelectElement[];
+      const outline = lists.find((l) => l.getAttribute("aria-label")!.includes("red outline"))!;
+      fireEvent.change(outline, { target: { value: "2" } });
+      expect(note()).not.toContain(SCORE);
+      expect(note()).toContain(ENGRAVE);
+    });
+  });
+
   it("names the cause, whichever it is", () => {
     expect(noGuessWhy(layers())).toBeNull();
     expect(noGuessWhy(without("Score", { visible: false }))).toBe("Score is switched off");
@@ -181,6 +220,14 @@ describe("a file with nothing to show", () => {
     expect(screen.getByRole("alert").textContent).toContain("This file is damaged");
     expect(well()).toBeNull();
     expect(screen.queryByRole("img")).toBeNull();
+  });
+
+  it("still opens, and can be closed, when the file is empty", () => {
+    open("");
+    expect(screen.getByRole("alert").textContent).toContain("This file is damaged");
+    expect(well()).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it("gets none when there is nothing Kerf can read", () => {

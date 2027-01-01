@@ -1,6 +1,11 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { createElement } from "react";
+import { cleanup, render, screen } from "@testing-library/react";
+import polygonClipping from "polygon-clipping";
 import { useStore } from "../index";
 import type { DesignObject } from "../../types";
+import { buildGroupObject } from "../../../lib/geometry";
+import { Console } from "../../../components/bottom/Console";
 
 function makeRect(id: string, x: number, y: number, w: number, h: number): DesignObject {
   return {
@@ -527,6 +532,210 @@ describe("Geometry Actions", () => {
       useStore.getState().distributeObjects("horizontal");
       // Should not throw; result should be 3 objects still
       expect(useStore.getState().objects).toHaveLength(3);
+    });
+  });
+});
+
+// A command that cannot use everything selected changes nothing and says why.
+describe("Union, its relatives and Offset refuse instead of deleting", () => {
+  const S = () => useStore.getState();
+
+  const text = (id: string): DesignObject => ({
+    ...makeRect(id, 5, 5, 20, 10),
+    type: "text",
+    name: "Text 3",
+    text: "Hi",
+    fontSize: 10,
+  });
+  const image = (id: string): DesignObject => ({
+    ...makeRect(id, 5, 5, 20, 10),
+    type: "image",
+    name: "Image 2",
+    imageData: "data:image/png;base64,AAAA",
+  });
+  const line = (id: string): DesignObject => ({
+    ...makePath(id, [
+      { x: 0, y: 0 },
+      { x: 30, y: 10 },
+    ]),
+    type: "line",
+    name: "Line 4",
+    closed: false,
+  });
+  const square = () => makeRect("r1", 0, 0, 20, 20);
+  const square2 = () => makeRect("r2", 10, 10, 20, 20);
+
+  function place(objs: DesignObject[]) {
+    for (const o of objs) S().addObject(o);
+    S().setSelectedIds(objs.map((o) => o.id));
+  }
+
+  /** Run a command that must refuse: nothing may differ but the words. */
+  function expectRefused(run: () => void, message: string) {
+    const { objects, selectedIds, undoStack } = S();
+    run();
+    expect(S().objects).toBe(objects);
+    expect(S().selectedIds).toEqual(selectedIds);
+    expect(S().undoStack).toEqual(undoStack);
+    // The status bar has room for about 50 characters, so it only points.
+    expect(S().statusMessage).toBe("Nothing changed. The console says why.");
+    expect(S().showConsole).toBe(true);
+    expect(S().consoleLines).toEqual([{ text: message, type: "warning" }]);
+  }
+
+  beforeEach(() => {
+    useStore.setState({
+      objects: [],
+      objectsById: new Map(),
+      selectedIds: [],
+      selectedSet: new Set(),
+      undoStack: [],
+      redoStack: [],
+      consoleLines: [],
+      statusMessage: null,
+      showConsole: false,
+    });
+  });
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    useStore.setState({ showConsole: false });
+  });
+
+  it("the whole sentence is on screen, though the console was closed", () => {
+    place([square(), square2(), text("t")]);
+    S().booleanUnion();
+    render(createElement(Console));
+    expect(screen.getByRole("log").textContent).toContain(
+      "Union can't use Text 3 until it is a path. Choose Convert to Path first."
+    );
+  });
+
+  it("text in the selection is kept, and the words say how to use it", () => {
+    place([square(), square2(), text("t")]);
+    expectRefused(
+      () => S().booleanUnion(),
+      "Nothing changed. Union can't use Text 3 until it is a path. Choose Convert to Path first."
+    );
+  });
+
+  it.each([
+    ["Difference", () => S().booleanDifference()],
+    ["Intersection", () => S().booleanIntersection()],
+    ["XOR", () => S().booleanXor()],
+  ])("%s keeps text too, and names itself", (command, run) => {
+    place([square(), square2(), text("t")]);
+    expectRefused(
+      run,
+      `Nothing changed. ${command} can't use Text 3 until it is a path. Choose Convert to Path first.`
+    );
+  });
+
+  it.each([
+    ["Image 2", image],
+    ["Line 4", line],
+  ])("%s in the selection is kept", (name, make) => {
+    place([square(), square2(), make("odd")]);
+    expectRefused(
+      () => S().booleanUnion(),
+      `Nothing changed. Union can't use ${name}. Leave it out of the selection.`
+    );
+  });
+
+  it.each([
+    ["Text 3", text],
+    ["Line 4", line],
+  ])("a group holding %s is kept, and both are named", (name, make) => {
+    const inner = buildGroupObject([makeRect("r3", 0, 0, 5, 5), make("odd")], "gi", "Inner", 0);
+    const outer = buildGroupObject([inner, makeRect("r4", 40, 0, 5, 5)], "go", "Group 1", 0);
+    place([square(), square2(), outer]);
+    expectRefused(
+      () => S().booleanUnion(),
+      `Nothing changed. Union can't use ${name} inside Group 1. Ungroup it first, then leave that part out.`
+    );
+  });
+
+  it("a clipping library that throws leaves everything in place", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(polygonClipping, "union").mockImplementation(() => {
+      throw new Error("Unable to complete output ring");
+    });
+    place([square(), square2()]);
+    expectRefused(() => S().booleanUnion(), "Nothing changed. Kerf could not join these shapes.");
+  });
+
+  const OFFSET = "Nothing changed. Offset works on single shapes, not groups or text yet.";
+
+  it("Offset on a group keeps the selection", () => {
+    place([buildGroupObject([square(), square2()], "g", "Group 1", 0)]);
+    expectRefused(() => S().offsetPaths(1), OFFSET);
+  });
+
+  it("Offset on a group and a rectangle does not do half the job", () => {
+    place([buildGroupObject([square()], "g", "Group 1", 0), square2()]);
+    expectRefused(() => S().offsetPaths(1), OFFSET);
+  });
+
+  describe("controls: a selection it can use gives the same points", () => {
+    /** Same places in both lists, whatever the order or the closing repeat. */
+    function expectSamePlaces(expected: Array<[number, number]>) {
+      expect(S().objects).toHaveLength(1);
+      const points = S().objects[0].points!;
+      const near = (a: { x: number; y: number }, [x, y]: [number, number]) =>
+        Math.hypot(a.x - x, a.y - y) < 1e-6;
+      for (const e of expected) expect(points.some((p) => near(p, e))).toBe(true);
+      for (const p of points) expect(expected.some((e) => near(p, e))).toBe(true);
+      expect(S().consoleLines).toEqual([]);
+    }
+
+    it("two rectangles", () => {
+      place([square(), square2()]);
+      S().booleanUnion();
+      expectSamePlaces([
+        [0, 0],
+        [20, 0],
+        [20, 10],
+        [30, 10],
+        [30, 30],
+        [10, 30],
+        [10, 20],
+        [0, 20],
+      ]);
+    });
+
+    it("a rectangle and an ellipse inside it", () => {
+      place([
+        makeRect("r1", 0, 0, 100, 100),
+        { ...makeRect("e1", 30, 40, 40, 20), type: "ellipse" },
+      ]);
+      S().booleanIntersection();
+      expectSamePlaces(
+        Array.from({ length: 64 }, (_, i) => {
+          const a = (i / 64) * Math.PI * 2;
+          return [50 + 20 * Math.cos(a), 50 + 10 * Math.sin(a)];
+        })
+      );
+    });
+
+    it("two paths", () => {
+      place([
+        makePath("p1", [
+          { x: 0, y: 0 },
+          { x: 20, y: 0 },
+          { x: 0, y: 20 },
+        ]),
+        makePath("p2", [
+          { x: 0, y: 0 },
+          { x: 20, y: 0 },
+          { x: 20, y: 20 },
+        ]),
+      ]);
+      S().booleanIntersection();
+      expectSamePlaces([
+        [0, 0],
+        [20, 0],
+        [10, 10],
+      ]);
     });
   });
 });

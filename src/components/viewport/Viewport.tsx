@@ -32,13 +32,9 @@ import {
 import { measureDistance, measureAngleDeg, formatMeasureLabel } from "../../lib/measure";
 import { isMac } from "../../lib/platform";
 
-import {
-  PX_PER_MM,
-  MIN_ZOOM,
-  MAX_ZOOM,
-  ROTATE_HANDLE_OFFSET_PX,
-  screenPxToMm,
-} from "../../lib/constants";
+import { PX_PER_MM, ROTATE_HANDLE_OFFSET_PX, screenPxToMm } from "../../lib/constants";
+import { readCanvasScroll } from "../../lib/canvasPrefs";
+import { wheelCamera, wheelPixels, zoomAt } from "../../lib/wheelCamera";
 import { drawnLeaves, orientedHandlePoints, pathPointsToWorld } from "../../lib/geometry";
 import { applyObjectRotation, applyTextImageTransform, renderImageObject } from "./renderHelpers";
 import { clearTextures, evictTextures, setTextureReadyListener } from "./textureCache";
@@ -66,6 +62,17 @@ const contentHashCache = new Map<string, string>();
 const SWIPE_QUIET_MS = 150;
 /** Wheel travel after which a swipe keeps the axis it has shown. */
 const SWIPE_LOCK_DELTA = 8;
+/** Most grid lines drawn along one side. Past this the grid is left out: the
+ *  loop would hold the window, and STOP with it. */
+const MAX_GRID_LINES = 10_000;
+
+/** WebKit's own pinch event, which TypeScript's DOM types leave out. */
+interface PinchEvent extends UIEvent {
+  /** How far the fingers have spread since the pinch began, which is 1. */
+  readonly scale: number;
+  readonly clientX?: number;
+  readonly clientY?: number;
+}
 
 export function Viewport() {
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
@@ -264,6 +271,8 @@ export function Viewport() {
     const w = workspaceWidth * PX_PER_MM;
     const h = workspaceHeight * PX_PER_MM;
     const step = gridSize * PX_PER_MM;
+    // Written so that a size that is not a number is refused too.
+    if (!(step > 0 && Math.max(w, h) / step <= MAX_GRID_LINES)) return;
 
     // Minor grid
     g.setStrokeStyle({ width: 0.5, color: 0xffffff, alpha: 0.06 });
@@ -357,7 +366,7 @@ export function Viewport() {
     // Worked out only for a shape that is about to be drawn.
     function burnOf(key: string, obj: DesignObject) {
       const layer = burnLayer(obj, byIndex, layers);
-      return solidBurn(obj, layer, burnGrouping(key, obj, layer, sharedFill));
+      return solidBurn(obj, layer, burnGrouping(key, obj, layer, sharedFill), key);
     }
 
     function ensureDisplayObject(key: string, obj: DesignObject) {
@@ -789,53 +798,136 @@ export function Viewport() {
     }
   }, [textEditingId]);
 
-  // Zoom with scroll wheel. A native listener, because React's is passive and
+  // Scroll and pinch. Native listeners, because React's wheel is passive and
   // cannot prevent the default. The camera is read from the store each time, so
   // no event in a quick run is lost between renders.
   useEffect(() => {
     const el = canvasRef.current;
     if (!el) return;
-    // The swipe in progress: how far it has gone each way, and its last event.
+    // While a button is held, with any tool, the bed stays still: whatever the
+    // press is drawing or dragging must not have it slide away underneath, and a
+    // pan writes the camera when it ends, undoing any move made here.
+    let releasedPress: typeof gestureRef.current = null;
+    const isBusy = () => gestureRef.current !== null && gestureRef.current !== releasedPress;
+    // A text press is let go over its new text box, where the canvas cannot hear.
+    const handleRelease = (e: PointerEvent) => {
+      if (gestureRef.current?.pointerId === e.pointerId) releasedPress = gestureRef.current;
+    };
+
+    // Whether the Ctrl key itself is down. A pinch that arrives as a wheel says
+    // Ctrl too, with no key pressed.
+    let ctrlDown = false;
+    const handleCtrl = (e: KeyboardEvent) => {
+      if (e.key === "Control") ctrlDown = e.type === "keydown";
+    };
+    const handleBlur = () => {
+      ctrlDown = false;
+    };
+
+    // The swipe in progress: how far it has gone each way, whether Cmd or Ctrl
+    // was held as it began, and its last event.
     let across = 0;
     let along = 0;
+    let withKey = false;
     let lastAt = -Infinity;
+    // The scale last seen of the pinch in progress. Null when there is none.
+    let pinchScale: number | null = null;
+
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
-      // A pan in progress writes the camera when it ends, undoing any zoom.
-      if (isPanning.current) return;
-      if (e.timeStamp - lastAt > SWIPE_QUIET_MS) across = along = 0;
-      lastAt = e.timeStamp;
-      // A swipe's axis is the one it has travelled further along, fixed once it
-      // has gone a little way, so a stray event at either end cannot turn a
-      // sideways swipe into a zoom. A tie has not shown an axis yet.
-      if (Math.max(across, along) < SWIPE_LOCK_DELTA || across === along) {
-        across += Math.abs(e.deltaX);
-        along += Math.abs(e.deltaY);
+      // The same pinch, already counted from WebKit's own events.
+      if (e.ctrlKey && pinchScale !== null) return;
+      if (isBusy()) return;
+      const isPinch = e.ctrlKey && !ctrlDown;
+      // A pinch that arrives as a wheel says nothing about a swipe's direction.
+      if (!isPinch) {
+        if (e.timeStamp - lastAt > SWIPE_QUIET_MS) {
+          across = along = 0;
+          // Kept for the whole swipe: a swipe coasts on after the fingers lift,
+          // and a key pressed or let go meanwhile is not about the swipe.
+          withKey = e.metaKey || e.ctrlKey;
+        }
+        lastAt = e.timeStamp;
+        // A swipe's axis is the one it has travelled further along, fixed once
+        // it has gone a little way, so a stray event at either end cannot turn a
+        // sideways swipe into a zoom. A tie has not shown an axis yet.
+        if (Math.max(across, along) < SWIPE_LOCK_DELTA || across === along) {
+          const { dx, dy } = wheelPixels(e);
+          across += Math.abs(dx);
+          along += Math.abs(dy);
+        }
       }
-      // A tie is sideways, one unit of vertical travel is noise, and an event
-      // with no vertical part never zooms.
-      if (across >= along || along <= 1 || e.deltaY === 0) return;
       const rect = el.getBoundingClientRect();
-      const { camera: cam, setCamera: moveCamera } = useStore.getState();
-
-      const mouseX = e.clientX - rect.left;
-      const mouseY = e.clientY - rect.top;
-
-      const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
-      const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, cam.zoom * zoomFactor));
-
-      // Zoom toward cursor
-      const worldX = (mouseX - cam.x) / cam.zoom;
-      const worldY = (mouseY - cam.y) / cam.zoom;
-
-      moveCamera({
-        zoom: newZoom,
-        x: mouseX - worldX * newZoom,
-        y: mouseY - worldY * newZoom,
-      });
+      const { camera: from, setCamera: moveCamera } = useStore.getState();
+      const to = wheelCamera(
+        from,
+        {
+          deltaX: e.deltaX,
+          deltaY: e.deltaY,
+          deltaMode: e.deltaMode,
+          pinch: isPinch,
+          zoomKey: withKey,
+          x: e.clientX - rect.left,
+          y: e.clientY - rect.top,
+          // A tie is sideways, and one unit of vertical travel is noise.
+          vertical: along > across && along > 1,
+        },
+        readCanvasScroll()
+      );
+      if (to !== from) moveCamera(to);
     };
+
+    const handlePinchStart = () => {
+      pinchScale = 1;
+    };
+    const handlePinchChange = (event: Event) => {
+      event.preventDefault();
+      if (pinchScale === null) return;
+      const e = event as PinchEvent;
+      const factor = e.scale / pinchScale;
+      if (!(factor > 0 && Number.isFinite(factor))) return;
+      // Kept up to date through a drag, so its end does not release a jump.
+      pinchScale = e.scale;
+      if (isBusy()) return;
+      const rect = el.getBoundingClientRect();
+      const { camera: from, setCamera: moveCamera } = useStore.getState();
+      // Nothing here proves the event says where it is. Without that, the middle.
+      const { clientX = NaN, clientY = NaN } = e;
+      const placed = Number.isFinite(clientX) && Number.isFinite(clientY);
+      const x = placed ? clientX - rect.left : rect.width / 2;
+      const y = placed ? clientY - rect.top : rect.height / 2;
+      const to = zoomAt(from, factor, x, y);
+      if (to !== from) moveCamera(to);
+    };
+    // On the window: a pinch over a panel must not zoom the page either, and one
+    // that ends off the canvas has still ended.
+    const preventPageZoom = (e: Event) => e.preventDefault();
+    const handlePinchEnd = () => {
+      pinchScale = null;
+    };
+
     el.addEventListener("wheel", handleWheel, { passive: false });
-    return () => el.removeEventListener("wheel", handleWheel);
+    el.addEventListener("gesturestart", handlePinchStart);
+    el.addEventListener("gesturechange", handlePinchChange);
+    window.addEventListener("gesturestart", preventPageZoom);
+    window.addEventListener("gestureend", handlePinchEnd);
+    window.addEventListener("pointerup", handleRelease, true);
+    window.addEventListener("pointercancel", handleRelease, true);
+    window.addEventListener("keydown", handleCtrl, true);
+    window.addEventListener("keyup", handleCtrl, true);
+    window.addEventListener("blur", handleBlur);
+    return () => {
+      el.removeEventListener("wheel", handleWheel);
+      el.removeEventListener("gesturestart", handlePinchStart);
+      el.removeEventListener("gesturechange", handlePinchChange);
+      window.removeEventListener("gesturestart", preventPageZoom);
+      window.removeEventListener("gestureend", handlePinchEnd);
+      window.removeEventListener("pointerup", handleRelease, true);
+      window.removeEventListener("pointercancel", handleRelease, true);
+      window.removeEventListener("keydown", handleCtrl, true);
+      window.removeEventListener("keyup", handleCtrl, true);
+      window.removeEventListener("blur", handleBlur);
+    };
   }, []);
 
   // Escape can end a drag from the keyboard: drop what was drawn for it now,
@@ -1445,16 +1537,6 @@ function renderObject(
   const fillStyle = burn.kind === "shape" ? tint : null;
 
   g.setStrokeStyle({ width: lineWidth, color: strokeColor, alpha: obj.opacity });
-
-  // The burn is a box that is not the outline: it is drawn first, on its own.
-  if (burn.kind === "box") {
-    g.rect(
-      burn.x * PX_PER_MM,
-      burn.y * PX_PER_MM,
-      burn.width * PX_PER_MM,
-      burn.height * PX_PER_MM
-    ).fill(tint);
-  }
 
   switch (obj.type) {
     case "rectangle": {

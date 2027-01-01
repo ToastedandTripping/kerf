@@ -1,12 +1,19 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, type CSSProperties } from "react";
 import { useFocusTrap } from "../../lib/hooks/useFocusTrap";
 import { useImportGate } from "../../lib/fileDrop";
+import { useImportQueue } from "../../lib/importQueue";
 import pdfjsWorkerUrl from "pdfjs-dist/build/pdf.worker.mjs?url";
-import type { PDFDocumentProxy } from "pdfjs-dist";
+import type { PDFDocumentLoadingTask, PDFDocumentProxy } from "pdfjs-dist";
 import type { DesignObject } from "../../app/types";
 import { useStore } from "../../app/store";
+import { describeLayer, isOn, noLineGuessWhy, pickLineLayer } from "../../lib/fileOps/importLayers";
+import { pageMove } from "../../lib/fileOps/imageImport";
 import { extractVectorPaths } from "../../lib/fileOps/pdfImport";
+import type { Place, Size } from "../../lib/fileOps/placement";
 import { MM_PER_INCH, PT_PER_INCH } from "../../lib/constants";
+import { movePartial } from "../../lib/geometry";
+import { PastBed, PlaceChoice, usePageLanding } from "./ImageImportDialog";
+import { SkipRest } from "./SvgImportDialog";
 
 interface PdfImportDialogProps {
   open: boolean;
@@ -17,7 +24,6 @@ interface PdfImportDialogProps {
   onImport: (imageData: string, widthMm: number, heightMm: number) => void;
   onImportVector?: (objects: DesignObject[]) => void;
   generateId?: () => string;
-  defaultLayerIndex?: number;
 }
 
 interface PageInfo {
@@ -31,6 +37,21 @@ interface PageInfo {
 
 type ImportMode = "raster" | "vector";
 
+/** A page's size in mm, from its size in points at scale 1. */
+const pageMm = (widthPt: number, heightPt: number): Size => ({
+  width: (widthPt * MM_PER_INCH) / PT_PER_INCH,
+  height: (heightPt * MM_PER_INCH) / PT_PER_INCH,
+});
+
+const DPI_MIN = 72;
+const DPI_MAX = 600;
+
+const noteText: CSSProperties = {
+  fontSize: "var(--text-xs)",
+  lineHeight: "15px",
+  color: "var(--text-muted)",
+};
+
 export function PdfImportDialog({
   open,
   pdfData,
@@ -39,43 +60,80 @@ export function PdfImportDialog({
   onImport,
   onImportVector,
   generateId,
-  defaultLayerIndex,
 }: PdfImportDialogProps) {
+  const layers = useStore((s) => s.layers);
+  const queueLabel = useImportQueue((s) => s.label);
+  const filesWaiting = useImportQueue((s) => s.waiting);
   const [pages, setPages] = useState<PageInfo[]>([]);
   const [selectedPage, setSelectedPage] = useState<number>(1);
   const [dpi, setDpi] = useState(150);
   const [mode, setMode] = useState<ImportMode>("raster");
+  // Kept with the file it was made for, so the next file starts on Score again.
+  const [layerPick, setLayerPick] = useState<{ data: ArrayBuffer; index: number } | null>(null);
+  const picked =
+    layerPick?.data === pdfData ? layers.find((l) => l.index === layerPick?.index) : undefined;
+  // Where lines go. A PDF names no layer, so the start is a guess, and every
+  // guess is Score (2026-10-02). With no usable Score it waits, as SVG rows do.
+  const lineLayer = picked ?? pickLineLayer(layers);
+  const lineLayerIndex = lineLayer?.index ?? null;
+  // Where lines land, kept with its file too. A picture's place is chosen in its own window.
+  const [placePick, setPlacePick] = useState<{ data: ArrayBuffer; place: Place } | null>(null);
+  const pressedPlace = placePick?.data === pdfData ? (placePick?.place ?? null) : null;
   const [preview, setPreview] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  // Apart from `loading`, which also covers drawing the thumbnails: pages can
+  // be chosen during that, but not while one is on its way in.
+  const [importing, setImporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const pdfDocRef = useRef<PDFDocumentProxy | null>(null);
+  // Apart from `error`, which is about the whole file: this one is about the
+  // page on screen, and goes when another page is chosen or it is drawn again.
+  const [pageError, setPageError] = useState<string | null>(null);
+  // What is being typed in the DPI box, null when nobody is typing.
+  const [dpiDraft, setDpiDraft] = useState<string | null>(null);
+  // Kept with the bytes it was read from, so a new file never shows the last one's pages.
+  const [loaded, setLoaded] = useState<{ data: ArrayBuffer; doc: PDFDocumentProxy } | null>(null);
+  const doc = loaded && loaded.data === pdfData ? loaded.doc : null;
+  // The open document, for an import that is still working when the window closes.
+  const liveDocRef = useRef<PDFDocumentProxy | null>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
   // False while the machine is busy: the window then never paints over STOP.
   const shown = useImportGate(open, fileName, onClose);
+  const selectedPageInfo = pages.find((p) => p.pageNum === selectedPage);
+  const landing = usePageLanding(
+    shown && selectedPageInfo ? pageMm(selectedPageInfo.widthPt, selectedPageInfo.heightPt) : null,
+    "page"
+  );
 
   // Load PDF when data changes
   useEffect(() => {
     if (!shown || !pdfData) return;
 
     let cancelled = false;
+    let loadingTask: PDFDocumentLoadingTask | null = null;
 
     async function loadPdf() {
       setLoading(true);
+      setImporting(false);
       setError(null);
+      setPageError(null);
       setPages([]);
       setSelectedPage(1);
       setPreview(null);
+      setDpiDraft(null);
 
       try {
         const pdfjsLib = await import("pdfjs-dist");
+        // Closed already: reading would hand the bytes to a worker nobody ends.
+        if (cancelled) return;
         // Set worker source - use Vite ?url import for reliable bundling in Tauri production builds
         pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorkerUrl;
 
-        const loadingTask = pdfjsLib.getDocument({ data: pdfData! });
+        loadingTask = pdfjsLib.getDocument({ data: pdfData! });
         const doc = await loadingTask.promise;
 
         if (cancelled) return;
-        pdfDocRef.current = doc;
+        liveDocRef.current = doc;
+        setLoaded({ data: pdfData!, doc });
 
         // Generate thumbnails for all pages
         const pageInfos: PageInfo[] = [];
@@ -97,23 +155,27 @@ export function PdfImportDialog({
         // Render thumbnails lazily
         for (let i = 0; i < Math.min(pageInfos.length, 20); i++) {
           if (cancelled) break;
-          const page = await doc.getPage(i + 1);
-          const viewport = page.getViewport({ scale: 0.3 });
-          const canvas = document.createElement("canvas");
-          canvas.width = viewport.width;
-          canvas.height = viewport.height;
-          const ctx = canvas.getContext("2d");
-          if (ctx) {
+          try {
+            const page = await doc.getPage(i + 1);
+            const viewport = page.getViewport({ scale: 0.3 });
+            const canvas = document.createElement("canvas");
+            canvas.width = viewport.width;
+            canvas.height = viewport.height;
+            const ctx = canvas.getContext("2d");
+            if (!ctx) continue;
             await page.render({ canvasContext: ctx, viewport, canvas }).promise;
-            if (!cancelled) {
-              setPages((prev) =>
-                prev.map((p) => (p.pageNum === i + 1 ? { ...p, thumbnail: canvas.toDataURL() } : p))
-              );
-            }
+            if (cancelled) break;
+            // Outside the updater: a throw in there takes the whole app down.
+            const thumbnail = canvas.toDataURL();
+            setPages((prev) => prev.map((p) => (p.pageNum === i + 1 ? { ...p, thumbnail } : p)));
+          } catch (e) {
+            // The page keeps its number and can still be chosen. The large
+            // preview says so if the page cannot be drawn at all.
+            if (!cancelled) console.warn(`No thumbnail for page ${i + 1}:`, e);
           }
         }
 
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       } catch (e) {
         if (!cancelled) {
           setError(`Failed to load PDF: ${e}`);
@@ -125,19 +187,22 @@ export function PdfImportDialog({
     loadPdf();
     return () => {
       cancelled = true;
+      liveDocRef.current = null;
+      setLoaded(null);
+      // Ends the worker too. Nobody is left to tell if that fails.
+      loadingTask?.destroy().catch(() => {});
     };
   }, [shown, pdfData]);
 
-  // Render preview when selection/DPI changes
+  // Render preview when the document, selection or DPI changes
   useEffect(() => {
-    if (!shown || !pdfDocRef.current || !selectedPage) return;
+    if (!shown || !doc || !selectedPage) return;
 
     let cancelled = false;
 
-    async function renderPreview() {
+    async function renderPreview(doc: PDFDocumentProxy) {
+      setPageError(null);
       try {
-        const doc = pdfDocRef.current;
-        if (!doc) return;
         const page = await doc.getPage(selectedPage);
         const pdfWidth = page.getViewport({ scale: 1 }).width;
         const scale = (dpi / PT_PER_INCH) * (pdfWidth > 0 ? 1 : 1);
@@ -154,35 +219,43 @@ export function PdfImportDialog({
         }
       } catch (e) {
         if (!cancelled) {
-          setError(`Preview render failed: ${e}`);
+          // What is on screen is the last page's picture, under this page's name.
+          setPreview(null);
+          setPageError(`Preview render failed: ${e}`);
         }
       }
     }
 
-    renderPreview();
+    renderPreview(doc);
     return () => {
       cancelled = true;
     };
-  }, [shown, selectedPage, dpi]);
+  }, [shown, doc, selectedPage, dpi]);
 
-  const handleImport = useCallback(async () => {
-    if (!pdfDocRef.current || !selectedPage) return;
+  async function handleImport() {
+    if (!doc || !selectedPage) return;
+    if (mode === "vector" && lineLayerIndex === null) return;
+    // Once the window closes or takes another file, this import brings in nothing.
+    const closed = () => liveDocRef.current !== doc;
 
     setLoading(true);
+    setImporting(true);
     try {
-      const doc = pdfDocRef.current;
       const page = await doc.getPage(selectedPage);
 
-      if (mode === "vector" && onImportVector && generateId) {
+      if (mode === "vector" && onImportVector && generateId && lineLayerIndex !== null) {
         // Vector extraction mode
         const viewport = page.getViewport({ scale: 1.0 });
-        const pageHeightPt = viewport.height;
-        const layerIdx = defaultLayerIndex ?? 0;
-        const vectorObjects = await extractVectorPaths(page, pageHeightPt, generateId, layerIdx);
+        const vectorObjects = await extractVectorPaths(
+          page,
+          viewport.transform,
+          generateId,
+          lineLayerIndex
+        );
+        if (closed()) return;
 
         if (vectorObjects.length === 0) {
           // No vectors found (scanned PDF) -- fall back to raster
-          useStore.getState().setStatusMessage("No vector paths found -- imported as raster image");
           const scale = dpi / PT_PER_INCH;
           const rasterViewport = page.getViewport({ scale });
           const canvas = document.createElement("canvas");
@@ -191,15 +264,32 @@ export function PdfImportDialog({
           const ctx = canvas.getContext("2d");
           if (ctx) {
             await page.render({ canvasContext: ctx, viewport: rasterViewport, canvas }).promise;
+            if (closed()) return;
             const imageData = canvas.toDataURL("image/png");
             // Pass physical mm dimensions (from PDF points at scale 1.0)
             const baseViewport = page.getViewport({ scale: 1.0 });
             const mmW = (baseViewport.width * MM_PER_INCH) / PT_PER_INCH;
             const mmH = (baseViewport.height * MM_PER_INCH) / PT_PER_INCH;
+            // The picture window opens next, and its layer list decides.
+            useStore
+              .getState()
+              .setStatusMessage(
+                "This page has no lines, so it comes in as a picture. Choose its layer and place."
+              );
             onImport(imageData, mmW, mmH);
           }
         } else {
-          onImportVector(vectorObjects);
+          // Read now, so a bed that changed during the import counts. As drawn, the
+          // lines go in untouched. Children are local to their group.
+          const move = pageMove(pageMm(viewport.width, viewport.height), pressedPlace);
+          onImportVector(
+            move
+              ? vectorObjects.map((obj) => ({
+                  ...obj,
+                  ...movePartial(obj, obj.transform.x + move.dx, obj.transform.y + move.dy),
+                }))
+              : vectorObjects
+          );
         }
       } else {
         // Raster mode: render at chosen DPI, but pass physical mm dimensions.
@@ -211,6 +301,7 @@ export function PdfImportDialog({
         const ctx = canvas.getContext("2d");
         if (ctx) {
           await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+          if (closed()) return;
           const imageData = canvas.toDataURL("image/png");
           // Physical dimensions come from PDF points at scale 1.0, not from render DPI.
           const baseViewport = page.getViewport({ scale: 1.0 });
@@ -220,10 +311,24 @@ export function PdfImportDialog({
         }
       }
     } catch (e) {
-      setError(`Import failed: ${e}`);
+      if (!closed()) setPageError(`Import failed: ${e}`);
     }
-    setLoading(false);
-  }, [selectedPage, dpi, mode, onImport, onImportVector, generateId, defaultLayerIndex]);
+    if (!closed()) {
+      setLoading(false);
+      setImporting(false);
+    }
+  }
+
+  // Typing is held as a draft, so "300" is not limited at its first digit.
+  const typeDpi = (text: string) => {
+    setDpiDraft(text);
+    const typed = Number(text);
+    if (typed >= DPI_MIN && typed <= DPI_MAX) setDpi(typed);
+  };
+  const settleDpi = () => {
+    if (dpiDraft?.trim()) setDpi(Math.max(DPI_MIN, Math.min(DPI_MAX, Number(dpiDraft))));
+    setDpiDraft(null);
+  };
 
   // Handle Escape key
   useEffect(() => {
@@ -243,7 +348,6 @@ export function PdfImportDialog({
 
   // Calculate pixel dimensions for the DPI readout
   // PageInfo stores dimensions in PDF points (1 pt = 1/72 inch) at scale 1.0
-  const selectedPageInfo = pages.find((p) => p.pageNum === selectedPage);
   const pxWidth = selectedPageInfo ? Math.round((selectedPageInfo.widthPt * dpi) / PT_PER_INCH) : 0;
   const pxHeight = selectedPageInfo
     ? Math.round((selectedPageInfo.heightPt * dpi) / PT_PER_INCH)
@@ -254,6 +358,17 @@ export function PdfImportDialog({
   const mmHeight = selectedPageInfo
     ? Math.round((selectedPageInfo.heightPt * MM_PER_INCH) / PT_PER_INCH)
     : 0;
+
+  const asLines = mode === "vector";
+  const canImport =
+    !!selectedPage && !loading && pages.length > 0 && (!asLines || lineLayer !== null);
+  const layerNote = !lineLayer
+    ? `Choose a layer. ${noLineGuessWhy(layers)}, so Kerf can't choose for you.`
+    : !isOn(lineLayer)
+      ? `${lineLayer.name} is switched off, so these lines won't burn.`
+      : lineLayer.mode !== "line"
+        ? `${lineLayer.name} fills shapes in, so an outline burns as a solid area.`
+        : "";
 
   const titleId = "pdf-import-title";
 
@@ -283,7 +398,10 @@ export function PdfImportDialog({
           top: "50%",
           left: "50%",
           transform: "translate(-50%, -50%)",
-          width: "600px",
+          width: "min(600px, calc(100vw - 32px))",
+          // One height, so that a warning takes its room from the preview and the
+          // buttons at the bottom stay put.
+          height: "640px",
           maxHeight: "85vh",
           overflow: "hidden",
           background: "var(--bg-panel)",
@@ -291,10 +409,8 @@ export function PdfImportDialog({
           borderRadius: "var(--radius-lg)",
           boxShadow: "var(--shadow-modal)",
           zIndex: 10000,
-          padding: "20px",
           display: "flex",
           flexDirection: "column",
-          gap: "16px",
         }}
       >
         {/* Title */}
@@ -304,306 +420,373 @@ export function PdfImportDialog({
             fontSize: "14px",
             fontWeight: 600,
             color: "var(--text-primary)",
+            padding: `16px ${filesWaiting > 0 ? 120 : 20}px 10px 20px`,
+            overflowWrap: "anywhere",
           }}
         >
-          Import PDF
+          Import {queueLabel ? `PDF, ${queueLabel}` : fileName || "PDF"}
         </div>
 
-        {/* Filename + page count */}
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: "8px",
-          }}
-        >
-          <span
+        {/* The body scrolls, so the layer and the buttons always show. */}
+        <div style={{ flex: "1 1 auto", minHeight: 0, overflowY: "auto", padding: "0 20px 12px" }}>
+          <div
             style={{
-              fontSize: "12px",
-              color: "var(--text-muted)",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-              flex: 1,
-            }}
-          >
-            {fileName}
-          </span>
-          <span
-            style={{
-              fontSize: "11px",
+              fontSize: "var(--text-xs)",
+              lineHeight: "16px",
+              minHeight: "16px",
               color: "var(--text-secondary)",
-              flexShrink: 0,
+              marginBottom: "8px",
             }}
           >
             {pages.length > 0 ? `${pages.length} page${pages.length !== 1 ? "s" : ""}` : ""}
-          </span>
-        </div>
+          </div>
 
-        {error && (
+          {/* Thumbnail grid */}
+          {pages.length > 1 && (
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fill, minmax(80px, 1fr))",
+                gap: "8px",
+                maxHeight: "200px",
+                overflow: "auto",
+                background: "var(--bg-input)",
+                borderRadius: "var(--radius-sm)",
+                padding: "8px",
+                marginBottom: "16px",
+                border: "1px solid var(--border)",
+              }}
+            >
+              {pages.map((page) => {
+                const chosen = selectedPage === page.pageNum;
+                return (
+                  <button
+                    key={page.pageNum}
+                    type="button"
+                    aria-label={`Page ${page.pageNum}`}
+                    aria-pressed={chosen}
+                    disabled={importing}
+                    onClick={() => setSelectedPage(page.pageNum)}
+                    style={{
+                      width: "100%",
+                      aspectRatio: "210/297",
+                      padding: 0,
+                      background: "var(--bg-preview)",
+                      borderRadius: "var(--radius-sm)",
+                      overflow: "hidden",
+                      cursor: importing ? "default" : "pointer",
+                      border: `2px solid ${chosen ? "var(--accent)" : "transparent"}`,
+                      position: "relative",
+                      transition: "border-color 100ms ease",
+                    }}
+                    onMouseEnter={(e) => {
+                      if (!chosen) e.currentTarget.style.borderColor = "var(--accent-border)";
+                    }}
+                    onMouseLeave={(e) => {
+                      if (!chosen) e.currentTarget.style.borderColor = "transparent";
+                    }}
+                  >
+                    {page.thumbnail && (
+                      <img
+                        src={page.thumbnail}
+                        alt=""
+                        style={{
+                          display: "block",
+                          width: "100%",
+                          height: "100%",
+                          objectFit: "contain",
+                        }}
+                      />
+                    )}
+                    <span
+                      style={{
+                        position: "absolute",
+                        bottom: "2px",
+                        right: "2px",
+                        fontSize: "var(--text-xs)",
+                        fontWeight: chosen ? 700 : 400,
+                        color: "var(--text-primary)",
+                        fontFamily: "var(--font-mono)",
+                        background: chosen ? "var(--accent-strong)" : "var(--bg-panel)",
+                        padding: "1px 4px",
+                        borderRadius: "2px",
+                      }}
+                    >
+                      {page.pageNum}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Page preview, on paper. An error lies over it, so nothing moves. */}
           <div
+            className="k-pdf-preview"
             style={{
-              fontSize: "12px",
-              color: "var(--danger)",
-              padding: "8px",
-              background: "rgba(226,74,74,0.1)",
+              position: "relative",
+              background: "var(--bg-preview)",
               borderRadius: "var(--radius-sm)",
+              border: "1px solid var(--preview-border)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              overflow: "hidden",
             }}
           >
-            {error}
+            {preview ? (
+              <img
+                src={preview}
+                alt={`Page ${selectedPage} preview`}
+                style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain" }}
+              />
+            ) : (
+              // Dark on paper: the text tokens are made for dark panels.
+              <span style={{ fontSize: "var(--text-sm)", color: "var(--bg-app)" }}>
+                {loading ? "Rendering..." : "No preview"}
+              </span>
+            )}
+            {(error ?? pageError) && (
+              <div
+                role="alert"
+                style={{
+                  position: "absolute",
+                  left: "8px",
+                  right: "8px",
+                  bottom: "8px",
+                  maxHeight: "calc(100% - 16px)",
+                  overflow: "auto",
+                  fontSize: "var(--text-sm)",
+                  color: "var(--danger-text)",
+                  padding: "8px",
+                  background: "var(--bg-panel)",
+                  border: "1px solid var(--danger)",
+                  borderRadius: "var(--radius-sm)",
+                  overflowWrap: "anywhere",
+                }}
+              >
+                {error ?? pageError}
+              </div>
+            )}
           </div>
-        )}
+        </div>
 
-        {/* Thumbnail grid */}
-        {pages.length > 1 && (
+        <div style={{ padding: "10px 20px 14px", borderTop: "1px solid var(--border)" }}>
+          {/* A picture's place is the next window's, and so is its warning. */}
+          {asLines && <PastBed landing={landing} pressed={pressedPlace} />}
+          {/* Mode toggle */}
+          <div style={{ display: "flex", gap: "4px", marginBottom: "8px" }}>
+            {(
+              [
+                ["raster", "As a picture"],
+                ["vector", "As lines"],
+              ] as const
+            ).map(([value, words]) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={mode === value}
+                disabled={importing}
+                onClick={() => setMode(value)}
+                style={{
+                  padding: "4px 12px",
+                  minHeight: "24px",
+                  fontSize: "var(--text-xs)",
+                  borderRadius: "var(--radius-sm)",
+                  cursor: importing ? "default" : "pointer",
+                  background: mode === value ? "var(--accent-bg)" : "var(--bg-input)",
+                  border: `1px solid ${mode === value ? "var(--accent)" : "var(--border-control)"}`,
+                  color: mode === value ? "var(--accent-text)" : "var(--text-secondary)",
+                }}
+              >
+                {words}
+              </button>
+            ))}
+          </div>
+
+          {/* Both modes share one place, as tall as the taller of the two, so
+              the buttons stay put when the mode changes. */}
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: "repeat(auto-fill, minmax(80px, 1fr))",
-              gap: "8px",
-              maxHeight: "200px",
-              overflow: "auto",
-              background: "var(--bg-input)",
-              borderRadius: "var(--radius-sm)",
-              padding: "8px",
-              border: "1px solid var(--border)",
+              gridTemplateColumns: "minmax(0, 1fr)",
+              marginBottom: "8px",
             }}
           >
-            {pages.map((page) => (
-              <div
-                key={page.pageNum}
-                onClick={() => setSelectedPage(page.pageNum)}
-                style={{
-                  width: "100%",
-                  aspectRatio: "210/297",
-                  background: "#111111",
-                  borderRadius: "var(--radius-sm)",
-                  overflow: "hidden",
-                  cursor: "pointer",
-                  border:
-                    selectedPage === page.pageNum
-                      ? "2px solid var(--accent)"
-                      : "2px solid transparent",
-                  position: "relative",
-                  transition: "border-color 100ms ease",
-                }}
-                onMouseEnter={(e) => {
-                  if (selectedPage !== page.pageNum)
-                    e.currentTarget.style.borderColor = "rgba(74,144,226,0.4)";
-                }}
-                onMouseLeave={(e) => {
-                  if (selectedPage !== page.pageNum)
-                    e.currentTarget.style.borderColor = "transparent";
-                }}
-              >
-                {page.thumbnail ? (
-                  <img
-                    src={page.thumbnail}
-                    alt={`Page ${page.pageNum}`}
-                    style={{ width: "100%", height: "100%", objectFit: "contain" }}
-                  />
-                ) : (
-                  <div
-                    style={{
-                      width: "100%",
-                      height: "100%",
-                      background: "rgba(255,255,255,0.04)",
-                    }}
-                  />
-                )}
+            <div style={{ gridArea: "1 / 1", visibility: asLines ? "hidden" : "visible" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                 <span
                   style={{
-                    position: "absolute",
-                    bottom: "2px",
-                    right: "4px",
-                    fontSize: "8px",
+                    fontSize: "11px",
                     color: "var(--text-muted)",
-                    fontFamily: "var(--font-mono)",
-                    background: "rgba(0,0,0,0.5)",
-                    padding: "1px 3px",
-                    borderRadius: "2px",
+                    minWidth: "28px",
+                    textTransform: "uppercase",
+                    letterSpacing: "0.3px",
                   }}
                 >
-                  {page.pageNum}
+                  DPI
                 </span>
+                <input
+                  type="range"
+                  aria-label="DPI slider"
+                  min={DPI_MIN}
+                  max={DPI_MAX}
+                  step={12}
+                  value={dpi}
+                  onChange={(e) => {
+                    setDpiDraft(null);
+                    setDpi(Number(e.target.value));
+                  }}
+                  style={{ flex: 1, minWidth: 0, accentColor: "var(--accent)" }}
+                />
+                <input
+                  type="number"
+                  aria-label="DPI"
+                  min={DPI_MIN}
+                  max={DPI_MAX}
+                  step={12}
+                  value={dpiDraft ?? dpi}
+                  onChange={(e) => typeDpi(e.target.value)}
+                  onBlur={settleDpi}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") settleDpi();
+                  }}
+                  style={{
+                    width: "50px",
+                    textAlign: "right",
+                    background: "var(--bg-input)",
+                    border: "1px solid var(--border-control)",
+                    borderRadius: "var(--radius-sm)",
+                    color: "var(--text-primary)",
+                    padding: "3px 6px",
+                    fontSize: "11px",
+                  }}
+                />
               </div>
-            ))}
-          </div>
-        )}
-
-        {/* Page preview */}
-        <div
-          style={{
-            background: "#111111",
-            borderRadius: "var(--radius-sm)",
-            border: "1px solid var(--border)",
-            height: "240px",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            overflow: "hidden",
-          }}
-        >
-          {preview ? (
-            <img
-              src={preview}
-              alt={`Page ${selectedPage} preview`}
-              style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain" }}
-            />
-          ) : (
-            <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>
-              {loading ? "Rendering..." : "No preview"}
-            </span>
-          )}
-        </div>
-
-        {/* DPI row */}
-        <div>
-          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-            <span
-              style={{
-                fontSize: "11px",
-                color: "var(--text-muted)",
-                minWidth: "28px",
-                textTransform: "uppercase",
-                letterSpacing: "0.3px",
-              }}
-            >
-              DPI
-            </span>
-            <input
-              type="range"
-              min={72}
-              max={600}
-              step={12}
-              value={dpi}
-              onChange={(e) => setDpi(Number(e.target.value))}
-              style={{ flex: 1, accentColor: "var(--accent)" }}
-            />
-            <input
-              type="number"
-              min={72}
-              max={600}
-              step={12}
-              value={dpi}
-              onChange={(e) => setDpi(Math.max(72, Math.min(600, Number(e.target.value))))}
-              style={{
-                width: "50px",
-                textAlign: "right",
-                background: "var(--bg-input)",
-                border: "1px solid var(--border)",
-                borderRadius: "var(--radius-sm)",
-                color: "var(--text-primary)",
-                padding: "3px 6px",
-                fontSize: "11px",
-              }}
-            />
-            <span style={{ fontSize: "10px", color: "var(--text-muted)" }}>dpi</span>
-          </div>
-          {selectedPageInfo && (
-            <div
-              style={{
-                fontSize: "10px",
-                color: "var(--text-muted)",
-                fontFamily: "var(--font-mono)",
-                display: "block",
-                marginTop: "3px",
-                paddingLeft: "36px",
-              }}
-            >
-              {"→"} {pxWidth} x {pxHeight} px ({mmWidth} x {mmHeight} mm)
+              <div
+                style={{
+                  ...noteText,
+                  minHeight: "15px",
+                  fontFamily: "var(--font-mono)",
+                  marginTop: "3px",
+                  paddingLeft: "36px",
+                }}
+              >
+                {selectedPageInfo &&
+                  `\u2192 ${pxWidth} x ${pxHeight} px (${mmWidth} x ${mmHeight} mm)`}
+              </div>
+              <div style={noteText}>
+                You choose the picture's layer and place in the next window.
+              </div>
             </div>
-          )}
-        </div>
 
-        {/* Mode toggle */}
-        <div>
-          <div style={{ display: "flex", gap: "4px" }}>
+            <div style={{ gridArea: "1 / 1", visibility: asLines ? "visible" : "hidden" }}>
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "8px",
+                  fontSize: "var(--text-sm)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <span style={{ flexShrink: 0 }}>Lines go on</span>
+                <select
+                  className="k-select"
+                  aria-label="Lines go on"
+                  aria-describedby="pdf-import-layer-note"
+                  value={lineLayer ? String(lineLayer.index) : ""}
+                  // Held during an import, so it always names the layer in use.
+                  disabled={loading}
+                  onChange={(e) =>
+                    pdfData && setLayerPick({ data: pdfData, index: Number(e.target.value) })
+                  }
+                  style={{
+                    minHeight: "24px",
+                    minWidth: 0,
+                    // Amber while it waits. Its own words say "Choose a layer".
+                    ...(lineLayer ? null : { borderColor: "var(--warning)" }),
+                  }}
+                >
+                  {!lineLayer && (
+                    <option value="" disabled>
+                      Choose a layer
+                    </option>
+                  )}
+                  {layers.map((l) => (
+                    <option key={l.index} value={l.index}>
+                      {describeLayer(l)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {/* Room for two lines, whether or not there is anything to say. */}
+              <div
+                id="pdf-import-layer-note"
+                role="status"
+                style={{
+                  ...noteText,
+                  minHeight: "30px",
+                  margin: "4px 0",
+                  color: "var(--text-primary)",
+                }}
+              >
+                {asLines ? layerNote : ""}
+              </div>
+              <PlaceChoice
+                cornerWords="As drawn"
+                landing={landing}
+                pressed={pressedPlace}
+                onPress={(place) => pdfData && setPlacePick({ data: pdfData, place })}
+                // Held during an import, so it always names the place the lines go.
+                disabled={importing}
+                reasonHeight="30px"
+              />
+              <div id="pdf-import-scan-note" style={noteText}>
+                A scanned page comes in as a picture, and you choose its layer and place in the next
+                window. Lines come in best from Illustrator and Inkscape PDFs.
+              </div>
+            </div>
+          </div>
+
+          {/* Action buttons */}
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
             <button
-              onClick={() => setMode("raster")}
+              type="button"
+              onClick={onClose}
               style={{
-                padding: "4px 12px",
-                fontSize: "11px",
+                background: "none",
+                border: "1px solid var(--border-control)",
+                color: "var(--text-secondary)",
+                padding: "6px 16px",
                 borderRadius: "var(--radius-sm)",
                 cursor: "pointer",
-                background: mode === "raster" ? "rgba(196,165,123,0.15)" : "var(--bg-input)",
-                border:
-                  mode === "raster" ? "1px solid var(--accent-warm)" : "1px solid var(--border)",
-                color: mode === "raster" ? "var(--accent-warm)" : "var(--text-secondary)",
+                fontSize: "13px",
               }}
             >
-              Raster
+              {queueLabel ? "Skip file" : "Cancel"}
             </button>
             <button
-              onClick={() => setMode("vector")}
+              type="button"
+              onClick={handleImport}
+              disabled={!canImport}
+              aria-describedby={asLines ? "pdf-import-layer-note pdf-import-scan-note" : undefined}
               style={{
-                padding: "4px 12px",
-                fontSize: "11px",
+                background: canImport ? "var(--accent-strong)" : "var(--bg-input)",
+                border: "none",
+                color: canImport ? "#fff" : "var(--text-muted)",
+                padding: "6px 20px",
                 borderRadius: "var(--radius-sm)",
-                cursor: "pointer",
-                background: mode === "vector" ? "rgba(74,144,226,0.15)" : "var(--bg-input)",
-                border: mode === "vector" ? "1px solid var(--accent)" : "1px solid var(--border)",
-                color: mode === "vector" ? "var(--accent)" : "var(--text-secondary)",
+                cursor: canImport ? "pointer" : "not-allowed",
+                fontSize: "13px",
+                fontWeight: 600,
               }}
             >
-              Vector
+              Import
             </button>
           </div>
-          {mode === "vector" && (
-            <div
-              style={{
-                fontSize: "10px",
-                color: "var(--text-muted)",
-                padding: "6px 8px",
-                background: "rgba(74,144,226,0.06)",
-                borderRadius: "var(--radius-sm)",
-                marginTop: "4px",
-              }}
-            >
-              Vector extraction works best with Illustrator or Inkscape PDFs. Scanned documents will
-              fall back to raster.
-            </div>
-          )}
         </div>
-
-        {/* Action buttons */}
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
-          <button
-            onClick={onClose}
-            style={{
-              background: "none",
-              border: "1px solid var(--border)",
-              color: "var(--text-secondary)",
-              padding: "6px 16px",
-              borderRadius: "var(--radius-sm)",
-              cursor: "pointer",
-              fontSize: "13px",
-            }}
-          >
-            Cancel
-          </button>
-          <button
-            onClick={handleImport}
-            disabled={!selectedPage || loading || pages.length === 0}
-            style={{
-              background:
-                !selectedPage || loading || pages.length === 0
-                  ? "var(--bg-input)"
-                  : "var(--accent-warm)",
-              border: "none",
-              color:
-                !selectedPage || loading || pages.length === 0 ? "var(--text-muted)" : "#ffffff",
-              padding: "6px 20px",
-              borderRadius: "var(--radius-sm)",
-              cursor: !selectedPage || loading || pages.length === 0 ? "not-allowed" : "pointer",
-              fontSize: "13px",
-              fontWeight: 600,
-              opacity: !selectedPage || loading || pages.length === 0 ? 0.5 : 1,
-            }}
-          >
-            Import
-          </button>
-        </div>
+        <SkipRest />
       </div>
     </>
   );

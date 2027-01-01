@@ -164,6 +164,30 @@ describe("the preset menu", () => {
     expect(layer().activePreset).toBeUndefined();
   });
 
+  it("F3-10: an edit no preset holds keeps the name", () => {
+    const { pick, shows, container, getByText } = open();
+    pick("Cut (Walnut veneer 0.6mm)");
+    fireEvent.click(getByText("Lock"));
+    fireEvent.click(getByText(/Advanced/));
+    const gap = container.querySelector<HTMLInputElement>(
+      `input[aria-label="${layer().name} tab gap"]`
+    )!;
+    fireEvent.change(gap, { target: { value: "20" } });
+    fireEvent.keyDown(gap, { key: "Enter" });
+    expect(layer().tabSpacing).toBe(20);
+    expect(layer().locked).toBe(true);
+    expect(shows()).toBe("Cut (Walnut veneer 0.6mm)");
+  });
+
+  it("F3-10: an edit a preset does hold still drops it, after one that it does not", () => {
+    const { pick, shows, getByText } = open();
+    pick("Cut (Walnut veneer 0.6mm)");
+    fireEvent.click(getByText("Lock"));
+    fireEvent.click(getByText("Air Assist"));
+    expect(shows()).toBe("Custom");
+    expect(layer().activePreset).toBeUndefined();
+  });
+
   it("picking Custom drops the name and keeps the numbers", () => {
     const { pick, shows } = open();
     pick("Cut (Walnut veneer 0.6mm)");

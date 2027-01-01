@@ -504,7 +504,7 @@ mod tests {
 #[cfg(test)]
 mod golden_tests {
     use super::*;
-    use crate::engine::gcode_gen::{CutLayer, PathSegment, Point};
+    use crate::engine::gcode_gen::{CutLayer, PathSegment, Point, ScanMotion};
     use std::path::PathBuf;
 
     // ── golden-file harness ────────────────────────────────────────────────
@@ -3015,41 +3015,246 @@ mod golden_tests {
         assert_golden("16_fillline_sharp_rect", g);
     }
 
+    /// The G0 and G1 lines between the preamble and the footer: where each one ends and whether
+    /// it burns. A picture has no footer of its own.
+    fn motion_lines(gcode: &str) -> Vec<(f64, f64, bool)> {
+        let (_, body) = gcode
+            .split_once("; KERF:PREAMBLE_END")
+            .expect("preamble end marker");
+        let body = body.split("; KERF:FOOTER_BEGIN").next().unwrap_or_default();
+        let mut at = (0.0_f64, 0.0_f64);
+        body.lines()
+            .filter(|line| is_motion(line, 0.0) || is_motion(line, 1.0))
+            .map(|line| {
+                at = g1_target(line, at);
+                (at.0, at.1, s_word(line).is_some_and(|s| s > 0.0))
+            })
+            .collect()
+    }
+
+    /// The move list and the program agree, move for move: FRAME and the bed check read the
+    /// list, and the laser gets the program.
+    fn assert_moves_match(label: &str, result: &GcodeResult) {
+        let program = motion_lines(&result.gcode);
+        assert!(
+            program.iter().any(|&(_, _, burns)| burns),
+            "vacuous ({label}): no burning line"
+        );
+        assert_eq!(
+            result.moves.len(),
+            program.len(),
+            "{label}: moves vs G0/G1 line count"
+        );
+        for (i, (m, &(x, y, burns))) in result.moves.iter().zip(&program).enumerate() {
+            assert!(
+                (m.x - x).abs() < 1e-3 && (m.y - y).abs() < 1e-3,
+                "{label}, index {i}: move ({}, {}) vs program ({x}, {y})",
+                m.x,
+                m.y
+            );
+            assert_eq!(
+                m.power > 0.0,
+                burns,
+                "{label}, index {i}: move power {} vs a program line that {}",
+                m.power,
+                if burns { "burns" } else { "does not burn" }
+            );
+        }
+    }
+
     /// E1b T5: the preview moves and the emitted program agree, move for move.
     #[tokio::test]
     async fn fillline_sharp_rect_moves_match_program() {
-        let result = run_fillline_pair(0.0).await;
-        let (mut x, mut y) = (0.0_f64, 0.0_f64);
-        let mut parsed: Vec<(f64, f64)> = Vec::new();
-        for line in body_lines(&result.gcode) {
-            if !(is_motion(line, 0.0) || is_motion(line, 1.0)) {
-                continue;
-            }
-            for (c, v) in words(line) {
-                match c {
-                    'X' => x = v,
-                    'Y' => y = v,
-                    _ => {}
+        assert_moves_match("fill and line", &run_fillline_pair(0.0).await);
+    }
+
+    /// T1-4: the same for pictures, turned shapes and every other kind of pass. Each job is the
+    /// one its golden holds, and is compared with it so that the two cannot drift apart.
+    #[tokio::test]
+    async fn moves_match_program_for_every_kind() {
+        let path = |id: &str, (x, y, w, h): (f64, f64, f64, f64), layer: CutLayer| CutObject {
+            obj_type: "path".to_string(),
+            paths: vec![rect_path(x, y, w, h)],
+            ..rect_obj(id, x, y, w, h, layer)
+        };
+        let line = || base_layer("line");
+        let sheet = (0.0, 0.0, 30.0, 20.0);
+        let vectors = [
+            (
+                "06_rotated_object",
+                80.0,
+                CutObject {
+                    rotation: 30.0,
+                    ..rect_obj(
+                        "rotated",
+                        0.0,
+                        0.0,
+                        20.0,
+                        10.0,
+                        CutLayer {
+                            power: 90.0,
+                            speed: 1500.0,
+                            ..line()
+                        },
+                    )
+                },
+            ),
+            (
+                "09_offsetfill",
+                100.0,
+                path(
+                    "offset_sq",
+                    (0.0, 0.0, 40.0, 40.0),
+                    CutLayer {
+                        power: 60.0,
+                        interval: 4.0,
+                        ..base_layer("offsetFill")
+                    },
+                ),
+            ),
+            (
+                "10_perforation",
+                100.0,
+                path(
+                    "perf_sq",
+                    sheet,
+                    CutLayer {
+                        perforation_cut: 3.0,
+                        perforation_skip: 2.0,
+                        ..line()
+                    },
+                ),
+            ),
+            (
+                "11_tabs",
+                100.0,
+                path(
+                    "tab_sq",
+                    sheet,
+                    CutLayer {
+                        tab_spacing: 8.0,
+                        tab_width: 2.0,
+                        ..line()
+                    },
+                ),
+            ),
+            (
+                "12_lead_in_out",
+                100.0,
+                path(
+                    "lead_sq",
+                    (20.0, 20.0, 30.0, 20.0),
+                    CutLayer {
+                        lead_in: 3.0,
+                        lead_out: 2.0,
+                        ..line()
+                    },
+                ),
+            ),
+            (
+                "13_overcut",
+                100.0,
+                path(
+                    "overcut_sq",
+                    sheet,
+                    CutLayer {
+                        overcut: 2.5,
+                        ..line()
+                    },
+                ),
+            ),
+            (
+                "14_cross_hatch",
+                50.0,
+                rect_obj(
+                    "hatch_sq",
+                    0.0,
+                    0.0,
+                    20.0,
+                    20.0,
+                    CutLayer {
+                        power: 50.0,
+                        interval: 5.0,
+                        cross_hatch: true,
+                        ..base_layer("fill")
+                    },
+                ),
+            ),
+            (
+                "15_line_variable_power_min",
+                100.0,
+                path(
+                    "var_sq",
+                    sheet,
+                    CutLayer {
+                        power: 40.0,
+                        power_min: 60.0,
+                        power_mode: "variable".to_string(),
+                        ..line()
+                    },
+                ),
+            ),
+        ];
+        for (golden, bed, obj) in vectors {
+            let result = generate_gcode(vec![obj], bed, Some(1000.0), None, None, None)
+                .await
+                .expect("generate_gcode should succeed");
+            assert_golden(golden, &result.gcode);
+            assert_moves_match(golden, &result);
+        }
+
+        const BLACK: (u8, u8, u8, u8) = (0, 0, 0, 255);
+        const WHITE: (u8, u8, u8, u8) = (255, 255, 255, 255);
+        let picture = generate_image_gcode(arm_image_request(
+            "constant",
+            &[BLACK, WHITE, BLACK, WHITE],
+            "threshold",
+        ))
+        .await
+        .expect("generate_image_gcode should succeed");
+        assert_golden("05_image_engrave", &picture.gcode);
+        assert_moves_match("05_image_engrave", &picture);
+
+        // 12 x 8 pixels at 10 x 1 mm each: a mark at each end of every row, the left one wider
+        // on the last two rows, and at least 70 mm of white between them.
+        let pixels: Vec<_> = (0..8)
+            .flat_map(|y| (0..12).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                if x == 0 || x >= 10 || (y >= 6 && x < 3) {
+                    BLACK
+                } else {
+                    WHITE
                 }
-            }
-            parsed.push((x, y));
-        }
-        assert!(!parsed.is_empty(), "vacuous: no motion lines parsed");
-        assert_eq!(
-            result.moves.len(),
-            parsed.len(),
-            "moves vs G0/G1 line count"
+            })
+            .collect();
+        let turned = generate_image_gcode(ImageEngraveRequest {
+            image_data: make_rgba_png_base64(12, 8, &pixels),
+            x: 40.0,
+            y: 60.0,
+            width: 120.0,
+            height: 8.0,
+            rotation: 30.0,
+            overscan: 5.0,
+            bidirectional: true,
+            workspace_height: 200.0,
+            scan_motion: Some(ScanMotion {
+                acceleration_mm_s2: 500.0,
+                rapid_mm_min: 6000.0,
+            }),
+            ..arm_image_request("variable", &[BLACK; 4], "threshold")
+        })
+        .await
+        .expect("generate_image_gcode should succeed");
+        let rapids = turned
+            .gcode
+            .lines()
+            .filter(|l| is_motion(l, 0.0) && has_xy(l))
+            .count();
+        assert!(
+            rapids > 8,
+            "vacuous: 8 rows start with a G0 each and none crossed its gap with another, {rapids} in all"
         );
-        for (i, (m, p)) in result.moves.iter().zip(&parsed).enumerate() {
-            assert!(
-                (m.x - p.0).abs() < 1e-3 && (m.y - p.1).abs() < 1e-3,
-                "index {i}: move ({}, {}) vs program ({}, {})",
-                m.x,
-                m.y,
-                p.0,
-                p.1
-            );
-        }
+        assert_moves_match("a turned picture with fast gaps", &turned);
     }
 
     /// E1b T6: every laser-on segment lies inside the rectangle (after undoing
@@ -3238,5 +3443,1238 @@ mod golden_tests {
             "reader lives in {}",
             file.display()
         );
+    }
+
+    // ── turned fills (TF1): a filled shape burns inside its own outline ─────
+    //
+    // The answers here are worked out from written corners, written curves and
+    // plain arithmetic. Nothing reads the engine's boxes.
+    mod turned_fills {
+        use super::{assert_golden, base_layer, has_word, has_xy, rect_obj, words};
+        use crate::commands::gcode::generate_gcode;
+        use crate::engine::gcode_gen::{CutLayer, CutObject, GcodeResult, PathSegment, Point};
+
+        type Pt = (f64, f64);
+        type Ring = Vec<Pt>;
+        /// Anchor, its handle out, the next anchor's handle in, the next anchor.
+        type Cubic = [Pt; 4];
+
+        const BED: f64 = 200.0;
+        /// Scan interval of most shapes here.
+        const I: f64 = 0.5;
+        /// One motor step at 80 steps/mm, written out on purpose.
+        const STEP_MM: f64 = 0.0125;
+
+        // ── plain geometry ──────────────────────────────────────────────────
+
+        fn turn(p: Pt, c: Pt, degrees: f64) -> Pt {
+            let (s, k) = degrees.to_radians().sin_cos();
+            let (dx, dy) = (p.0 - c.0, p.1 - c.1);
+            (c.0 + dx * k - dy * s, c.1 + dx * s + dy * k)
+        }
+
+        fn turned(ring: &[Pt], c: Pt, degrees: f64) -> Ring {
+            ring.iter().map(|&p| turn(p, c, degrees)).collect()
+        }
+
+        fn rect_ring(x: f64, y: f64, w: f64, h: f64) -> Ring {
+            vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+        }
+
+        /// (min x, max x, min y, max y)
+        fn extent(points: &[Pt]) -> (f64, f64, f64, f64) {
+            let mut e = (
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            );
+            for &(x, y) in points {
+                e = (e.0.min(x), e.1.max(x), e.2.min(y), e.3.max(y));
+            }
+            e
+        }
+
+        /// (x, y, width, height)
+        fn box_of(points: &[Pt]) -> (f64, f64, f64, f64) {
+            let e = extent(points);
+            (e.0, e.2, e.1 - e.0, e.3 - e.2)
+        }
+
+        fn to_segment(p: Pt, a: Pt, b: Pt) -> f64 {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len2 = dx * dx + dy * dy;
+            let t = if len2 > 0.0 {
+                (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
+        }
+
+        /// Even-odd over all rings, so a ring inside a ring is a hole.
+        fn inside(p: Pt, outline: &[Ring]) -> bool {
+            let mut odd = false;
+            for (a, b) in sides(outline) {
+                if (a.1 > p.1) != (b.1 > p.1) && p.0 < a.0 + (p.1 - a.1) / (b.1 - a.1) * (b.0 - a.0)
+                {
+                    odd = !odd;
+                }
+            }
+            odd
+        }
+
+        /// Every side of every ring.
+        fn sides(outline: &[Ring]) -> Vec<(Pt, Pt)> {
+            outline
+                .iter()
+                .flat_map(|ring| {
+                    let next = ring.iter().cycle().skip(1);
+                    ring.iter().copied().zip(next.copied())
+                })
+                .collect()
+        }
+
+        fn to_edge(p: Pt, outline: &[Ring]) -> f64 {
+            sides(outline)
+                .into_iter()
+                .map(|(a, b)| to_segment(p, a, b))
+                .fold(f64::INFINITY, f64::min)
+        }
+
+        fn sample(curves: &[Cubic]) -> Ring {
+            let mut ring: Ring = Vec::new();
+            for c in curves {
+                for k in 0..64 {
+                    let t = k as f64 / 64.0;
+                    let u = 1.0 - t;
+                    let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+                    let x = w[0] * c[0].0 + w[1] * c[1].0 + w[2] * c[2].0 + w[3] * c[3].0;
+                    let y = w[0] * c[0].1 + w[1] * c[1].1 + w[2] * c[2].1 + w[3] * c[3].1;
+                    ring.push((x, y));
+                }
+            }
+            ring
+        }
+
+        /// The box of the anchors only, which is the box the app stores.
+        fn anchor_box(curves: &[Cubic]) -> (f64, f64, f64, f64) {
+            let anchors: Vec<Pt> = curves.iter().flat_map(|c| [c[0], c[3]]).collect();
+            box_of(&anchors)
+        }
+
+        /// An ellipse as four curves, anchors at `start` degrees and each quarter
+        /// after, the whole tilted about its centre.
+        fn oval(c: Pt, rx: f64, ry: f64, start: f64, tilt: f64) -> Vec<Cubic> {
+            const K: f64 = 0.5522847498;
+            (0..4)
+                .map(|i| {
+                    let a = (start + 90.0 * i as f64).to_radians();
+                    let b = a + std::f64::consts::FRAC_PI_2;
+                    let p0 = (c.0 + rx * a.cos(), c.1 + ry * a.sin());
+                    let p3 = (c.0 + rx * b.cos(), c.1 + ry * b.sin());
+                    let p1 = (p0.0 - K * rx * a.sin(), p0.1 + K * ry * a.cos());
+                    let p2 = (p3.0 + K * rx * b.sin(), p3.1 - K * ry * b.cos());
+                    [
+                        turn(p0, c, tilt),
+                        turn(p1, c, tilt),
+                        turn(p2, c, tilt),
+                        turn(p3, c, tilt),
+                    ]
+                })
+                .collect()
+        }
+
+        fn ellipse_ring(c: Pt, rx: f64, ry: f64, degrees: f64) -> Ring {
+            let ring: Ring = (0..720)
+                .map(|i| {
+                    let a = (i as f64 * 0.5).to_radians();
+                    (c.0 + rx * a.cos(), c.1 + ry * a.sin())
+                })
+                .collect();
+            turned(&ring, c, degrees)
+        }
+
+        /// A level two-curve pen shape whose anchors are not at its extremes.
+        fn pen_curves() -> Vec<Cubic> {
+            vec![
+                [(20.0, 110.0), (20.0, 90.0), (60.0, 90.0), (60.0, 120.0)],
+                [(60.0, 120.0), (60.0, 140.0), (20.0, 140.0), (20.0, 110.0)],
+            ]
+        }
+
+        /// Two level anchors: the anchor box has no height.
+        fn lens_curves() -> Vec<Cubic> {
+            vec![
+                [(20.0, 100.0), (30.0, 90.0), (50.0, 90.0), (60.0, 100.0)],
+                [(60.0, 100.0), (50.0, 110.0), (30.0, 110.0), (20.0, 100.0)],
+            ]
+        }
+
+        // ── objects ─────────────────────────────────────────────────────────
+
+        fn layer(mode: &str, interval: f64, scan_angle: f64) -> CutLayer {
+            CutLayer {
+                interval,
+                scan_angle,
+                ..base_layer(mode)
+            }
+        }
+
+        fn rect(x: f64, y: f64, w: f64, h: f64, rotation: f64, layer: CutLayer) -> CutObject {
+            CutObject {
+                rotation,
+                ..rect_obj("r", x, y, w, h, layer)
+            }
+        }
+
+        /// A maskFill object as the app sends one: the box given, sampled contours.
+        fn masked(
+            id: &str,
+            bounds: (f64, f64, f64, f64),
+            rings: &[Ring],
+            rotation: f64,
+            layer: CutLayer,
+        ) -> CutObject {
+            let mut obj = rect_obj(id, bounds.0, bounds.1, bounds.2, bounds.3, layer);
+            obj.obj_type = "path".to_string();
+            obj.paths = rings
+                .iter()
+                .map(|ring| PathSegment {
+                    points: ring.iter().map(|&(x, y)| Point { x, y }).collect(),
+                    closed: true,
+                })
+                .collect();
+            obj.rotation = rotation;
+            obj
+        }
+
+        fn triangle() -> Vec<Ring> {
+            vec![vec![(50.0, 50.0), (90.0, 60.0), (60.0, 85.0)]]
+        }
+
+        fn ell_with_hole() -> Vec<Ring> {
+            vec![
+                vec![
+                    (50.0, 50.0),
+                    (90.0, 50.0),
+                    (90.0, 70.0),
+                    (70.0, 70.0),
+                    (70.0, 90.0),
+                    (50.0, 90.0),
+                ],
+                rect_ring(55.0, 55.0, 10.0, 10.0),
+            ]
+        }
+
+        /// The rings turned about the centre of their own box.
+        fn turned_about_box(rings: &[Ring], degrees: f64) -> Vec<Ring> {
+            let all: Vec<Pt> = rings.iter().flatten().copied().collect();
+            let b = box_of(&all);
+            let c = (b.0 + b.2 / 2.0, b.1 + b.3 / 2.0);
+            rings.iter().map(|r| turned(r, c, degrees)).collect()
+        }
+
+        // ── reading the program ─────────────────────────────────────────────
+
+        /// One burning move, in design millimetres.
+        #[derive(Debug)]
+        struct Burn {
+            from: Pt,
+            to: Pt,
+            /// The id on the section comment the move sits under.
+            id: String,
+            /// "; Pass" and "; Cross-hatch" comments seen before the move.
+            part: usize,
+        }
+
+        /// Every G0/G1 between preamble and footer as (written position, S), and
+        /// every burning move. Reads the program text only.
+        fn read(gcode: &str, origin_top: bool) -> (Vec<(Pt, f64)>, Vec<Burn>) {
+            let design = |m: Pt| -> Pt { (m.0, if origin_top { -m.1 } else { BED - m.1 }) };
+            let mut body = false;
+            let mut pos: Pt = (0.0, 0.0);
+            let mut motion = Vec::new();
+            let mut burns = Vec::new();
+            let mut id = String::new();
+            let mut part = 0;
+            for line in gcode.lines() {
+                if line.starts_with("; KERF:PREAMBLE_END") {
+                    body = true;
+                    pos = (0.0, 0.0);
+                    continue;
+                }
+                if line.starts_with("; KERF:FOOTER_BEGIN") {
+                    body = false;
+                }
+                if !body {
+                    continue;
+                }
+                for marker in ["; Engrave: ", "; Mask Fill: "] {
+                    if let Some(rest) = line.strip_prefix(marker) {
+                        id = rest.split(' ').next().unwrap_or("").to_string();
+                    }
+                }
+                if line.starts_with("; Pass ") || line.starts_with("; Cross-hatch") {
+                    part += 1;
+                }
+                let g0 = has_word(line, 'G', 0.0);
+                if !(g0 || has_word(line, 'G', 1.0)) || !has_xy(line) {
+                    continue;
+                }
+                let mut next = pos;
+                let mut s = 0.0;
+                for (c, v) in words(line) {
+                    match c {
+                        'X' => next.0 = v,
+                        'Y' => next.1 = v,
+                        'S' => s = v,
+                        _ => {}
+                    }
+                }
+                if !g0 && s > 0.0 {
+                    burns.push(Burn {
+                        from: design(pos),
+                        to: design(next),
+                        id: id.clone(),
+                        part,
+                    });
+                }
+                pos = next;
+                motion.push((next, s));
+            }
+            (motion, burns)
+        }
+
+        /// Generate, check that the moves START, FRAME and Preview read are the
+        /// program's own motion lines (TF-10), and return the burning moves.
+        async fn burns_of(label: &str, objs: Vec<CutObject>, origin_top: bool) -> Vec<Burn> {
+            let result: GcodeResult =
+                generate_gcode(objs, BED, Some(1000.0), None, None, Some(origin_top))
+                    .await
+                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+            let (motion, burns) = read(&result.gcode, origin_top);
+            assert_eq!(
+                result.moves.len(),
+                motion.len(),
+                "{label}: moves and motion lines differ in number"
+            );
+            for (i, (m, (at, s))) in result.moves.iter().zip(motion.iter()).enumerate() {
+                assert!(
+                    (m.x - at.0).abs() < 0.001 && (m.y - at.1).abs() < 0.001,
+                    "{label}: move {i} is at ({}, {}), its line at {at:?}",
+                    m.x,
+                    m.y
+                );
+                assert_eq!(m.power > 0.0, *s > 0.0, "{label}: move {i} power");
+            }
+            burns
+        }
+
+        // ── checks ──────────────────────────────────────────────────────────
+
+        fn every(burns: &[Burn]) -> Vec<&Burn> {
+            burns.iter().collect()
+        }
+
+        /// Every burning move, sampled along its length, lies in the outline or
+        /// within `tol` of its edge.
+        fn check_inside(label: &str, burns: &[&Burn], outline: &[Ring], tol: f64) {
+            assert!(!burns.is_empty(), "{label}: nothing burns");
+            for b in burns {
+                let len = (b.to.0 - b.from.0).hypot(b.to.1 - b.from.1);
+                let n = (len / 0.2).ceil().max(1.0) as usize;
+                for k in 0..=n {
+                    let t = k as f64 / n as f64;
+                    let p = (
+                        b.from.0 + (b.to.0 - b.from.0) * t,
+                        b.from.1 + (b.to.1 - b.from.1) * t,
+                    );
+                    assert!(
+                        inside(p, outline) || to_edge(p, outline) <= tol,
+                        "{label}: burns outside the shape at ({:.3}, {:.3})",
+                        p.0,
+                        p.1
+                    );
+                }
+            }
+        }
+
+        /// Every point of a grid inside the outline is within 1.5 intervals of a
+        /// burning move. Points within `corner` of a vertex are left out: in the
+        /// sharp corner of a rasterised polygon the pixel centres run out first.
+        fn check_covered(
+            label: &str,
+            burns: &[&Burn],
+            outline: &[Ring],
+            interval: f64,
+            corner: f64,
+        ) {
+            let all: Vec<Pt> = outline.iter().flatten().copied().collect();
+            let (x0, x1, y0, y1) = extent(&all);
+            let step = interval * 1.4;
+            let mut y = y0 + 0.01;
+            while y < y1 {
+                let mut x = x0 + 0.01;
+                while x < x1 {
+                    let at_corner = all.iter().any(|v| (x - v.0).hypot(y - v.1) < corner);
+                    if !at_corner && inside((x, y), outline) {
+                        let near = burns
+                            .iter()
+                            .any(|b| to_segment((x, y), b.from, b.to) <= 1.5 * interval);
+                        assert!(near, "{label}: left bare at ({x:.3}, {y:.3})");
+                    }
+                    x += step;
+                }
+                y += step;
+            }
+        }
+
+        /// The burn reaches as far as the outline on all four sides.
+        fn check_extents(label: &str, burns: &[&Burn], outline: &[Ring], slack: f64) {
+            let shape: Vec<Pt> = outline.iter().flatten().copied().collect();
+            let ends: Vec<Pt> = burns.iter().flat_map(|b| [b.from, b.to]).collect();
+            let (a, b) = (extent(&shape), extent(&ends));
+            let off = [a.0 - b.0, a.1 - b.1, a.2 - b.2, a.3 - b.3];
+            assert!(
+                off.iter().all(|d| d.abs() <= slack),
+                "{label}: the burn spans {b:?}, the outline {a:?}"
+            );
+        }
+
+        fn check_burns(
+            label: &str,
+            burns: &[&Burn],
+            outline: &[Ring],
+            tol: f64,
+            interval: f64,
+            corner: f64,
+        ) {
+            check_inside(label, burns, outline, tol);
+            check_covered(label, burns, outline, interval, corner);
+            check_extents(label, burns, outline, 1.5 * interval + corner);
+        }
+
+        /// Every line long enough to have a direction runs at `degrees`.
+        fn check_direction(label: &str, burns: &[&Burn], degrees: f64) {
+            let mut long = 0;
+            for b in burns {
+                let (dx, dy) = (b.to.0 - b.from.0, b.to.1 - b.from.1);
+                if dx.hypot(dy) < 2.0 {
+                    continue;
+                }
+                long += 1;
+                let off = (dy.atan2(dx).to_degrees() - degrees).rem_euclid(180.0);
+                assert!(
+                    off.min(180.0 - off) < 0.5,
+                    "{label}: a line runs {off:.2} degrees away from {degrees}"
+                );
+            }
+            assert!(long > 0, "{label}: no line long enough to have a direction");
+        }
+
+        // ── TF-01 to TF-07, TF-09 ───────────────────────────────────────────
+
+        #[tokio::test]
+        async fn tf01_turned_rectangle_burns_its_own_outline() {
+            for rotation in [30.0, 90.0, 200.0] {
+                let outline = vec![turned(
+                    &rect_ring(50.0, 50.0, 30.0, 40.0),
+                    (65.0, 70.0),
+                    rotation,
+                )];
+                for origin_top in [false, true] {
+                    let label = format!("rect turned {rotation}, origin_top {origin_top}");
+                    let obj = rect(50.0, 50.0, 30.0, 40.0, rotation, layer("fill", I, 0.0));
+                    let burns = burns_of(&label, vec![obj], origin_top).await;
+                    check_burns(&label, &every(&burns), &outline, 0.005, I, 0.0);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn tf02_scan_angle_turns_the_lines_not_the_rectangle() {
+            let cases = [
+                (0.0, 45.0),
+                (0.0, 90.0),
+                (0.0, 137.0),
+                (30.0, 45.0),
+                (30.0, 90.0),
+                (30.0, 137.0),
+                (200.0, 160.0),
+            ];
+            for (rotation, angle) in cases {
+                let outline = vec![turned(
+                    &rect_ring(50.0, 50.0, 30.0, 40.0),
+                    (65.0, 70.0),
+                    rotation,
+                )];
+                for origin_top in [false, true] {
+                    let label = format!("rect turned {rotation}, scan angle {angle}, {origin_top}");
+                    let obj = rect(50.0, 50.0, 30.0, 40.0, rotation, layer("fill", I, angle));
+                    let burns = burns_of(&label, vec![obj], origin_top).await;
+                    check_burns(&label, &every(&burns), &outline, 0.005, I, 0.0);
+                    for b in &burns {
+                        assert!(
+                            (b.to.0 - b.from.0).abs() >= STEP_MM - 1e-9
+                                || (b.to.1 - b.from.1).abs() >= STEP_MM - 1e-9,
+                            "{label}: a burning move under one motor step: {b:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// Angle 30 on purpose: at 45 the wrong cross-hatch clip is the right one.
+        #[tokio::test]
+        async fn tf03_cross_hatch_and_flood_stay_inside() {
+            for rotation in [0.0, 30.0] {
+                let outline = vec![turned(
+                    &rect_ring(50.0, 50.0, 30.0, 40.0),
+                    (65.0, 70.0),
+                    rotation,
+                )];
+                let hatched = |flood: bool, offset: f64| {
+                    let mut l = layer("fill", I, 30.0);
+                    l.cross_hatch = true;
+                    l.scanning_offset = offset;
+                    if flood {
+                        l.fill_order = Some("flood".to_string());
+                    }
+                    rect(50.0, 50.0, 30.0, 40.0, rotation, l)
+                };
+                for origin_top in [false, true] {
+                    let label = format!("cross-hatch, turned {rotation}, {origin_top}");
+                    let burns = burns_of(&label, vec![hatched(true, 0.0)], origin_top).await;
+                    for part in [0, 1] {
+                        let one: Vec<&Burn> = burns.iter().filter(|b| b.part == part).collect();
+                        check_burns(&label, &one, &outline, 0.005, I, 0.0);
+                        check_direction(&label, &one, rotation + 30.0 + 90.0 * part as f64);
+                    }
+                }
+
+                // A scanning offset moves reverse rows along their own line, as
+                // before, and nothing else.
+                let plain = burns_of("offset 0", vec![hatched(false, 0.0)], false).await;
+                let moved = burns_of("offset 0.2", vec![hatched(false, 0.2)], false).await;
+                assert_eq!(
+                    plain.len(),
+                    moved.len(),
+                    "the offset changed the line count"
+                );
+                let mut shifted = 0;
+                for (a, b) in plain.iter().zip(moved.iter()) {
+                    let along = (rotation + 30.0 + 90.0 * a.part as f64).to_radians();
+                    let off = (0.2 * along.cos(), 0.2 * along.sin());
+                    for (was, is) in [(a.from, b.from), (a.to, b.to)] {
+                        let d = (is.0 - was.0, is.1 - was.1);
+                        let still = d.0.hypot(d.1) < 0.002;
+                        let by_offset = (d.0 - off.0).hypot(d.1 - off.1) < 0.002;
+                        assert!(still || by_offset, "moved by {d:?}, not by the offset");
+                        if by_offset {
+                            shifted += 1;
+                        }
+                    }
+                }
+                assert!(shifted > 0, "no row moved by the scanning offset");
+            }
+        }
+
+        #[tokio::test]
+        async fn tf04_masked_shapes_keep_their_place_under_a_scan_angle() {
+            for (name, rings) in [("triangle", triangle()), ("L with a hole", ell_with_hole())] {
+                let all: Vec<Pt> = rings.iter().flatten().copied().collect();
+                for rotation in [0.0, 30.0] {
+                    let outline = turned_about_box(&rings, rotation);
+                    for angle in [45.0, 90.0] {
+                        for origin_top in [false, true] {
+                            let label =
+                                format!("{name} turned {rotation}, angle {angle}, {origin_top}");
+                            let obj = masked(
+                                "m",
+                                box_of(&all),
+                                &rings,
+                                rotation,
+                                layer("maskFill", I, angle),
+                            );
+                            let burns = burns_of(&label, vec![obj], origin_top).await;
+                            check_burns(&label, &every(&burns), &outline, 0.75 * I, I, 2.0 * I);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn tf05_angle_per_pass_turns_each_pass_lines() {
+            let per_pass = |mode: &str| {
+                let mut l = layer(mode, I, 0.0);
+                l.passes = 2;
+                l.angle_increment = 45.0;
+                l
+            };
+            let rings = triangle();
+            let all: Vec<Pt> = rings.iter().flatten().copied().collect();
+            let cases = [
+                (
+                    "rectangle",
+                    rect(50.0, 50.0, 30.0, 40.0, 30.0, per_pass("fill")),
+                    vec![turned(
+                        &rect_ring(50.0, 50.0, 30.0, 40.0),
+                        (65.0, 70.0),
+                        30.0,
+                    )],
+                    0.005,
+                    0.0,
+                ),
+                (
+                    "triangle",
+                    masked("m", box_of(&all), &rings, 30.0, per_pass("maskFill")),
+                    turned_about_box(&rings, 30.0),
+                    0.75 * I,
+                    2.0 * I,
+                ),
+            ];
+            for (name, obj, outline, tol, corner) in cases {
+                let burns = burns_of(name, vec![obj], false).await;
+                for part in [1, 2] {
+                    let label = format!("{name}, pass {part}");
+                    let one: Vec<&Burn> = burns.iter().filter(|b| b.part == part).collect();
+                    check_burns(&label, &one, &outline, tol, I, corner);
+                    check_direction(&label, &one, 30.0 + 45.0 * (part - 1) as f64);
+                }
+            }
+        }
+
+        /// Control: green before the fix too.
+        #[tokio::test]
+        async fn tf06_scan_direction_is_rotation_plus_angle() {
+            let rings = triangle();
+            let all: Vec<Pt> = rings.iter().flatten().copied().collect();
+            let objs = [
+                rect(50.0, 50.0, 30.0, 40.0, 30.0, layer("fill", I, 45.0)),
+                masked("m", box_of(&all), &rings, 30.0, layer("maskFill", I, 45.0)),
+            ];
+            for obj in objs {
+                let burns = burns_of("direction", vec![obj], false).await;
+                check_direction("direction", &every(&burns), 75.0);
+            }
+        }
+
+        #[tokio::test]
+        async fn tf07_curves_burn_whole() {
+            const FINE: f64 = 0.1;
+            let cases = [
+                (
+                    "circle with anchors at 45",
+                    oval((70.0, 60.0), 10.0, 10.0, 45.0, 0.0),
+                ),
+                (
+                    "ellipse tilted in the file",
+                    oval((70.0, 60.0), 20.0, 10.0, 0.0, 45.0),
+                ),
+                ("level pen shape", pen_curves()),
+                ("lens of two level points", lens_curves()),
+            ];
+            for (name, curves) in cases {
+                let ring = sample(&curves);
+                let bounds = anchor_box(&curves);
+                let outline = vec![ring.clone()];
+                for origin_top in [false, true] {
+                    let label = format!("{name}, {origin_top}");
+                    let obj = masked(
+                        "c",
+                        bounds,
+                        std::slice::from_ref(&ring),
+                        0.0,
+                        layer("maskFill", FINE, 0.0),
+                    );
+                    let burns = burns_of(&label, vec![obj], origin_top).await;
+                    check_burns(&label, &every(&burns), &outline, 0.75 * FINE, FINE, 0.0);
+                    // Rows already burned stay put: every row sits a whole number
+                    // of intervals from the anchor box's first row.
+                    for b in &burns {
+                        let rows = (b.from.1 - bounds.1) / FINE - 0.5;
+                        assert!(
+                            (rows - rows.round()).abs() * FINE < 0.002,
+                            "{label}: a row moved, {} at {rows} intervals",
+                            b.from.1
+                        );
+                    }
+                    if name.starts_with("circle") {
+                        let area: f64 = burns
+                            .iter()
+                            .map(|b| (b.to.0 - b.from.0).hypot(b.to.1 - b.from.1) * FINE)
+                            .sum();
+                        let want = std::f64::consts::PI * 100.0;
+                        assert!(
+                            (area - want).abs() < want * 0.01,
+                            "{label}: burns {area:.1} mm2 of {want:.1}"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// Control: a straight upright line has no area and burns nothing, also
+        /// at the angle that lays it flat along the scan.
+        #[tokio::test]
+        async fn tf09_straight_line_still_burns_nothing() {
+            let line: Ring = vec![(60.0, 50.0), (60.0, 60.0), (60.0, 70.0), (60.0, 81.0)];
+            let mut obj = masked(
+                "line",
+                (60.0, 50.0, 0.0, 31.0),
+                &[line],
+                0.0,
+                layer("maskFill", 1.0, 90.0),
+            );
+            obj.paths[0].closed = false;
+            let burns = burns_of("straight line", vec![obj], false).await;
+            assert!(burns.is_empty(), "a straight line burns: {burns:?}");
+        }
+
+        // ── TF-08 and TF-13: jobs that must not change by a byte ────────────
+
+        const UNCHANGED: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/turned_fill_unchanged.txt"
+        );
+
+        async fn unchanged_text() -> String {
+            let mut jobs: Vec<(String, CutObject)> = Vec::new();
+            // TF-13: level sharp rectangles, scan lines at right angles.
+            for (w, h) in [(30.0, 40.0), (25.4, 12.7), (33.3, 17.1)] {
+                for angle in [90.0, 180.0, 270.0, 360.0] {
+                    for hatch in [false, true] {
+                        let mut l = layer("fill", 2.0, angle);
+                        l.cross_hatch = hatch;
+                        jobs.push((
+                            format!("rect {w}x{h} angle {angle} hatch {hatch}"),
+                            rect(50.1, 49.9, w, h, 0.0, l),
+                        ));
+                    }
+                }
+                let mut l = layer("fill", 2.0, 0.0);
+                l.passes = 2;
+                l.angle_increment = 90.0;
+                jobs.push((
+                    format!("rect {w}x{h} two passes at 90"),
+                    rect(50.1, 49.9, w, h, 0.0, l),
+                ));
+            }
+            // TF-08: a bulge of less than half an interval.
+            let fine: Ring = vec![
+                (50.0, 50.0),
+                (55.0, 49.96),
+                (60.0, 50.0),
+                (60.0, 60.0),
+                (50.0, 60.0),
+            ];
+            let coarse: Ring = vec![
+                (70.0, 50.0),
+                (80.0, 49.6),
+                (90.0, 50.0),
+                (90.0, 70.0),
+                (70.0, 70.0),
+            ];
+            for rotation in [0.0, 30.0] {
+                jobs.push((
+                    format!("small bulge fine, turned {rotation}"),
+                    masked(
+                        "b",
+                        (50.0, 50.0, 10.0, 10.0),
+                        std::slice::from_ref(&fine),
+                        rotation,
+                        layer("maskFill", 0.1, 0.0),
+                    ),
+                ));
+                jobs.push((
+                    format!("small bulge coarse, turned {rotation}"),
+                    masked(
+                        "b",
+                        (70.0, 50.0, 20.0, 20.0),
+                        std::slice::from_ref(&coarse),
+                        rotation,
+                        layer("maskFill", 1.0, 0.0),
+                    ),
+                ));
+            }
+            // TF-08: a turned outline with no scan angle.
+            let rings = triangle();
+            let all: Vec<Pt> = rings.iter().flatten().copied().collect();
+            jobs.push((
+                "turned triangle".to_string(),
+                masked("t", box_of(&all), &rings, 30.0, layer("maskFill", 1.0, 0.0)),
+            ));
+
+            let mut out = String::new();
+            for (name, obj) in jobs {
+                let result = generate_gcode(vec![obj], BED, Some(1000.0), None, None, None)
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                out.push_str(&format!("=== {name}\n{}\n", result.gcode));
+            }
+            out
+        }
+
+        /// Writes the baseline. Run it on the commit before the engine change.
+        #[tokio::test]
+        #[ignore]
+        async fn turned_fill_record_unchanged() {
+            let path = std::path::Path::new(UNCHANGED);
+            assert!(
+                !path.exists(),
+                "{UNCHANGED} exists: delete it first to record again"
+            );
+            std::fs::create_dir_all(path.parent().expect("the baseline has a folder"))
+                .expect("create the fixtures folder");
+            std::fs::write(path, unchanged_text().await).expect("write the baseline");
+        }
+
+        #[tokio::test]
+        async fn tf08_tf13_unchanged_jobs_keep_their_bytes() {
+            let recorded = std::fs::read_to_string(UNCHANGED).unwrap_or_else(|e| {
+                panic!(
+                    "{UNCHANGED}: {e}. Record it on the commit before the engine change: \
+                     cargo test --features sim turned_fill_record_unchanged -- --ignored"
+                )
+            });
+            let now = unchanged_text().await;
+            for (was, is) in recorded.split("=== ").zip(now.split("=== ")) {
+                assert_eq!(was, is, "a job that must not change did");
+            }
+            assert_eq!(recorded, now, "the set of jobs differs from the recording");
+        }
+
+        // ── TF-12: golden 17, from the requests the app makes ───────────────
+
+        const REQUESTS_17: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/golden/17_turned_fills.json"
+        );
+
+        #[tokio::test]
+        async fn tf12_golden_17_turned_fills() {
+            let text = std::fs::read_to_string(REQUESTS_17).unwrap_or_else(|e| {
+                panic!(
+                    "{REQUESTS_17}: {e}. Write it first: RECORD_TURNED_BASELINE=1 npx vitest run \
+                     src/lib/machine/__tests__/turnedFill.test.ts"
+                )
+            });
+            let json: serde_json::Value = serde_json::from_str(&text).expect("requests JSON");
+            let requests = json["requests"].as_array().expect("a list of requests");
+            let mut programs: Vec<String> = Vec::new();
+            for request in requests {
+                let objs: Vec<CutObject> =
+                    serde_json::from_value(request.clone()).expect("cut objects");
+                let result = generate_gcode(objs, BED, Some(1000.0), None, None, None)
+                    .await
+                    .expect("generate_gcode should succeed");
+                programs.push(result.gcode);
+            }
+            let program = programs.join("\n");
+            assert_golden("17_turned_fills", &program);
+
+            // The same shapes, written here by hand from the design.
+            let (_, burns) = read(&program, false);
+            // (id, outline, how far outside a burn may be, sharp-corner radius)
+            let shapes = [
+                (
+                    "t_rect",
+                    turned(&rect_ring(10.0, 20.0, 30.0, 40.0), (25.0, 40.0), 30.0),
+                    0.005,
+                    0.0,
+                ),
+                (
+                    "g_oval",
+                    ellipse_ring((80.0, 30.0), 20.0, 10.0, 45.0),
+                    0.75,
+                    0.0,
+                ),
+                (
+                    "g_circle",
+                    ellipse_ring((120.0, 30.0), 10.0, 10.0, 0.0),
+                    0.75,
+                    0.0,
+                ),
+                ("pen", sample(&pen_curves()), 0.75, 0.0),
+                ("lvl_rect", rect_ring(120.0, 90.0, 30.0, 40.0), 0.005, 0.0),
+                (
+                    "lopsided",
+                    vec![(200.0, 90.0), (250.0, 100.0), (210.0, 140.0)],
+                    0.75,
+                    2.0,
+                ),
+            ];
+            for (id, ring, tol, corner) in shapes {
+                let one: Vec<&Burn> = burns.iter().filter(|b| b.id == id).collect();
+                check_burns(id, &one, &[ring], tol, 1.0, corner);
+            }
+        }
+    }
+
+    // ── requests recorded from the app, sent through the real commands ──────
+
+    mod app_requests {
+        use super::{assert_never_arms, leadin_violations, motion_lines, s_word};
+        use crate::commands::serial_session::classify_outbound;
+        use crate::engine::gcode_gen::CutObject;
+        use crate::engine::image_gcode_gen::ImageEngraveRequest;
+        use serde_json::{json, Value};
+
+        /// One recorded call: a label for messages, the command and its arguments.
+        struct Call {
+            label: String,
+            cmd: String,
+            args: Value,
+        }
+
+        /// Sends each call through the real command layer, as the window does, so the names of
+        /// the arguments are read too and not only what is inside them.
+        fn answer_all(calls: &[Call]) -> Vec<Result<Value, Value>> {
+            let app = tauri::test::mock_builder()
+                .invoke_handler(tauri::generate_handler![
+                    crate::commands::gcode::generate_gcode,
+                    crate::commands::gcode::generate_image_gcode
+                ])
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .expect("mock app");
+            let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+                .build()
+                .expect("mock webview");
+            calls
+                .iter()
+                .map(|call| {
+                    tauri::test::get_ipc_response(
+                        &webview,
+                        tauri::webview::InvokeRequest {
+                            cmd: call.cmd.clone(),
+                            callback: tauri::ipc::CallbackFn(0),
+                            error: tauri::ipc::CallbackFn(1),
+                            url: "http://tauri.localhost".parse().unwrap(),
+                            body: tauri::ipc::InvokeBody::Json(call.args.clone()),
+                            headers: Default::default(),
+                            invoke_key: tauri::test::INVOKE_KEY.to_string(),
+                        },
+                    )
+                    .map(|b| b.deserialize::<Value>().unwrap())
+                })
+                .collect()
+        }
+
+        fn calls_in(label: &str, list: &Value) -> Vec<Call> {
+            list.as_array()
+                .expect("a list of calls")
+                .iter()
+                .enumerate()
+                .map(|(i, call)| Call {
+                    label: format!("{label} {i}"),
+                    cmd: call["cmd"].as_str().expect("a command name").to_string(),
+                    args: call["args"].clone(),
+                })
+                .collect()
+        }
+
+        /// What the canvas and layers recordings hold: requests the app's own code made.
+        fn recorded_calls() -> Vec<Call> {
+            let mut calls = Vec::new();
+            for lane in ["canvasLane", "layersLane"] {
+                let path = format!(
+                    "{}/../src/lib/machine/__tests__/fixtures/{lane}.requests.json",
+                    env!("CARGO_MANIFEST_DIR")
+                );
+                let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+                let json: Value = serde_json::from_str(&text).expect("requests JSON");
+                for part in ["current", "legacy"] {
+                    calls.extend(calls_in(&format!("{lane} {part}"), &json[part]));
+                }
+            }
+            calls
+        }
+
+        /// Everything in `sent` that `kept` lost or changed. Numbers may differ by 1e-6.
+        fn lost(at: &str, sent: &Value, kept: &Value, out: &mut Vec<String>) {
+            match (sent, kept) {
+                (Value::Object(a), Value::Object(b)) => {
+                    for (key, value) in a {
+                        match b.get(key) {
+                            Some(other) => lost(&format!("{at}.{key}"), value, other, out),
+                            None => out.push(format!("{at}.{key} is gone")),
+                        }
+                    }
+                }
+                (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+                    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                        lost(&format!("{at}[{i}]"), x, y, out);
+                    }
+                }
+                (Value::Number(a), Value::Number(b)) => {
+                    let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
+                    if (a - b).abs() > 1e-6 {
+                        out.push(format!("{at}: {a} became {b}"));
+                    }
+                }
+                _ if sent == kept => {}
+                _ => out.push(format!("{at} changed")),
+            }
+        }
+
+        /// The old project in the layers recording. Its layers were saved before overcut, lead-in,
+        /// tabs and others existed, the loader does not fill them in, and the engine refuses the
+        /// request by name. That is loud, and it also means such a project cannot be generated.
+        /// Once it can, this list is emptied and the four are held to the same checks as the rest.
+        const REFUSED: [&str; 4] = [
+            "layersLane legacy 0",
+            "layersLane legacy 1",
+            "layersLane legacy 2",
+            "layersLane legacy 3",
+        ];
+
+        /// T1-2: many settings are optional in the engine, so one renamed on either side would
+        /// be dropped without an error and replaced by a default.
+        #[test]
+        fn app_requests_are_fully_understood() {
+            let calls = recorded_calls();
+            let mut refused = Vec::new();
+            let mut out = Vec::new();
+            for (call, answer) in calls.iter().zip(answer_all(&calls)) {
+                let label = &call.label;
+                let result = match answer {
+                    Ok(result) => result,
+                    Err(why) => {
+                        assert!(
+                            why.to_string().contains("missing field"),
+                            "{label} was refused: {why}"
+                        );
+                        refused.push(label.as_str());
+                        continue;
+                    }
+                };
+                let moves = result["moves"].as_array().expect("a list of moves").len();
+                if call.cmd == "generate_image_gcode" {
+                    let sent = &call.args["request"];
+                    // These pictures are one pixel, so taking the background out leaves nothing.
+                    let blank = sent["removeBackground"] == json!(true);
+                    assert_eq!(moves == 0, blank, "{label}: {moves} moves");
+                    let read: ImageEngraveRequest =
+                        serde_json::from_value(sent.clone()).expect("a picture request");
+                    lost(label, sent, &serde_json::to_value(&read).unwrap(), &mut out);
+                } else {
+                    assert!(moves > 0, "{label} gave no moves");
+                    let mut names: Vec<&str> = call
+                        .args
+                        .as_object()
+                        .expect("named arguments")
+                        .keys()
+                        .map(String::as_str)
+                        .collect();
+                    names.sort_unstable();
+                    // A new argument here needs its own check in the test below.
+                    assert_eq!(
+                        names,
+                        [
+                            "objects",
+                            "originTop",
+                            "sValueMax",
+                            "startCorner",
+                            "workspaceHeight",
+                            "workspaceWidth"
+                        ],
+                        "{label}: the arguments the app sends"
+                    );
+                    for (i, sent) in call.args["objects"].as_array().unwrap().iter().enumerate() {
+                        let read: CutObject =
+                            serde_json::from_value(sent.clone()).expect("a cut object");
+                        let kept = serde_json::to_value(&read).unwrap();
+                        lost(&format!("{label} object {i}"), sent, &kept, &mut out);
+                    }
+                }
+            }
+            assert_eq!(refused, REFUSED, "the requests the engine refuses");
+            assert!(out.is_empty(), "the engine lost: {out:#?}");
+        }
+
+        /// `call` with some of its arguments set to other values. Each must already be there
+        /// under that name, so the names stay the app's own.
+        fn with(call: &Call, changes: &[(&str, Value)]) -> Call {
+            let mut args = call.args.clone();
+            let place = if call.cmd == "generate_image_gcode" {
+                &mut args["request"]
+            } else {
+                &mut args
+            };
+            for (name, value) in changes {
+                let slot = place
+                    .get_mut(name)
+                    .unwrap_or_else(|| panic!("{} does not send {name}", call.label));
+                *slot = value.clone();
+            }
+            Call {
+                label: format!("{} with {changes:?}", call.label),
+                cmd: call.cmd.clone(),
+                args,
+            }
+        }
+
+        fn program(call: Call) -> String {
+            let label = call.label.clone();
+            let answer = answer_all(&[call]).remove(0);
+            let result = answer.unwrap_or_else(|e| panic!("{label}: {e}"));
+            result["gcode"].as_str().expect("a program").to_string()
+        }
+
+        /// T1-2, the call's own arguments: each one changes the program as its name says.
+        #[test]
+        fn app_request_arguments_are_obeyed() {
+            let calls = recorded_calls();
+            let vector = calls
+                .iter()
+                .find(|c| c.cmd == "generate_gcode")
+                .expect("a vector request");
+            let picture = calls
+                .iter()
+                .find(|c| {
+                    c.cmd == "generate_image_gcode"
+                        && c.args["request"]["removeBackground"] == json!(false)
+                })
+                .expect("a picture request");
+
+            for call in [vector, picture] {
+                let ys = |top: bool| -> Vec<f64> {
+                    let gcode = program(with(call, &[("originTop", json!(top))]));
+                    motion_lines(&gcode).iter().map(|m| m.1).collect()
+                };
+                let (top, bottom) = (ys(true), ys(false));
+                assert!(
+                    !top.is_empty() && top.iter().all(|&y| y <= 0.0),
+                    "{}: origin at the top must give no Y above 0",
+                    call.label
+                );
+                assert!(
+                    bottom.iter().any(|&y| y > 0.0),
+                    "{}: origin at the bottom gives Y above 0",
+                    call.label
+                );
+
+                let strongest = |scale: f64| -> f64 {
+                    let gcode = program(with(call, &[("sValueMax", json!(scale))]));
+                    gcode.lines().filter_map(s_word).fold(0.0, f64::max)
+                };
+                let (low, high) = (strongest(255.0), strongest(1000.0));
+                assert!(
+                    low > 0.0 && low <= 255.0,
+                    "{}: S{low} on a machine whose scale ends at 255",
+                    call.label
+                );
+                assert!(
+                    high > 255.0,
+                    "{}: S{high} would pass whatever the scale",
+                    call.label
+                );
+            }
+
+            // Two parts at one height, starting at X 100 and X 320 on a bed 400 wide.
+            let part = |id: &str, x: f64| {
+                json!({
+                    "id": id, "objType": "rectangle",
+                    "x": x, "y": 150.0, "width": 10.0, "height": 10.0,
+                    "paths": [], "cornerRadius": null, "rotation": 0.0,
+                    "layerIndex": 0, "layer": vector.args["objects"][0]["layer"],
+                })
+            };
+            let first = |corner: &str, bed_width: f64| -> String {
+                let gcode = program(with(
+                    vector,
+                    &[
+                        (
+                            "objects",
+                            json!([part("left", 100.0), part("right", 320.0)]),
+                        ),
+                        ("startCorner", json!(corner)),
+                        ("workspaceWidth", json!(bed_width)),
+                    ],
+                ));
+                let cut = gcode
+                    .lines()
+                    .find_map(|l| l.strip_prefix("; Cut: "))
+                    .expect("a cut section");
+                cut.split(' ').next().unwrap().to_string()
+            };
+            assert_eq!(first("bottomLeft", 400.0), "left");
+            assert_eq!(first("topRight", 400.0), "right");
+            // The middle is X 200 on this bed and X 250 on one 500 wide.
+            assert_eq!(first("center", 400.0), "left");
+            assert_eq!(first("center", 500.0), "right");
+        }
+
+        // ── T1-1: one job from the file to the sent lines ───────────────────
+        //
+        // `src/lib/machine/__tests__/wholeJob.test.tsx` imports a drawing and a picture, asks for
+        // the program with `requests.json`, is answered from `replies.json`, and sends `job.gcode`.
+        // This side proves that the replies are the engine's and that the job is safe to send.
+
+        const WHOLE_JOB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/whole_job");
+
+        fn whole_job_file(name: &str) -> String {
+            let path = format!("{WHOLE_JOB}/{name}");
+            std::fs::read_to_string(&path).unwrap_or_else(|e| {
+                panic!("{path}: {e}. Record it: sh src-tauri/tests/whole_job/record.sh")
+            })
+        }
+
+        /// The engine's answers to the job's requests, as they are now.
+        fn whole_job_answers() -> Vec<Value> {
+            let requests: Value =
+                serde_json::from_str(&whole_job_file("requests.json")).expect("requests JSON");
+            let calls = calls_in("whole job", &requests);
+            answer_all(&calls)
+                .into_iter()
+                .zip(&calls)
+                .map(|(answer, call)| answer.unwrap_or_else(|e| panic!("{}: {e}", call.label)))
+                .collect()
+        }
+
+        /// Writes the replies, one to a line. `record.sh` runs it; it never overwrites.
+        #[test]
+        #[ignore]
+        fn whole_job_record_replies() {
+            let path = format!("{WHOLE_JOB}/replies.json");
+            assert!(
+                !std::path::Path::new(&path).exists(),
+                "{path} exists: delete it first to record again"
+            );
+            let lines: Vec<String> = whole_job_answers().iter().map(Value::to_string).collect();
+            std::fs::write(&path, format!("[\n{}\n]\n", lines.join(",\n")))
+                .expect("write the replies");
+        }
+
+        #[test]
+        fn whole_job_replies_are_the_engines() {
+            let recorded: Value =
+                serde_json::from_str(&whole_job_file("replies.json")).expect("replies JSON");
+            let now = Value::Array(whole_job_answers());
+            assert!(!now.as_array().unwrap().is_empty(), "vacuous: no replies");
+            let mut out = Vec::new();
+            lost("recorded", &recorded, &now, &mut out);
+            lost("now", &now, &recorded, &mut out);
+            out.truncate(10);
+            assert!(out.is_empty(), "the replies differ: {out:#?}");
+        }
+
+        #[test]
+        fn whole_job_program_is_safe_to_send() {
+            let job = whole_job_file("job.gcode");
+            assert!(
+                assert_never_arms("whole job", &job) >= 4,
+                "vacuous: four layers of work, fewer mode lines"
+            );
+            assert_eq!(leadin_violations("whole job", &job), Vec::<String>::new());
+            for line in job.lines().map(str::trim) {
+                if line.is_empty() || line.starts_with(';') {
+                    continue;
+                }
+                assert!(classify_outbound(line).is_ok(), "{line:?} would be refused");
+            }
+        }
     }
 }

@@ -9,9 +9,32 @@ import {
   openProjectNotes,
   openVariableText,
   openNesting,
+  openImageTrace,
+  openKeyboardShortcuts,
 } from "../../app/App";
 import { switchTool } from "../../lib/tools/toolHandler";
 import { deleteSelection, duplicateSelection, flipSelection } from "../../lib/editCommands";
+import { MIN_ZOOM, MAX_ZOOM } from "../../lib/constants";
+
+const LIST_ID = "command-palette-list";
+const optionId = (commandId: string) => `command-option-${commandId}`;
+
+/** The Tools menu's own check, with the refusal in the status line as well as the console. */
+function traceImage() {
+  const s = useStore.getState();
+  const selected = s.objects.filter((o) => s.selectedIds.includes(o.id));
+  if (selected.length === 1 && selected[0].type === "image") {
+    openImageTrace();
+    return;
+  }
+  s.addConsoleLine("Select an image object to trace", "error");
+  s.setStatusMessage("Select one picture first, then choose Trace Image.");
+}
+
+function zoomBy(factor: number) {
+  const s = useStore.getState();
+  s.setCamera({ zoom: Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, s.camera.zoom * factor)) });
+}
 
 interface Command {
   id: string;
@@ -244,6 +267,20 @@ function getCommands(): Command[] {
       category: "View",
       action: () => s().zoomToFitSelection(),
     },
+    {
+      id: "view-zoom-in",
+      label: "Zoom In",
+      shortcut: "Ctrl++",
+      category: "View",
+      action: () => zoomBy(1.25),
+    },
+    {
+      id: "view-zoom-out",
+      label: "Zoom Out",
+      shortcut: "Ctrl+-",
+      category: "View",
+      action: () => zoomBy(1 / 1.25),
+    },
 
     // Arrange
     {
@@ -399,6 +436,7 @@ function getCommands(): Command[] {
       category: "Tools",
       action: () => s().offsetPaths(-1),
     },
+    { id: "tool-trace", label: "Trace Image", category: "Tools", action: traceImage },
     {
       id: "tool-qrcode",
       label: "QR Code Generator",
@@ -425,6 +463,14 @@ function getCommands(): Command[] {
       action: () => openVariableText(),
     },
     { id: "tool-auto-nest", label: "Auto-Nest", category: "Tools", action: () => openNesting() },
+
+    // Help
+    {
+      id: "help-shortcuts",
+      label: "Keyboard Shortcuts",
+      category: "Help",
+      action: () => openKeyboardShortcuts(),
+    },
   ];
 }
 
@@ -434,6 +480,9 @@ export function CommandPalette() {
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  // Set by the keyboard, so the list follows the highlight. A hover never scrolls it.
+  const follow = useRef(false);
 
   // Listen for Ctrl+K / Cmd+K
   useEffect(() => {
@@ -461,6 +510,13 @@ export function CommandPalette() {
     }
   }, [open]);
 
+  useEffect(() => {
+    if (!follow.current) return;
+    follow.current = false;
+    const active = listRef.current?.querySelector('[aria-selected="true"]');
+    active?.scrollIntoView?.({ block: "nearest" });
+  }, [selectedIndex, query]);
+
   // Every aria-modal root contains focus (F7 made Tab inert behind modals).
   const trapRef = useRef<HTMLDivElement>(null);
   useFocusTrap(trapRef, open);
@@ -476,6 +532,8 @@ export function CommandPalette() {
           return c.label.toLowerCase().includes(q) || c.category.toLowerCase().includes(q);
         });
 
+  const activeCommand = filtered[selectedIndex];
+
   const handleSelect = (cmd: Command) => {
     useStore.getState().closeDialog("commandPalette");
     cmd.action();
@@ -484,9 +542,11 @@ export function CommandPalette() {
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "ArrowDown") {
       e.preventDefault();
+      follow.current = true;
       setSelectedIndex((i) => Math.min(i + 1, filtered.length - 1));
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
+      follow.current = true;
       setSelectedIndex((i) => Math.max(i - 1, 0));
     } else if (e.key === "Enter") {
       e.preventDefault();
@@ -547,7 +607,14 @@ export function CommandPalette() {
           <input
             ref={inputRef}
             value={query}
+            role="combobox"
+            aria-label="Commands"
+            aria-expanded="true"
+            aria-controls={LIST_ID}
+            aria-autocomplete="list"
+            aria-activedescendant={activeCommand ? optionId(activeCommand.id) : undefined}
             onChange={(e) => {
+              follow.current = true;
               setQuery(e.target.value);
               setSelectedIndex(0);
             }}
@@ -577,50 +644,61 @@ export function CommandPalette() {
               No matching commands
             </div>
           )}
-          {filtered.map((cmd, i) => (
-            <div
-              key={cmd.id}
-              onClick={() => handleSelect(cmd)}
-              onMouseEnter={() => setSelectedIndex(i)}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                padding: "8px 16px",
-                cursor: "pointer",
-                background: i === selectedIndex ? "var(--bg-hover)" : "transparent",
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-                <span
-                  style={{
-                    fontSize: "9px",
-                    color: "var(--text-muted)",
-                    minWidth: "48px",
-                    textTransform: "uppercase",
-                    letterSpacing: "0.3px",
-                  }}
-                >
-                  {cmd.category}
-                </span>
-                <span style={{ fontSize: "13px", color: "var(--text-primary)" }}>{cmd.label}</span>
+          <div ref={listRef} id={LIST_ID} role="listbox" aria-label="Commands">
+            {filtered.map((cmd, i) => (
+              <div
+                key={cmd.id}
+                id={optionId(cmd.id)}
+                role="option"
+                aria-selected={i === selectedIndex}
+                onClick={() => handleSelect(cmd)}
+                // Not on enter: a list scrolled by the arrows moves rows under a still pointer.
+                onMouseMove={() => {
+                  follow.current = false;
+                  setSelectedIndex(i);
+                }}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  padding: "8px 16px",
+                  cursor: "pointer",
+                  background: i === selectedIndex ? "var(--bg-hover)" : "transparent",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                  <span
+                    style={{
+                      fontSize: "9px",
+                      color: "var(--text-muted)",
+                      minWidth: "48px",
+                      textTransform: "uppercase",
+                      letterSpacing: "0.3px",
+                    }}
+                  >
+                    {cmd.category}
+                  </span>
+                  <span style={{ fontSize: "13px", color: "var(--text-primary)" }}>
+                    {cmd.label}
+                  </span>
+                </div>
+                {cmd.shortcut && (
+                  <span
+                    style={{
+                      fontSize: "11px",
+                      color: "var(--text-muted)",
+                      background: "var(--bg-input)",
+                      padding: "2px 6px",
+                      borderRadius: "3px",
+                      fontFamily: "var(--font-mono)",
+                    }}
+                  >
+                    {cmd.shortcut}
+                  </span>
+                )}
               </div>
-              {cmd.shortcut && (
-                <span
-                  style={{
-                    fontSize: "11px",
-                    color: "var(--text-muted)",
-                    background: "var(--bg-input)",
-                    padding: "2px 6px",
-                    borderRadius: "3px",
-                    fontFamily: "var(--font-mono)",
-                  }}
-                >
-                  {cmd.shortcut}
-                </span>
-              )}
-            </div>
-          ))}
+            ))}
+          </div>
         </div>
       </div>
     </>

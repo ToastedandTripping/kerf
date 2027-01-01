@@ -4,7 +4,7 @@
  */
 import { describe, it, expect } from "vitest";
 import type { MaterialPreset } from "../../app/types";
-import { activePresetOf, presetLabel, presetPatch } from "../presets";
+import { activePresetOf, editsPresetSettings, presetLabel, presetPatch } from "../presets";
 
 const base: MaterialPreset = {
   id: "walnut",
@@ -117,6 +117,19 @@ describe("activePresetOf", () => {
     const low = { ...base, id: "low", name: "Low", power: 10, powerMin: 60 };
     const layer = { ...holding(low, { activePreset: "Low" }), powerMin: 10 };
     expect(activePresetOf(layer, [low])).toBe(low);
+  });
+});
+
+describe("editsPresetSettings", () => {
+  it("is true for each setting a preset writes, and only those", () => {
+    const { activePreset, activePresetId, ...settings } = presetPatch(base);
+    expect([activePreset, activePresetId]).toEqual(["Cut", "walnut"]);
+    for (const [key, value] of Object.entries(settings)) {
+      expect([key, editsPresetSettings({ [key]: value })]).toEqual([key, true]);
+    }
+    expect(editsPresetSettings({ tabSpacing: 20 })).toBe(false);
+    expect(editsPresetSettings({ kerfOffset: 0.1 })).toBe(false);
+    expect(editsPresetSettings({ locked: true })).toBe(false);
   });
 });
 

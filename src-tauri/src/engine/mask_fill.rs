@@ -17,7 +17,7 @@
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 use crate::engine::gcode_gen::{
-    CutObject, GcodeMove, GcodeResult, PathSegment, ScanMotion, RAPID_SPEED_MM_MIN,
+    rotate_point, CutObject, GcodeMove, GcodeResult, PathSegment, ScanMotion, RAPID_SPEED_MM_MIN,
 };
 use crate::engine::image_gcode_gen::{estimate_simple_time, find_binary_runs, find_grayscale_runs};
 use crate::engine::limits;
@@ -862,6 +862,10 @@ pub fn scan_mask_to_gcode<'a>(
                 cur_y = row_cur_y;
             }
 
+            // Once per row: a job too big to hand to the window must stop while it
+            // is being built, not after. The callers treat this as fatal.
+            limits::check_move_count(moves.len()).map_err(|e| e.to_string())?;
+
             if params.bidirectional {
                 forward = !forward;
             }
@@ -884,6 +888,68 @@ pub fn scan_mask_to_gcode<'a>(
 }
 
 // ─── Phase 2: rasterize compound shape to even-odd mask ──────────────────────
+
+/// The object to rasterise for a scan turned `turn_rad` (scan angle plus the
+/// pass's increment) from the object's own frame, or None to use `obj` as it is.
+///
+/// The caller turns every scanned point by rotation + `turn_rad`. Turning the
+/// outline back by `turn_rad` first leaves the shape where it is and turns only
+/// the lines. The stored box holds a curve's anchors and not its bulges, so it
+/// also grows, about its own centre, until it holds every point that lies more
+/// than half an interval outside it.
+pub fn shape_for_scan(obj: &CutObject, interval: f64, turn_rad: f64) -> Option<CutObject> {
+    let (left, top) = (obj.x, obj.y);
+    let (right, bottom) = (obj.x + obj.width, obj.y + obj.height);
+    // A box with no width or height that holds all its points is a straight
+    // line. It has no area and stays skipped, at any angle.
+    let flat = obj.width <= 0.0 || obj.height <= 0.0;
+    let held = obj.paths.iter().all(|path| {
+        path.points.iter().all(|p| {
+            (left - 1e-6..=right + 1e-6).contains(&p.x)
+                && (top - 1e-6..=bottom + 1e-6).contains(&p.y)
+        })
+    });
+    if flat && held {
+        return None;
+    }
+
+    let turned = turn_rad.abs() > 1e-6;
+    let (cx, cy) = (obj.x + obj.width / 2.0, obj.y + obj.height / 2.0);
+    let mut paths = obj.paths.clone();
+    let mut over_x = 0.0_f64;
+    let mut over_y = 0.0_f64;
+    for path in &mut paths {
+        for p in &mut path.points {
+            if turned {
+                *p = rotate_point(p.x, p.y, cx, cy, -turn_rad);
+            }
+            over_x = over_x.max(left - p.x).max(p.x - right);
+            over_y = over_y.max(top - p.y).max(p.y - bottom);
+        }
+    }
+
+    // Whole intervals keep every row and column already burned where it is, and
+    // growing both sides keeps the centre the scanner turns about.
+    let grow = |over: f64| {
+        if over > interval / 2.0 {
+            (over / interval).ceil() * interval
+        } else {
+            0.0
+        }
+    };
+    let (grow_x, grow_y) = (grow(over_x), grow(over_y));
+    if !turned && grow_x == 0.0 && grow_y == 0.0 {
+        return None;
+    }
+
+    let mut shape = obj.clone();
+    shape.paths = paths;
+    shape.x -= grow_x;
+    shape.y -= grow_y;
+    shape.width += 2.0 * grow_x;
+    shape.height += 2.0 * grow_y;
+    Some(shape)
+}
 
 /// Rasterize a compound shape (all contours in `obj.paths`) into a binary mask
 /// using `FillRule::EvenOdd`.  Counters (inner rings) become background (255);
@@ -1846,6 +1912,29 @@ G1 X0.818 Y199.061 S0";
         }
     }
 
+    /// The box grows by whole intervals, on both sides, until every point lies
+    /// within half an interval of it.
+    #[test]
+    fn shape_for_scan_grows_the_box_by_whole_intervals() {
+        // 2.3 mm past the top and 0.7 mm past the right of a 10 x 10 anchor box.
+        let seg = PathSegment {
+            points: vec![
+                Point { x: 0.0, y: 0.0 },
+                Point { x: 5.0, y: -2.3 },
+                Point { x: 10.7, y: 5.0 },
+                Point { x: 10.0, y: 10.0 },
+                Point { x: 0.0, y: 10.0 },
+            ],
+            closed: true,
+        };
+        let obj = make_obj("grow", vec![seg], 0.0, 0.0, 10.0, 10.0);
+        let shape = shape_for_scan(&obj, 1.0, 0.0).expect("it grows");
+        assert_eq!(
+            (shape.x, shape.y, shape.width, shape.height),
+            (-1.0, -3.0, 12.0, 16.0)
+        );
+    }
+
     /// Phase 2 critic must-fix #3 — zero-area / degenerate paths must NOT produce
     /// a silent empty engrave. The dispatch arm must skip + warn.
     #[test]
@@ -2549,6 +2638,40 @@ G1 X0.818 Y199.061 S0";
             "Error should mention pixels length, got: {}",
             err
         );
+    }
+
+    /// A striped grayscale row makes one move per pixel plus its lead-in, so
+    /// 10 pixels make 11 moves. The scanner must stop at the first row over the
+    /// cap and say so, on every pass.
+    #[test]
+    fn b45_scanner_stops_at_the_first_row_over_the_move_cap() {
+        let w = 10usize;
+        let stripes = |h: usize| -> Vec<u8> {
+            (0..w * h)
+                .map(|i| if (i % w).is_multiple_of(2) { 0 } else { 100 })
+                .collect()
+        };
+        let scan = |h: usize, passes: u32, cap: usize| {
+            let pixels = stripes(h);
+            let mut params = base_scan_params();
+            params.height_mm = h as f64;
+            params.passes = passes;
+            params.grayscale_pixels = Some(&pixels);
+            limits::with_max_moves(cap, || scan_mask_to_gcode(&pixels, w, h, &params))
+        };
+
+        let fits = scan(2, 1, 22).expect("22 moves fit a cap of 22");
+        assert_eq!(fits.moves.len(), 22);
+
+        let tall = scan(100, 1, 20).expect_err("100 striped rows are over a cap of 20");
+        assert!(tall.contains("limit exceeded"), "got: {tall}");
+        assert!(
+            tall.contains("move count 22 "),
+            "must stop at row 2, got: {tall}"
+        );
+
+        let passes = scan(1, 3, 20).expect_err("three passes are over a cap of 20");
+        assert!(passes.contains("limit exceeded"), "got: {passes}");
     }
 
     // ─── Modal interpreter ──────────────────────────────────────────────────

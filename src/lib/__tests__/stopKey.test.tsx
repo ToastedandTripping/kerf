@@ -16,7 +16,7 @@ const h = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("pdfjs-dist", () => ({
   GlobalWorkerOptions: {},
-  getDocument: () => ({ promise: new Promise(() => {}) }),
+  getDocument: () => ({ promise: new Promise(() => {}), destroy: () => Promise.resolve() }),
 }));
 
 // App's heavy children, for the recovery-prompt entry. JobActionBar and Console stay real.
@@ -325,7 +325,7 @@ function FocusTargets() {
 }
 
 describe("focus and key variants", () => {
-  const names = ["Settings", "Command palette", "Material test", "Recovery prompt"];
+  const names = ["Preferences", "Command palette", "Material test", "Recovery prompt"];
   const cases = [
     { name: "no modal", surface: null },
     ...names.map((name) => ({ name, surface: SURFACES.find((s) => s.name === name)! })),

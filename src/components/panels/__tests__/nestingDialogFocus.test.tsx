@@ -29,7 +29,8 @@ describe("Auto-Nest initial focus", () => {
   it("opens on the Spacing number field; the slider keeps its Tab stop", () => {
     const { container } = render(<NestingDialog open onClose={() => {}} />);
     const slider = container.querySelector('input[type="range"]') as HTMLInputElement;
-    const field = container.querySelector('input[type="number"]') as HTMLInputElement;
+    const field = container.querySelector('input[aria-label="Spacing in mm"]');
+    expect(field).not.toBeNull();
     expect(document.activeElement).toBe(field);
     expect(slider.tabIndex).toBe(0);
     expect(slider.hasAttribute("tabindex")).toBe(false);

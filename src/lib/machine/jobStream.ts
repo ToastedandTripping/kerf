@@ -9,9 +9,12 @@
  * - Every job line carries the owning session's epoch (`jobEpoch`); the
  *   backend admission fence refuses a line from a job that STOP has closed
  *   (RF-15). A refusal is never "complete", never read as a dead port, and
- *   never causes TS to send anything (no stop, no M5, no line).
+ *   never causes TS to send anything (no stop, no M5, no line), with one
+ *   exception: a line refused because the machine is not homed. That job is
+ *   still Kerf's own, so it ends as an error does, with the one shared stop.
+ *   When an alarm read just before that line is the cause, it ends as an alarm.
  * - Empty response or reset banner = the line was ABORTED, not acked
- * - ALARM = controller locked, laser already de-energized by firmware
+ * - ALARM = controller locked; no stop is sent. Kerf cannot see the beam
  * - On error/abort, ONE shared stop (`emergencyStop` → native `serial_stop`:
  *   0x18 immediately, no feed hold, no M5, no ack wait, per 2026-09-20) fires
  *   only when jobRunning is still true -- STOP already ran otherwise
@@ -21,8 +24,11 @@
 
 import { Channel } from "@tauri-apps/api/core";
 import { useStore } from "../../app/store";
-import { invokeMachine } from "./activityLedger";
+import { endSound } from "../endSound";
+import { invokeMachine, stopsPosted } from "./activityLedger";
+import { gateReason, type JobGate } from "./canStartJob";
 import { linkToken, machineConnection, PERMIT_REFUSED_PREFIX } from "./connection";
+import { homeBeforeJob, type HomeOutcome } from "./homeBeforeJob";
 import type { JobSession } from "./jobSession";
 import {
   bufferedJobLines,
@@ -75,7 +81,8 @@ export interface StreamJobOptions {
   label: string;
 
   /** When true, wait up to 30s for machine to reach Idle after the last line
-   *  acks (head is still decelerating at last-ack time). START-only. */
+   *  acks (head is still decelerating at last-ack time). Every job that burns
+   *  passes it; FRAME does not. */
   waitForIdle?: boolean;
 
   /** B3: job session that owns this stream. REQUIRED (RF-15): its `jobId` is
@@ -83,6 +90,11 @@ export interface StreamJobOptions {
    *  The session gates progress/cleanup and handles draining. Callbacks that
    *  don't match the session's jobId are discarded (cross-job safety). */
   session: JobSession;
+
+  /** Home the machine first when it needs it (`homeBeforeJob`). `regate` is the
+   *  door's own gate, read on the store as it is when called and with `jobRunning`
+   *  taken as false. Without this, nothing is asked and nothing is added. */
+  homeFirst?: { regate: () => JobGate };
 }
 
 export interface StreamJobResult {
@@ -102,7 +114,7 @@ export interface StreamJobResult {
  *   except for "unknown", which keeps STOP live)
  * - Route error/abort through the one shared stop (`emergencyStop` →
  *   `serial_stop`, 0x18 only) when jobRunning is still true -- STOP's own
- *   path is not duplicated; a backend refusal never triggers it
+ *   path is not duplicated; of the backend's refusals only a lost home does
  * - Tear down the serial port on disconnect detection
  */
 /**
@@ -119,16 +131,36 @@ export function getStreamingMode(): "perLine" | "buffered" {
   return "perLine";
 }
 
+/** Why native refused a job line for the machine's home position, or null when the
+ *  refusal is about something else. */
+function homeRefusalText(reason: string): string | null {
+  if (reason.startsWith(`${PERMIT_REFUSED_PREFIX} job-not-homed:`)) {
+    return "The machine lost its home position, so Kerf stopped the job. Check it, then press Home.";
+  }
+  if (reason.startsWith(`${PERMIT_REFUSED_PREFIX} job-homing-unread:`)) {
+    return gateReason({ outcome: "unread" });
+  }
+  return null;
+}
+
 /**
- * RF-15 refusal contract. The backend's only refusal is
- * `refused: not-admitted: …` (nothing was written). Maps it to `cancelled` and
- * logs the operator message. Any other `refused:` string is unknown to the
- * contract and takes the same `cancelled` path, never `complete` or
- * `disconnected`. The caller must skip every post-loop stop and console line
- * when this ran.
+ * RF-15 refusal contract. `refused: not-admitted: …` means the job is no longer
+ * the backend's (nothing was written). Maps it to `cancelled` and logs the
+ * operator message. A `refused:` string unknown to the contract takes the same
+ * `cancelled` path, never `complete` or `disconnected`. On `cancelled` the caller
+ * must skip every post-loop stop and console line.
+ *
+ * A line refused for the machine's home position is `aborted`: the job is still
+ * admitted and lines the controller already took may be running, so the caller
+ * goes on to the one shared stop.
  */
-function handleRefusal(reason: string, label: string): StreamJobResult["endState"] {
+function handleRefusal(reason: string, label: string): "cancelled" | "aborted" {
   const store = useStore.getState();
+  const homeRefusal = homeRefusalText(reason);
+  if (homeRefusal !== null) {
+    store.addConsoleLine(homeRefusal, "error");
+    return "aborted";
+  }
   // Razor b23 R2: a malformed line is refused by Kerf before it is written;
   // the controller never saw it, so the text must not blame the controller.
   // Native's text carries console advice ("Retype the command…") that means
@@ -153,6 +185,60 @@ function handleRefusal(reason: string, label: string): StreamJobResult["endState
   return "cancelled";
 }
 
+/** An alarm ended the job. Kerf cannot see the beam, so it asks for a look. */
+function alarmText(label: string): string {
+  return `${label} stopped: the controller reported an alarm. Check that the laser is off, then Home or Unlock.`;
+}
+
+/** An alarm that a stop does not cause. A reset while the head moves is answered with
+ *  `ALARM:3`, and one while it homes with `ALARM:6`. */
+const OTHER_ALARM = /^ALARM(?!:[36]$)/;
+
+/** A refusal that a stop does not cause: only `not-admitted` follows from one. */
+function otherRefusal(reason: string): boolean {
+  return (
+    reason.startsWith(PERMIT_REFUSED_PREFIX) &&
+    !reason.startsWith(`${PERMIT_REFUSED_PREFIX} not-admitted:`)
+  );
+}
+
+/**
+ * Who ended a job, for its sound only. STOP, PAUSE, Disconnect and closing Kerf each
+ * dispatch a stop, so one dispatched since the press is a person's, as long as it is
+ * read before the job's own.
+ */
+class EndCause {
+  private readonly session: JobSession;
+  /** The newest console line as the job began. Every alarm line is written there. */
+  private readonly mark = useStore.getState().consoleLines.slice(-1)[0];
+  private person = false;
+  private other = false;
+
+  constructor(session: JobSession) {
+    this.session = session;
+  }
+
+  /** Call when the job has ended and before its own stop. */
+  read(): void {
+    this.person = stopsPosted() !== this.session.stopsAtPress;
+    if (this.session.endedAs === "alarm") this.other = true;
+  }
+
+  /** Something other than a person's stop went wrong as well. */
+  noteOther(): void {
+    this.other = true;
+  }
+
+  /** A person ended it, and nothing else is known to have gone wrong. */
+  byPerson(): boolean {
+    if (!this.person || this.other) return false;
+    const lines = useStore.getState().consoleLines;
+    return !lines
+      .slice(lines.lastIndexOf(this.mark) + 1)
+      .some((l) => l.type === "error" && OTHER_ALARM.test(l.text.trim()));
+  }
+}
+
 /** Mirror of Rust `JobEvent` (serde-tagged). */
 interface JobEvent {
   type: "progress" | "console" | "status" | "finished";
@@ -170,7 +256,11 @@ interface JobEvent {
  * is true, and handles RX budget accounting and the full send/read loop. This function creates a Tauri Channel to receive progress
  * events and updates the store accordingly.
  */
-async function streamJobBuffered(gcode: string, opts: StreamJobOptions): Promise<StreamJobResult> {
+async function streamJobBuffered(
+  gcode: string,
+  opts: StreamJobOptions,
+  cause: EndCause
+): Promise<StreamJobResult> {
   const store = useStore.getState();
   const session = opts.session;
   const link = linkToken(); // the connection this job runs on
@@ -235,8 +325,9 @@ async function streamJobBuffered(gcode: string, opts: StreamJobOptions): Promise
     });
 
     if (outcome.startsWith(PERMIT_REFUSED_PREFIX)) {
-      refused = true;
+      if (otherRefusal(outcome)) cause.noteOther();
       endState = handleRefusal(outcome, opts.label);
+      refused = endState === "cancelled";
     } else if (outcome.startsWith("complete")) {
       endState = "complete";
       // B3: drain through the session (idle-wait and timeout-to-unknown).
@@ -248,10 +339,7 @@ async function streamJobBuffered(gcode: string, opts: StreamJobOptions): Promise
         endState = "unknown";
       } else if (drainResult === "alarm") {
         endState = "alarm";
-        store.addConsoleLine(
-          `${opts.label} stopped -- machine alarm (laser already off; unlock to continue)`,
-          "error"
-        );
+        store.addConsoleLine(alarmText(opts.label), "error");
       } else if (drainResult === "cancelled") {
         endState = "cancelled";
         store.addConsoleLine(`${opts.label} cancelled`, "info");
@@ -266,10 +354,9 @@ async function streamJobBuffered(gcode: string, opts: StreamJobOptions): Promise
       store.addConsoleLine(`${opts.label} aborted -- machine was reset`, "error");
     } else if (outcome.startsWith("alarm")) {
       endState = "alarm";
-      store.addConsoleLine(
-        `${opts.label} stopped -- machine alarm (laser already off; unlock to continue)`,
-        "error"
-      );
+      // Its console event is dropped once the job is stopped, so it is read here.
+      if (OTHER_ALARM.test(outcome.replace(/^alarm:\s*/, "").trim())) cause.noteOther();
+      store.addConsoleLine(alarmText(opts.label), "error");
     } else if (outcome.startsWith("error")) {
       endState = "error";
       store.addConsoleLine(`${opts.label} stopped: ${outcome}`, "error");
@@ -291,8 +378,9 @@ async function streamJobBuffered(gcode: string, opts: StreamJobOptions): Promise
     if (msg.startsWith(PERMIT_REFUSED_PREFIX)) {
       // Checked BEFORE the disconnected test: the refusal text can contain
       // "phase=disconnected", which is not a dead port.
-      refused = true;
+      if (otherRefusal(msg)) cause.noteOther();
       endState = handleRefusal(msg, opts.label);
+      refused = endState === "cancelled";
     } else {
       endState = "error";
       store.addConsoleLine(`${opts.label} failed: ${msg}`, "error");
@@ -304,12 +392,14 @@ async function streamJobBuffered(gcode: string, opts: StreamJobOptions): Promise
     }
   }
 
+  cause.read();
+
   // Safety: on non-complete, non-alarm outcomes, route through one shared
   // emergencyStop (B1's native stop). ALARM excluded: GRBL is already locked.
   // SKIPPED when jobRunning is already false (STOP already ran), and ALWAYS
-  // skipped on a refusal: the backend has already reset the controller or
-  // handed it to another admission, and a stop sent on an epoch mismatch could
-  // reset a job that is not this producer's.
+  // skipped on a refusal that ended as cancelled: the backend has already reset
+  // the controller or handed it to another admission, and a stop sent on an
+  // epoch mismatch could reset a job that is not this producer's.
   if (
     !refused &&
     endState !== "complete" &&
@@ -326,6 +416,60 @@ async function streamJobBuffered(gcode: string, opts: StreamJobOptions): Promise
   endJobEvidence(opts.label); // E3: buffered job end
   // B3: the session handles cleanup.
   await session.end(endState);
+  endSound(opts.label, endState, cause.byPerson(), session.idleSeen);
+
+  if (portDisconnected) {
+    try {
+      await machineConnection.disconnect(link);
+    } catch {
+      /* port already gone */
+    }
+  }
+
+  return { endState, portDisconnected };
+}
+
+/**
+ * End a job whose homing did not come out "ready": no program line was sent. Only a
+ * lost port gets the one shared stop, because the head may still be moving, and then
+ * the same teardown as a port lost in the middle of a job. A store listener that
+ * throws costs neither the stop nor the end of the session.
+ */
+async function endUnstartedJob(
+  home: Exclude<HomeOutcome, "ready">,
+  session: JobSession,
+  link: number,
+  cause: EndCause
+): Promise<StreamJobResult> {
+  cause.read();
+  let endState: StreamJobResult["endState"] = "error";
+  if (home === "stopped") endState = session.endedAs ?? "cancelled";
+  if (home === "alarm" || home === "locked") endState = "alarm";
+
+  const portDisconnected = home === "noAnswer";
+  if (portDisconnected) {
+    // Each write lands before its listeners are told.
+    for (const write of [
+      () => useStore.getState().setMachineConnected(false),
+      () => useStore.getState().setMachineState("disconnected"),
+    ]) {
+      try {
+        write();
+      } catch (e) {
+        console.error("A store listener failed:", e);
+      }
+    }
+    if (useStore.getState().jobRunning) {
+      try {
+        await machineConnection.emergencyStop();
+      } catch {
+        /* port may be gone */
+      }
+    }
+  }
+
+  await session.end(endState);
+  endSound(session.label, endState, cause.byPerson(), session.idleSeen);
 
   if (portDisconnected) {
     try {
@@ -339,12 +483,19 @@ async function streamJobBuffered(gcode: string, opts: StreamJobOptions): Promise
 }
 
 export async function streamJob(gcode: string, opts: StreamJobOptions): Promise<StreamJobResult> {
+  const cause = new EndCause(opts.session);
+  if (opts.homeFirst) {
+    const link = linkToken(); // the connection this job homes on
+    const home = await homeBeforeJob(opts.session, opts.homeFirst.regate);
+    if (home !== "ready") return endUnstartedJob(home, opts.session, link, cause);
+  }
+
   // Mode dispatch: "buffered" routes to the Rust character-counting pump;
   // "perLine" (default) uses the existing TS per-line loop.
   startJobEvidence();
   const mode = getStreamingMode();
   if (mode === "buffered") {
-    return streamJobBuffered(gcode, opts);
+    return streamJobBuffered(gcode, opts, cause);
   }
 
   // -- Per-line path --
@@ -360,6 +511,7 @@ export async function streamJob(gcode: string, opts: StreamJobOptions): Promise<
   let endState: StreamJobResult["endState"] = "complete";
   let portDisconnected = false;
   let refused = false;
+  let told = false; // the refusal's own words already say how the job ended
 
   // -- Per-line protocol (F13/F17 -- unchanged from JobActionBar) --
 
@@ -375,6 +527,12 @@ export async function streamJob(gcode: string, opts: StreamJobOptions): Promise<
     // Cancel check -- sits AFTER the hold-wait so every exit flows through
     // the wait before any send; a stray post-reset line can never fire.
     if (!useStore.getState().jobRunning) {
+      // An ALARM that came as debris with an earlier line's reply ends the job
+      // here too; the post-loop branch says so.
+      if (session.endedAs === "alarm") {
+        endState = "alarm";
+        break;
+      }
       store.addConsoleLine(`${opts.label} cancelled`, "error");
       endState = "cancelled";
       break;
@@ -387,8 +545,16 @@ export async function streamJob(gcode: string, opts: StreamJobOptions): Promise<
     // classification. Nothing further is sent for this job.
     const refusal = responses.find((r) => r.startsWith(PERMIT_REFUSED_PREFIX));
     if (refusal !== undefined) {
-      refused = true;
+      told = true;
+      if (otherRefusal(refusal)) cause.noteOther();
+      // An alarm that came with the refusal ended the job, and is why the line
+      // was refused. As with any alarm the controller is locked: no stop.
+      if (session.endedAs === "alarm") {
+        endState = "alarm";
+        break;
+      }
       endState = handleRefusal(refusal, opts.label);
+      refused = endState === "cancelled";
       break;
     }
 
@@ -402,7 +568,7 @@ export async function streamJob(gcode: string, opts: StreamJobOptions): Promise<
       break;
     }
 
-    // ALARM = controller locked, laser already de-energized by firmware.
+    // ALARM = controller locked. Kerf cannot see the beam.
     // NO M5+reset volley: GRBL is locked; the volley earns error:9.
     if (responses.some((r) => r.startsWith("ALARM"))) {
       endState = "alarm";
@@ -424,22 +590,21 @@ export async function streamJob(gcode: string, opts: StreamJobOptions): Promise<
   }
 
   // -- Post-loop handling --
+  cause.read();
   if (refused) {
     // RF-15: handleRefusal already logged the only message; no stop, no
     // "aborted"/"cancelled"/"complete" line.
   } else if (endState === "complete") {
     // B3: drain through the session.
     const drainResult = await session.drain(!!opts.waitForIdle);
+    cause.read();
     if (drainResult === "unknown") {
       // Drain timeout: session retains protection; don't announce complete.
       // Razor W1: must map to "unknown", not leave as "complete".
       endState = "unknown";
     } else if (drainResult === "alarm") {
       endState = "alarm";
-      store.addConsoleLine(
-        `${opts.label} stopped -- machine alarm (laser already off; unlock to continue)`,
-        "error"
-      );
+      store.addConsoleLine(alarmText(opts.label), "error");
     } else if (drainResult === "cancelled") {
       endState = "cancelled";
       store.addConsoleLine(`${opts.label} cancelled`, "info");
@@ -447,10 +612,7 @@ export async function streamJob(gcode: string, opts: StreamJobOptions): Promise<
       store.addConsoleLine(`${opts.label} complete`, "info");
     }
   } else if (endState === "alarm") {
-    store.addConsoleLine(
-      `${opts.label} stopped -- machine alarm (laser already off; unlock to continue)`,
-      "error"
-    );
+    store.addConsoleLine(alarmText(opts.label), "error");
   } else {
     // Safety: route through one shared emergencyStop (B1's native stop).
     // SKIPPED when jobRunning is already false — STOP already ran.
@@ -461,12 +623,14 @@ export async function streamJob(gcode: string, opts: StreamJobOptions): Promise<
         /* port may be gone */
       }
     }
-    store.addConsoleLine(`${opts.label} aborted`, "error");
+    // A cancelled job already said "cancelled" in the loop.
+    if (endState !== "cancelled" && !told) store.addConsoleLine(`${opts.label} aborted`, "error");
   }
 
   endJobEvidence(opts.label); // E3: per-line job end
   // B3: the session handles cleanup.
   await session.end(endState);
+  endSound(opts.label, endState, cause.byPerson(), session.idleSeen);
 
   // Tear down the serial port on disconnect so a subsequent reconnect
   // (which now sends 0x18) doesn't fail with "port busy". Runs AFTER the
